@@ -132,16 +132,42 @@ _php_ext_vol_docker() {
   printf '%s_%s' "${COMPOSE_PROJECT_NAME:-$(basename "$DATA_DIR")}" "$(_php_ext_vol_local "$1")"
 }
 
+_php_ver_for_cname() {
+  local cname="$1" _ev
+  while IFS= read -r _ev; do
+    [[ -z "$_ev" ]] && continue
+    if [[ "$(_php_container_name "$_ev")" = "$cname" ]]; then
+      printf '%s' "$_ev"
+      return 0
+    fi
+  done < <(_php_extra_list)
+  printf '%s' "$PHP_VERSION"
+}
+
+# 卷挂到 /usr/local/lib/php/extensions 后会挡住镜像自带的 .so。
+# 只把卷里缺失的文件从镜像补回去，已编译进卷的扩展保持不动。
 _seed_php_ext_volume() {
-  local ver="${1:-$PHP_VERSION}" vol img
+  local ver="${1:-$PHP_VERSION}" vol img copied
   vol="$(_php_ext_vol_docker "$ver")"
   img="$(_php_franken_image "$ver")"
   docker volume create "$vol" >/dev/null
-  if docker run --rm -v "${vol}:/v" --entrypoint sh "$img" -c 'ls -A /v 2>/dev/null | grep -q .'; then
-    return 0
+  copied="$(docker run --rm -v "${vol}:/dest" --entrypoint sh "$img" -c '
+    set -e
+    src=/usr/local/lib/php/extensions
+    [ -d "$src" ] || exit 0
+    mkdir -p /dest
+    cd "$src"
+    find . -type d -exec mkdir -p "/dest/{}" \;
+    find . -type f | while IFS= read -r f; do
+      if [ ! -e "/dest/$f" ]; then
+        cp -a "$src/$f" "/dest/$f"
+        echo copied
+      fi
+    done
+  ')" || die "无法同步 PHP 扩展数据卷（${ver} / ${vol}）"
+  if printf '%s\n' "$copied" | grep -q '^copied$'; then
+    info "已补回镜像内缺失的 PHP 扩展文件（${ver}）"
   fi
-  info "同步镜像内 PHP 扩展到数据卷（${ver}）"
-  docker run --rm -v "${vol}:/dest" --entrypoint sh "$img" -c 'cp -a /usr/local/lib/php/extensions/. /dest/'
 }
 
 _seed_all_php_ext_volumes() {
@@ -654,6 +680,8 @@ _install_php_extensions_one() {
   mkdir -p "${DATA_DIR}/php/log"
   : > "$logfile" 2>/dev/null || logfile="/tmp/php-ext-install-${cname}.log"; : > "$logfile"
   info "安装 PHP 扩展（${cname}），日志：${logfile}"
+
+  _seed_php_ext_volume "$(_php_ver_for_cname "$cname")"
 
   IFS=',' read -ra exts <<< "$PHP_EXTENSIONS"
   local e
