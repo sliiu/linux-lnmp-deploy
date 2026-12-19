@@ -1,11 +1,9 @@
 # shellcheck shell=bash
 
 _build_git_ssh_cmd() {
-  local ssh_key="/home/${DEVOPS_USER}/.ssh/id_ed25519"
-  [[ ! -f "$ssh_key" ]] && ssh_key="/home/${DEVOPS_USER}/.ssh/id_rsa"
-  local cmd="ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
-  [[ -f "$ssh_key" ]] && cmd="ssh -i ${ssh_key} -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
-  printf '%s' "$cmd"
+  # 不传 -i：命令行指定的钥匙会盖过 ~/.ssh/config 里 Host 别名的 IdentityFile。
+  # 多仓库部署靠 github-backend 这类别名选用各自的 deploy key。
+  printf '%s' "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
 }
 
 _git_fetch_checkout() {
