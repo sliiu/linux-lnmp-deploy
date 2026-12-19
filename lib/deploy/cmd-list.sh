@@ -69,6 +69,55 @@ _status_print_hints() {
   fi
 }
 
+_status_tls_mode() {
+  local dom="$1" mode="" modef="${NGINX_CONF}/${dom}.tls-mode" cf
+  [[ -f "$modef" ]] && mode="$(head -n1 "$modef" | tr -d '[:space:]')"
+  case "$mode" in
+    file|auto) printf '%s' "$mode"; return 0 ;;
+  esac
+  cf="$(site_caddy_file "$dom" 2>/dev/null || true)"
+  if [[ -n "$cf" && -f "$cf" ]] && grep -Eq '^[[:space:]]*tls[[:space:]]+/ssl/' "$cf"; then
+    printf 'file'
+  else
+    printf 'auto'
+  fi
+}
+
+_status_presented_notafter() {
+  local dom="$1" pem
+  if command -v timeout &>/dev/null; then
+    pem="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null \
+      | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}')"
+  else
+    pem="$(openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null \
+      | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}')"
+  fi
+  [[ -n "$pem" ]] || return 1
+  printf '%s\n' "$pem" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//'
+}
+
+_status_report_notafter() {
+  local label="$1" notafter="$2" recover="$3"
+  local enddate_epoch now_epoch days_left
+  [[ -n "$notafter" ]] || { warn "无法解析证书到期时间: ${label}"; return 0; }
+  enddate_epoch="$(date -d "$notafter" +%s 2>/dev/null || date -j -f "%b %d %T %Y %Z" "$notafter" +%s 2>/dev/null || echo 0)"
+  now_epoch="$(date +%s)"
+  if [[ "$enddate_epoch" -gt 0 && "$now_epoch" -gt "$enddate_epoch" ]]; then
+    warn "✗ 证书已过期: ${label}，notAfter=${notafter}。恢复: ${recover}"
+    status_exit_code=1
+  elif [[ "$enddate_epoch" -gt 0 ]]; then
+    days_left=$(( (enddate_epoch - now_epoch) / 86400 ))
+    if [[ "$days_left" -le 7 ]]; then
+      warn "证书将在 ${days_left} 天后过期: ${label}，notAfter=${notafter}。建议续期: ${recover}"
+      [[ "$days_left" -le 2 ]] && status_exit_code=1
+    else
+      info "${label} notAfter=${notafter}（${days_left} 天后过期）"
+    fi
+  else
+    info "${label} notAfter=${notafter}"
+  fi
+}
+
 cmd_status() {
   local status_exit_code=0
   
@@ -200,30 +249,29 @@ cmd_status() {
       [[ -f "${doc_host}/index.html" ]] && ok "前端 index.html: ${doc_host}/index.html" || warn "缺少 index.html（文档根: ${doc_host}）"
     fi
 
-    local cert="${SSL_DIR}/${dom}/fullchain.cer"
-    if [[ -f "$cert" ]] && command -v openssl &>/dev/null; then
-      local notafter enddate_epoch now_epoch days_left
-      notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/notAfter=//')"
-      enddate_epoch="$(date -d "$notafter" +%s 2>/dev/null || date -j -f "%b %d %T %Y %Z" "$notafter" +%s 2>/dev/null || echo 0)"
-      now_epoch="$(date +%s)"
-      if [[ "$enddate_epoch" -gt 0 && "$now_epoch" -gt "$enddate_epoch" ]]; then
-        warn "✗ 证书已过期: ${cert}，notAfter=${notafter}。恢复: $0 ssl --domain=${dom} --force-ssl"
-        status_exit_code=1
-      elif [[ "$enddate_epoch" -gt 0 ]]; then
-        days_left=$(( (enddate_epoch - now_epoch) / 86400 ))
-        if [[ "$days_left" -le 7 ]]; then
-          warn "证书将在 ${days_left} 天后过期: ${notafter}。建议续期: $0 ssl --domain=${dom} --force-ssl"
-          [[ "$days_left" -le 2 ]] && status_exit_code=1
-        else
-          info "证书 notAfter: ${notafter}（${days_left} 天后过期）"
-        fi
+    local tls_mode cert notafter recover
+    tls_mode="$(_status_tls_mode "$dom")"
+    if [[ "$tls_mode" = "file" ]]; then
+      cert="${SSL_DIR}/${dom}/fullchain.cer"
+      recover="$0 ssl --domain=${dom} --force-ssl"
+      if [[ -f "$cert" ]] && command -v openssl &>/dev/null; then
+        notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')"
+        _status_report_notafter "$cert" "$notafter" "$recover"
+      elif [[ -f "$cert" ]]; then
+        ok "证书文件存在: ${cert}"
       else
-        info "证书 notAfter: ${notafter}"
+        warn "未找到证书: ${cert}"
       fi
-    elif [[ -f "$cert" ]]; then
-      ok "证书文件存在: ${cert}"
+    elif command -v openssl &>/dev/null; then
+      notafter="$(_status_presented_notafter "$dom" || true)"
+      recover="docker restart $(_web_container)"
+      if [[ -n "$notafter" ]]; then
+        _status_report_notafter "Caddy 自动 HTTPS ${dom}" "$notafter" "$recover"
+      else
+        warn "无法读取 Caddy 当前证书: ${dom}"
+      fi
     else
-      warn "未找到证书: ${cert}"
+      info "Caddy 自动 HTTPS（未安装 openssl，跳过证书到期检查）"
     fi
 
     local _probe_path
