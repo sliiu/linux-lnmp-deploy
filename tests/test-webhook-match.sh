@@ -132,6 +132,56 @@ _webhook_extract_archive "${arch_dir}/pkg.zip" "${arch_dir}/tar-out"
 [[ "$(cat "${arch_dir}/tar-out/index.html")" == "tar-ok" ]] \
   || { echo "FAIL: tar.gz content named .zip was not extracted as tar.gz" >&2; fail=1; }
 
+stub="${DATA_DIR}/slow-deploy-site.sh"
+cat > "$stub" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "webhook" && "${2:-}" == "handle" ]]; then
+  sleep 4
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$stub"
+port="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+WEBHOOK_PORT="$port" WEBHOOK_BIND=127.0.0.1 WEBHOOK_PATH=/hooks WEBHOOK_PUBLIC_MODE=local \
+  _webhook_run_python_server "$stub" >/dev/null 2>"${DATA_DIR}/serve.err" &
+serve_pid=$!
+ready=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if curl -fsS "http://127.0.0.1:${port}/hooks" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$ready" -ne 1 ]]; then
+  echo "FAIL: webhook listener did not start" >&2
+  cat "${DATA_DIR}/serve.err" >&2 || true
+  kill "$serve_pid" 2>/dev/null || true
+  fail=1
+else
+  start_ts="$(python3 -c 'import time; print(time.time())')"
+  http_code="$(curl -sS -o "${DATA_DIR}/hook.out" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' -H 'X-GitHub-Delivery: async-test' \
+    --data '{}' "http://127.0.0.1:${port}/hooks")"
+  end_ts="$(python3 -c 'import time; print(time.time())')"
+  elapsed="$(python3 -c "print(float('${end_ts}') - float('${start_ts}'))")"
+  body="$(cat "${DATA_DIR}/hook.out")"
+  kill "$serve_pid" 2>/dev/null || true
+  wait "$serve_pid" 2>/dev/null || true
+  [[ "$http_code" == "202" ]] || { echo "FAIL: async webhook should return 202 (got '${http_code}')" >&2; fail=1; }
+  [[ "$body" == "accepted" ]] || { echo "FAIL: async webhook body should be accepted (got '${body}')" >&2; fail=1; }
+  python3 -c "import sys; sys.exit(0 if float('${elapsed}') < 2 else 1)" \
+    || { echo "FAIL: webhook waited for handle (${elapsed}s)" >&2; fail=1; }
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

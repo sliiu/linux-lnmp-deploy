@@ -2368,7 +2368,7 @@ _webhook_run_python_server() {
     WEBHOOK_PUBLIC_MODE="${WEBHOOK_PUBLIC_MODE:-local}" WEBHOOK_MAX_BODY_BYTES="${WEBHOOK_MAX_BODY_BYTES:-5242880}" \
     WEBHOOK_DELIVERY_DIR="$(_webhook_delivery_dir)" WEBHOOK_INCOMING_DIR="${WEBHOOK_DIR}/incoming" \
     python3 - <<'PY'
-import os, subprocess, tempfile, sys, hashlib, re
+import os, subprocess, tempfile, sys, hashlib, re, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -2441,17 +2441,14 @@ class Handler(BaseHTTPRequestHandler):
                 stdin=subprocess.DEVNULL,
             )
             body_path = hdr_path = None
-            rc = proc.wait()
-            if rc == 0:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"deployed\n")
-            else:
-                self.send_response(500)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(b"deploy failed\n")
+            def _reap(p):
+                rc = p.wait()
+                sys.stderr.write("webhook handle finished rc=%s\n" % rc)
+            threading.Thread(target=_reap, args=(proc,), daemon=True).start()
+            self.send_response(202)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"accepted\n")
         except Exception as exc:
             sys.stderr.write("webhook handle failed: %s\n" % exc)
             self.send_response(500)
