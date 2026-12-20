@@ -174,6 +174,33 @@ _webhook_repo_slug() {
   printf '%s' "$norm"
 }
 
+_webhook_known_git_provider() {
+  case "${1:-}" in
+    github|gitee) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# payload_norm 已是 provider:owner/repo。站点 git_repo 可用 github-backend 这类 SSH 别名，
+# 规范化后 provider 会变成别名本身；这类别名按 GitHub deploy key 处理，只与 GitHub payload 对齐。
+_webhook_normalized_repo_matches() {
+  local site_norm="$1" payload_norm="$2"
+  local site_prov payload_prov slug
+  [[ -n "$site_norm" && -n "$payload_norm" ]] || return 1
+  [[ "$site_norm" = "$payload_norm" ]] && return 0
+  slug="${site_norm#*:}"
+  [[ "$slug" = "${payload_norm#*:}" && "$slug" == */* ]] || return 1
+  site_prov="${site_norm%%:*}"
+  payload_prov="${payload_norm%%:*}"
+  if [[ "$payload_prov" = "github" ]] && ! _webhook_known_git_provider "$site_prov"; then
+    return 0
+  fi
+  if [[ "$site_prov" = "github" ]] && ! _webhook_known_git_provider "$payload_prov"; then
+    return 0
+  fi
+  return 1
+}
+
 _webhook_read_kv() {
   local file="$1" key="$2" line k v
   [[ -f "$file" ]] || return 1
@@ -676,7 +703,7 @@ _webhook_sites_for_repo() {
     repo="$(_webhook_read_kv "$conf" git_repo)"
     [[ -n "$repo" ]] || continue
     site_norm="$(_webhook_normalize_repo "$repo")"
-    [[ "$site_norm" = "$norm" ]] || continue
+    _webhook_normalized_repo_matches "$site_norm" "$norm" || continue
     name=$(basename "$conf" .webhook)
     _validate_domain "$name" || continue
     mode="$(_webhook_read_kv "$conf" mode)"

@@ -74,6 +74,30 @@ _webhook_remember_delivery "abc-123"
 assert_ok "remembered delivery is done" _webhook_delivery_done "abc-123"
 assert_fail "unknown delivery is not done" _webhook_delivery_done "no-such"
 
+mkdir -p "$NGINX_CONF"
+cat > "${NGINX_CONF}/api.pay.example.com.webhook" <<'EOF'
+enabled=1
+mode=tag
+git_repo=git@github-backend:sliiu/sliiupay-backend.git
+secret=test-secret
+EOF
+cat > "${NGINX_CONF}/api.gitee.example.com.webhook" <<'EOF'
+enabled=1
+mode=tag
+git_repo=git@gitee.com:sliiu/sliiupay-backend.git
+secret=test-secret
+EOF
+got="$(_webhook_sites_for_repo "github:sliiu/sliiupay-backend")"
+[[ "$got" == "api.pay.example.com|tag" ]] || { echo "FAIL: SSH alias site should match GitHub payload (got '${got}')" >&2; fail=1; }
+got="$(_webhook_sites_for_repo "gitee:sliiu/sliiupay-backend")"
+[[ "$got" == "api.gitee.example.com|tag" ]] || { echo "FAIL: Gitee payload should match only the Gitee site (got '${got}')" >&2; fail=1; }
+assert_ok "alias normalize matches github payload" \
+  _webhook_normalized_repo_matches "github-backend:sliiu/sliiupay-backend" "github:sliiu/sliiupay-backend"
+assert_fail "alias does not match gitee payload" \
+  _webhook_normalized_repo_matches "github-backend:sliiu/sliiupay-backend" "gitee:sliiu/sliiupay-backend"
+assert_fail "github and gitee stay distinct" \
+  _webhook_normalized_repo_matches "gitee:sliiu/sliiupay-backend" "github:sliiu/sliiupay-backend"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
