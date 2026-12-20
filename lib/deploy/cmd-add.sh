@@ -87,6 +87,7 @@ setup_laravel() {
   local cname; cname="$(_php_container_for_site "$domain")"
   ensure_lnmp_php_laravel_extensions "$cname" "${DB_CONNECTION:-mysql}"
   ensure_composer_in_lnmp_php "$cname"
+  ensure_composer_cache_writable "$cname"
   docker exec -u "${uid}:${gid}" -e COMPOSER_CACHE_DIR=/tmp/composer-cache "$cname" \
     composer install \
     --working-dir="${CONTAINER_WWW}/${domain}" \
@@ -1453,6 +1454,7 @@ cmd_update() {
     fi
     ensure_lnmp_php_laravel_extensions "$cname" "$_db_conn"
     ensure_composer_in_lnmp_php "$cname"
+    ensure_composer_cache_writable "$cname"
     docker exec -u "${uid}:${gid}" -e COMPOSER_CACHE_DIR=/tmp/composer-cache "$cname" \
       composer install \
       --working-dir="${CONTAINER_WWW}/${DOMAIN}" \

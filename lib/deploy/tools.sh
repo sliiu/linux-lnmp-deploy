@@ -281,6 +281,12 @@ ensure_lnmp_php_laravel_extensions() {
   return 0
 }
 
+ensure_composer_cache_writable() {
+  local cname="${1:-lnmp-php}"
+  docker exec -u root "$cname" sh -c 'mkdir -p /tmp/composer-cache && chmod -R 1777 /tmp/composer-cache' \
+    || die "${cname} 无法写入 Composer 缓存目录 /tmp/composer-cache"
+}
+
 wait_container_running() {
   local name="$1" max="${2:-45}" i st shown=0
   for ((i = 0; i < max; i++)); do

@@ -476,6 +476,15 @@ install_lnmp() {
   chmod -R 755 "${DATA_DIR}"
   chown root:"${_dg}" "${DATA_DIR}" 2>/dev/null || true
   chmod 771 "${DATA_DIR}"
+  # chmod -R 755 会盖掉 composer-cache 的 1777，devops 在容器内无法写缓存
+  if has_service "php"; then
+    local _ev
+    chmod -R 1777 "${DATA_DIR}/php/composer-cache" 2>/dev/null || true
+    while IFS= read -r _ev; do
+      [[ -z "$_ev" ]] && continue
+      chmod -R 1777 "${DATA_DIR}/$(_php_data_subdir "$_ev")/composer-cache" 2>/dev/null || true
+    done < <(_php_extra_list)
+  fi
 
   _lnmp_pull_images
   _seed_all_php_ext_volumes
