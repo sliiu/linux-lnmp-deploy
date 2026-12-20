@@ -55,7 +55,7 @@ spring_gradle_image() { _spring_image_or_default "${GRADLE_IMAGE:-}" "$GRADLE_IM
 _spring_read_line() {
   local f="$1" v
   [[ -f "$f" ]] || return 1
-  v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
   [[ -n "$v" ]] || return 1
   printf '%s' "$v"
 }
@@ -173,7 +173,7 @@ _spring_effective_build() {
   fi
   f="$(site_spring_build_file "$domain")"
   if [[ -f "$f" ]]; then
-    v="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]')"
+    v="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
     case "$v" in
       y|n) printf '%s' "$v"; return 0 ;;
     esac
@@ -212,7 +212,7 @@ _spring_effective_profiles() {
   fi
   f="$(site_spring_profiles_file "$domain")"
   if [[ -f "$f" ]]; then
-    v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
     [[ "$v" = "-" ]] && v=""
     printf '%s' "$v"
     return 0
@@ -228,7 +228,7 @@ _spring_effective_java_opts() {
   fi
   f="$(site_spring_java_opts_file "$domain")"
   if [[ -f "$f" ]]; then
-    v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
     printf '%s' "$v"
     return 0
   fi
@@ -407,7 +407,7 @@ _spring_write_env_file() {
 _spring_docker_network() {
   local src="" line="" name=""
   src="$(_web_container)"
-  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${src}$"; then
+  if ! _docker_name_running "$src"; then
     die "未找到正在运行的 lnmp-caddy 或 lnmp-php，无法确定 Spring 容器要加入的 Docker 网络"
   fi
   while IFS= read -r line; do

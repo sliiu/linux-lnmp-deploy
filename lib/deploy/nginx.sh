@@ -251,7 +251,7 @@ apply_site_sse_prefixes_cli() {
   local f="${NGINX_CONF}/${domain}.sse-prefixes"
   if [[ -n "${SITE_SSE_PREFIXES}" ]]; then
     local norm
-    norm=$(printf '%s' "$SITE_SSE_PREFIXES" | tr ',' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    norm=$(printf '%s' "$SITE_SSE_PREFIXES" | tr ',' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
     printf '%s\n' "$norm" > "$f"
     fix_nginx_conf_d_file "$f"
   else
@@ -272,7 +272,7 @@ interactive_sse_prefixes_maybe_for_update() {
     src="全局 LARAVEL_SSE_PREFIXES"
   fi
   cur_resolved=$(_laravel_sse_prefixes_resolve "$domain")
-  cur_one=$(printf '%s' "$cur_resolved" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  cur_one=$(printf '%s' "$cur_resolved" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
   echo ""
   info "SSE 来源:${src}  当前规则: ${cur_one:-<空>}（写入 Caddy：匹配路径关闭压缩并立即 flush；改用 --sse-prefixes）"
 }
@@ -357,7 +357,7 @@ _caddy_tls_block() {
   local domain="$1"
   local modef="${NGINX_CONF}/${domain}.tls-mode"
   local mode=""
-  [[ -f "$modef" ]] && mode="$(head -n1 "$modef" | tr -d '[:space:]')"
+  [[ -f "$modef" ]] && mode="$(head -n1 "$modef" | tr -d '[:space:]' || true)"
   if [[ "$mode" = "file" ]]; then
     ensure_placeholder_cert "$domain"
     printf '\ttls /ssl/%s/fullchain.cer /ssl/%s/%s.key\n' "$domain" "$domain" "$domain"
@@ -408,7 +408,7 @@ gen_nginx_laravel() { gen_caddy_laravel "$@"; }
 
 gen_caddy_pm2() {
   local domain="$1" port="${2:-}"
-  [[ -n "$port" ]] || port="$(pm2_port_for_site "$domain")"
+  [[ -n "$port" ]] || port="$(pm2_port_for_site "$domain" || true)"
   [[ "$port" =~ ^[0-9]+$ ]] || die "gen_caddy_pm2: 无效端口（${domain}）"
   local upstream_host
   upstream_host="$(_docker_host_gateway)"

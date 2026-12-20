@@ -6,17 +6,26 @@ _build_git_ssh_cmd() {
   printf '%s' "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
 }
 
+_devops_home() {
+  local home
+  home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
+  [[ -n "$home" ]] || return 1
+  printf '%s' "$home"
+}
+
 _devops_git() {
   local site_dir="$1"; shift
-  local git_ssh
+  local git_ssh home
   git_ssh="$(_build_git_ssh_cmd)"
   git config --global --replace-all safe.directory "${site_dir}" 2>/dev/null || true
   if [[ "$(id -un)" = "${DEVOPS_USER}" ]]; then
-    env GIT_SSH_COMMAND="$git_ssh" HOME="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6)" \
+    home="$(_devops_home)" || return 1
+    env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
       git -C "$site_dir" "$@"
   elif command -v setpriv >/dev/null 2>&1; then
+    home="$(_devops_home)" || return 1
     setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-      env GIT_SSH_COMMAND="$git_ssh" HOME="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6)" \
+      env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
       git -C "$site_dir" "$@"
   else
     runuser -u "${DEVOPS_USER}" -- env GIT_SSH_COMMAND="$git_ssh" git -C "$site_dir" "$@"
@@ -39,7 +48,7 @@ _git_recorded_branch() {
   local f
   f="$(_git_branch_file "$1")"
   [[ -f "$f" ]] || return 1
-  head -n1 "$f" | tr -d '[:space:]'
+  head -n1 "$f" | tr -d '[:space:]' || true
 }
 
 _git_fetch_checkout() {
@@ -58,7 +67,7 @@ _git_fetch_checkout() {
 }
 
 _git_pull_or_clone() {
-  local site_dir="$1" git_repo="${2:-}" git_branch="${3:-}" cur=""
+  local site_dir="$1" git_repo="${2:-}" git_branch="${3:-}" cur="" home=""
   _validate_git_repo "$git_repo" || die "无效 Git 仓库地址"
   [[ -z "$git_branch" ]] || _validate_git_ref "$git_branch" || die "无效分支名: ${git_branch}"
 
@@ -88,8 +97,9 @@ _git_pull_or_clone() {
     if [[ -n "$git_branch" ]]; then
       info "首次 clone（分支: ${git_branch}）..."
       if command -v setpriv >/dev/null 2>&1; then
+        home="$(_devops_home)" || die "无法读取 ${DEVOPS_USER} 家目录"
         setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-          env GIT_SSH_COMMAND="$git_ssh" HOME="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6)" \
+          env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
           git clone -b "$git_branch" -- "$git_repo" "$site_dir" \
           || die "git clone 失败，请检查分支名与 SSH Key"
       else
@@ -100,8 +110,9 @@ _git_pull_or_clone() {
     else
       info "首次 clone..."
       if command -v setpriv >/dev/null 2>&1; then
+        home="$(_devops_home)" || die "无法读取 ${DEVOPS_USER} 家目录"
         setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-          env GIT_SSH_COMMAND="$git_ssh" HOME="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6)" \
+          env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
           git clone -- "$git_repo" "$site_dir" \
           || die "git clone 失败，请检查 SSH Key"
       else

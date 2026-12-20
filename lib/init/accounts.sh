@@ -88,7 +88,7 @@ _ssh_allowusers_remove_user() {
 }
 
 _account_user_home() {
-  getent passwd "$1" | cut -d: -f6
+  getent passwd "$1" | cut -d: -f6 || true
 }
 
 _account_drop_docker_group() {
@@ -402,6 +402,7 @@ account_sshkey_menu_interactive() {
   _account_refuse_system_user "$name" || return 0
   local home ak
   home="$(_account_user_home "$name")"
+  [[ -n "$home" && -d "$home" ]] || { warn "无效用户或家目录"; return 0; }
   ak="${home}/.ssh/authorized_keys"
 
   while true; do

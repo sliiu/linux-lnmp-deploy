@@ -18,7 +18,7 @@ proxy_pass_for_site() {
   local domain="$1" f t
   f="$(site_proxy_pass_file "$domain")"
   if [[ -f "$f" ]]; then
-    t="$(head -n1 "$f" 2>/dev/null)"
+    t="$(head -n1 "$f" 2>/dev/null || true)"
     t="${t#"${t%%[![:space:]]*}"}"
     t="${t%"${t##*[![:space:]]}"}"
     [[ -n "$t" ]] && { printf '%s' "$t"; return 0; }
@@ -46,7 +46,7 @@ _site_type_for_domain() {
   local domain="$1" f t
   f="$(site_type_file "$domain")"
   if [[ -f "$f" ]]; then
-    t="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]')"
+    t="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
     case "$t" in
       laravel|frontend|pm2|proxy|spring) printf '%s' "$t"; return 0 ;;
     esac
@@ -167,9 +167,13 @@ _pm2_assert_name_available() {
 }
 
 _ipv4_is_local() {
-  local ip="$1"
+  local ip="$1" addrs a
   [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-  ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$ip"
+  addrs="$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true)"
+  while IFS= read -r a; do
+    [[ "$a" = "$ip" ]] && return 0
+  done <<< "$addrs"
+  return 1
 }
 
 # Web 容器访问宿主机 PM2 进程用的网关 IP（必须是宿主机本地地址）
@@ -183,16 +187,26 @@ _docker_host_gateway() {
   gw="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
   [[ "$gw" = "<no value>" ]] && gw=""
   _ipv4_is_local "$gw" && { printf '%s' "$gw"; return 0; }
-  gw="$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+  gw="$(ip -4 -o addr show docker0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)"
   [[ -n "$gw" ]] && { printf '%s' "$gw"; return 0; }
   printf '172.17.0.1'
 }
 
 _pm2_port_in_use_on_host() {
-  local port="$1"
-  ss -ltn 2>/dev/null | awk -v p=":${port}" '$4 ~ p"$" {found=1} END{exit !found}' \
-    || netstat -ltn 2>/dev/null | grep -q ":${port} " \
-    || return 1
+  local port="$1" out line
+  out="$(ss -ltn 2>/dev/null || true)"
+  if [[ -n "$out" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" =~ :${port}[[:space:]] ]] && return 0
+    done <<< "$out"
+  fi
+  out="$(netstat -ltn 2>/dev/null || true)"
+  if [[ -n "$out" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" == *":${port} "* ]] && return 0
+    done <<< "$out"
+  fi
+  return 1
 }
 
 _pm2_port_claimed_by_site() {
@@ -201,7 +215,7 @@ _pm2_port_claimed_by_site() {
     [[ -f "$f" ]] || continue
     d="$(basename "$f" .pm2-port)"
     [[ "$d" = "$exclude" ]] && continue
-    p="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]')"
+    p="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
     [[ "$p" = "$port" ]] && return 0
   done
   return 1
@@ -229,7 +243,7 @@ pm2_port_for_site() {
   local domain="$1" f p
   f="$(site_pm2_port_file "$domain")"
   [[ -f "$f" ]] || return 1
-  p="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]')"
+  p="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
   [[ "$p" =~ ^[0-9]+$ ]] || return 1
   printf '%s' "$p"
 }
@@ -246,7 +260,7 @@ pm2_start_cmd_for_site() {
   local site_dir="${WWW_ROOT}/${domain}" f cmd
   f="$(site_pm2_cmd_file "$domain")"
   if [[ -f "$f" ]]; then
-    cmd="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    cmd="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
     if [[ -n "$cmd" ]]; then
       _pm2_cmd_ok "$cmd" || die "无效 PM2 启动命令"
       printf '%s' "$cmd"
@@ -333,7 +347,7 @@ _pm2_enable_systemd() {
   home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
   [[ -n "$home" ]] || return 1
   out="$(devops_bash_c "pm2 startup systemd -u ${DEVOPS_USER} --hp ${home}" 2>&1 || true)"
-  line="$(printf '%s\n' "$out" | awk '/sudo env PATH=.*pm2 startup/ {sub(/^sudo /,""); print; exit}')"
+  line="$(printf '%s\n' "$out" | awk '/sudo env PATH=.*pm2 startup/ {sub(/^sudo /,""); print; exit}' || true)"
   if [[ -n "$line" ]]; then
     eval "$line" >/dev/null 2>&1 || true
   fi
@@ -371,7 +385,7 @@ _pm2_get_app_status() {
   local app_name="$1"
   local jlist_output status_val
   jlist_output="$(devops_bash_c "pm2 jlist 2>/dev/null" || echo "[]")"
-  [[ -z "$jlist_output" || "$jlist_output" = "[]" ]] && { echo ""; return 1; }
+  [[ -z "$jlist_output" || "$jlist_output" = "[]" ]] && { echo ""; return 0; }
   
   if command -v jq &>/dev/null; then
     status_val="$(echo "$jlist_output" | jq -r ".[] | select(.name==\"${app_name}\") | .pm2_env.status" 2>/dev/null || true)"
@@ -485,7 +499,7 @@ reload_pm2_site() {
   local site_dir="${WWW_ROOT}/${domain}" port app env_prefix
   [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || return 0
   ensure_pm2_runtime
-  port="$(pm2_port_for_site "$domain")"
+  port="$(pm2_port_for_site "$domain" || true)"
   [[ -n "$port" ]] || die "缺少 ${NGINX_CONF}/${domain}.pm2-port"
   app="$(pm2_app_name "$domain")"
   _pm2_assert_name_available "$domain" "$app"

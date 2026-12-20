@@ -768,7 +768,7 @@ PY
 _webhook_file_size() {
   local f="$1" n=0
   [[ -f "$f" ]] || { printf '0'; return 0; }
-  n="$(wc -c <"$f" 2>/dev/null | tr -d '[:space:]')"
+  n="$(wc -c <"$f" 2>/dev/null | tr -d '[:space:]' || true)"
   [[ -n "$n" && "$n" =~ ^[0-9]+$ ]] || n="$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null || echo 0)"
   printf '%s' "${n:-0}"
 }
@@ -1450,7 +1450,7 @@ _webhook_deploy_tag() {
 
 _webhook_json_release_name() {
   local body_file="$1" name
-  name="$(_webhook_parse_release_payload "$body_file" 2>/dev/null | awk -F= '$1=="rel_name"{print substr($0,index($0,"=")+1); exit}')"
+  name="$(_webhook_parse_release_payload "$body_file" 2>/dev/null | awk -F= '$1=="rel_name"{print substr($0,index($0,"=")+1); exit}' || true)"
   [[ -n "$name" ]] && { printf '%s' "$name"; return 0; }
   _webhook_json_field "$body_file" '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"'
 }

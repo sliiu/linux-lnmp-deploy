@@ -279,7 +279,7 @@ ops_notify_exception() {
   args="$(_redact_cli_args "${DEPLOY_SESSION_ARGS:-}")"
   logtail=""
   if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" ]]; then
-    logtail="$(tail -n 20 "$LOG_FILE" 2>/dev/null | sed 's/`/'"'"'/g' | _redact_log_text)"
+    logtail="$(tail -n 20 "$LOG_FILE" 2>/dev/null | sed 's/`/'"'"'/g' | _redact_log_text || true)"
   fi
   md="$(printf '**%s**\n> <font color="warning">%s</font>\n\n- 主机: `%s`\n- 站点: `%s`\n- 时间: `%s`\n- pid: `%s`' \
     "$title" "$err" "$host" "$site" "$(date '+%Y-%m-%d %H:%M:%S')" "$$")"
@@ -456,7 +456,7 @@ menu_select() {
 devops_bash_c() {
   local _fnm="${FNM_BIN_DIR:-/usr/local/fnm}"
   local _home _uid _gid _script
-  _home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6)"
+  _home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
   [[ -n "$_home" ]] || return 1
   _uid="$(id -u "${DEVOPS_USER}")"
   _gid="$(id -g "${DEVOPS_USER}")"
@@ -597,10 +597,16 @@ _php_container_os_mirror() {
   '
 }
 
+_docker_name_running() {
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  [[ $'\n'"${names}"$'\n' == *$'\n'"${1}"$'\n'* ]]
+}
+
 _web_container() {
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^lnmp-php$'; then
+  if _docker_name_running lnmp-php; then
     printf 'lnmp-php'
-  elif docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^lnmp-caddy$'; then
+  elif _docker_name_running lnmp-caddy; then
     printf 'lnmp-caddy'
   else
     printf 'lnmp-php'
@@ -632,7 +638,7 @@ caddy_reload() {
 _caddy_reload_soft() {
   local msg="${1:-Caddy 已 reload}"
   local c; c="$(_web_container)"
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${c}$"; then
+  if _docker_name_running "$c"; then
     if caddy_validate "$c"; then
       caddy_reload "$c" 2>/dev/null && ok "$msg" || warn "Caddy reload 失败"
     else

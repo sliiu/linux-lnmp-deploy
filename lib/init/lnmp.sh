@@ -967,7 +967,7 @@ _wait_container() {
   local cname="lnmp-${name}"
   [[ "$name" = lnmp-* ]] && cname="$name"
   for _ in $(seq 1 "$max"); do
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${cname}$" \
+    _docker_name_running "$cname" \
       && docker exec "$cname" true &>/dev/null && return 0
     sleep 2
   done

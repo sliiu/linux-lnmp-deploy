@@ -70,7 +70,7 @@ _status_print_hints() {
 
 _status_tls_mode() {
   local dom="$1" mode="" modef="${NGINX_CONF}/${dom}.tls-mode" cf
-  [[ -f "$modef" ]] && mode="$(head -n1 "$modef" | tr -d '[:space:]')"
+  [[ -f "$modef" ]] && mode="$(head -n1 "$modef" | tr -d '[:space:]' || true)"
   case "$mode" in
     file|auto) printf '%s' "$mode"; return 0 ;;
   esac
@@ -83,22 +83,31 @@ _status_tls_mode() {
 }
 
 _status_presented_pem() {
-  local dom="$1" pem
+  local dom="$1" raw pem="" line in_cert=0
   if command -v timeout &>/dev/null; then
-    pem="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null \
-      | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}')"
+    raw="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null || true)"
   else
-    pem="$(openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null \
-      | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}')"
+    raw="$(openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null || true)"
   fi
+  while IFS= read -r line; do
+    if [[ "$line" = *"BEGIN CERTIFICATE"* ]]; then
+      in_cert=1
+    fi
+    if [[ "$in_cert" -eq 1 ]]; then
+      pem+="${line}"$'\n'
+    fi
+    if [[ "$line" = *"END CERTIFICATE"* ]]; then
+      break
+    fi
+  done <<< "$raw"
   [[ -n "$pem" ]] || return 1
-  printf '%s\n' "$pem"
+  printf '%s' "$pem"
 }
 
 _status_presented_notafter() {
   local pem
   pem="$(_status_presented_pem "$1")" || return 1
-  printf '%s\n' "$pem" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//'
+  printf '%s\n' "$pem" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true
 }
 
 _list_ssl_label() {
@@ -116,7 +125,8 @@ _list_ssl_label() {
   fi
   cert="${SSL_DIR}/${name}/fullchain.cer"
   if [[ -f "$cert" ]]; then
-    if openssl x509 -in "$cert" -noout -subject 2>/dev/null | grep -q 'CN *= *placeholder'; then
+    subj="$(openssl x509 -in "$cert" -noout -subject 2>/dev/null || true)"
+    if [[ "$subj" =~ CN[[:space:]]*=[[:space:]]*[Pp]laceholder ]]; then
       printf '占位'
     else
       printf '有'
@@ -266,7 +276,7 @@ cmd_status() {
       _papp="$(pm2_app_name "$dom")"
       info "PM2 应用: ${_papp}  端口: ${_pport}"
       if devops_bash_c "pm2 describe '${_papp}' &>/dev/null"; then
-        _pm2_status="$(_pm2_get_app_status "$_papp")"
+        _pm2_status="$(_pm2_get_app_status "$_papp" || true)"
         if [[ "$_pm2_status" = "online" ]]; then
           ok "PM2 进程在线（状态: ${_pm2_status}）"
           devops_bash_c "pm2 describe '${_papp}' 2>/dev/null" | sed -n '1,12p' | sed 's/^/  /' || true
@@ -306,7 +316,7 @@ cmd_status() {
       cert="${SSL_DIR}/${dom}/fullchain.cer"
       recover="$0 ssl --domain=${dom} --force-ssl"
       if [[ -f "$cert" ]] && command -v openssl &>/dev/null; then
-        notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')"
+        notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
         _status_report_notafter "$cert" "$notafter" "$recover"
       elif [[ -f "$cert" ]]; then
         ok "证书文件存在: ${cert}"
@@ -366,7 +376,7 @@ cmd_status() {
         echo ""
         info "Laravel / PHP（容器: ${_scn}${_sver:+，版本声明 ${_sver}}）:"
         if docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${dom}" "$_scn" php artisan --version &>/dev/null; then
-          docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${dom}" "$_scn" php artisan --version 2>&1 | sed 's/^/  /'
+          docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${dom}" "$_scn" php artisan --version 2>&1 | sed 's/^/  /' || warn "artisan 版本输出失败"
         else
           warn "artisan 执行失败（依赖、.env、权限等，查看完整错误请手动: docker exec -u ... ${_scn} ... php artisan --version）"
         fi

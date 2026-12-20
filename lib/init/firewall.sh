@@ -11,7 +11,7 @@ _firewall_active_zones() {
 
 _firewall_target_zones() {
   local iface zone
-  iface=$(ip -o route get 1.1.1.1 2>/dev/null | awk '{print $5; exit}')
+  iface=$(ip -o route get 1.1.1.1 2>/dev/null | awk '{print $5; exit}' || true)
   if [[ -n "$iface" && "$iface" != docker0 && "$iface" != lo ]]; then
     zone="$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)"
     [[ -n "$zone" && "$zone" != "no zone" ]] && { printf '%s\n' "$zone"; return 0; }

@@ -12,7 +12,7 @@ _pm2_setup_startup() {
   home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
   unit="pm2-${DEVOPS_USER}"
   out="$(devops_bash_c "pm2 startup systemd -u ${DEVOPS_USER} --hp ${home}" 2>&1 || true)"
-  line="$(printf '%s\n' "$out" | awk '/sudo env PATH=.*pm2 startup/ {sub(/^sudo /,""); print; exit}')"
+  line="$(printf '%s\n' "$out" | awk '/sudo env PATH=.*pm2 startup/ {sub(/^sudo /,""); print; exit}' || true)"
   if [[ -n "$line" ]]; then
     eval "$line" || { warn "PM2 startup 命令执行失败"; return 1; }
   else

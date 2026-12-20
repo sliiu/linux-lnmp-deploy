@@ -4,6 +4,7 @@ _php_actual_suffix() {
   container_ok "$1" || return 0
   v=$(docker exec "$1" php -r 'echo PHP_VERSION;' 2>/dev/null) || true
   [[ -n "$v" ]] && printf '，实际 %s' "$v"
+  return 0
 }
 
 _java_status_image() {
@@ -98,8 +99,8 @@ show_status() {
   printf "  %-20s %s\n" "等保" "$_s"
 
   local _ssh_port _ssh_root
-  _ssh_port="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}')"
-  _ssh_root="$(sshd -T 2>/dev/null | awk '/^permitrootlogin / {print $2; exit}')"
+  _ssh_port="$(_sshd_effective port)"
+  _ssh_root="$(_sshd_effective permitrootlogin)"
   printf "  %-20s %s\n" "SSH 端口" "${_ssh_port:-${SSH_PORT:-22}}"
   printf "  %-20s %s\n" "SSH Root" "${_ssh_root:-${ROOT_LOGIN:-未配置}}"
   printf "  %-20s %s\n" "Devops 用户" "${DEVOPS_USER:-未配置}"
@@ -125,9 +126,9 @@ show_status() {
   while IFS= read -r _ev; do
     [[ -z "$_ev" ]] && continue
     _ec="$(_php_container_name "$_ev")"
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${_ec}$"; then
+    if container_ok "$_ec"; then
       _s="运行中 (PHP ${_ev}$(_php_actual_suffix "$_ec"))"
-    elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q "^${_ec}$"; then _s="已停止 (PHP ${_ev})"
+    elif container_any "$_ec"; then _s="已停止 (PHP ${_ev})"
     else _s="未部署 (PHP ${_ev})"; fi
     printf "  %-20s %s\n" "${_ec}" "$_s"
   done < <(_php_extra_list)

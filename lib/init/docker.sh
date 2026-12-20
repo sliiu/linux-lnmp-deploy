@@ -25,7 +25,7 @@ install_docker() {
   hr; info "安装 Docker"; echo ""
 
   if is_docker_ok; then
-    ok "Docker 已安装 ($(docker -v 2>/dev/null | head -1))"
+    ok "Docker 已安装 ($(docker -v 2>/dev/null | head -1 || echo '?'))"
   else
     if [[ -f /etc/os-release ]] && grep -q "Alibaba Cloud Linux" /etc/os-release 2>/dev/null; then
       _install_docker_alinux
@@ -175,7 +175,7 @@ _ensure_compose() {
   tmp_sum="$(mktemp)"
   fetch_url "$url" "$tmp" || { rm -f "$tmp" "$tmp_sum"; die "下载 docker-compose 失败"; }
   fetch_url "$sum_url" "$tmp_sum" || { rm -f "$tmp" "$tmp_sum"; die "下载 docker-compose 校验和失败"; }
-  expect="$(awk '{print $1}' "$tmp_sum" | tr -d '[:space:]')"
+  expect="$(awk '{print $1}' "$tmp_sum" | tr -d '[:space:]' || true)"
   _verify_sha256 "$tmp" "$expect" || { rm -f "$tmp" "$tmp_sum"; die "docker-compose 校验和不匹配"; }
   mv "$tmp" /usr/local/bin/docker-compose
   chmod +x /usr/local/bin/docker-compose
@@ -304,7 +304,12 @@ _docker_add_users() {
 }
 
 _lnmp_containers_exist() {
-  docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^lnmp-'
+  local names name
+  names="$(docker ps -a --format '{{.Names}}' 2>/dev/null || true)"
+  while IFS= read -r name; do
+    [[ "$name" == lnmp-* ]] && return 0
+  done <<< "$names"
+  return 1
 }
 
 uninstall_docker() {

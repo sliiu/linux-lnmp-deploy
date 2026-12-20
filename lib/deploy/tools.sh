@@ -39,7 +39,7 @@ env_set() {
   [[ "$val" == *$'\n'* ]] && die "env_set: ${key} 值含换行符，不支持"
   local quoted escaped_val
   quoted="\"$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
-  escaped_val=$(printf '%s' "$quoted" | sed 's/[\\&|]/\\&/g')
+  escaped_val=$(printf '%s' "$quoted" | sed 's/[\\&|]/\\&/g' || true)
   # 支持 KEY=value、KEY = value、# KEY=value；漏改会导致旧行仍被 dotenv 读入（如 DB_DATABASE = mysql）
   if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$envfile" 2>/dev/null; then
     sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${escaped_val}|" "$envfile"
@@ -50,7 +50,11 @@ env_set() {
   fi
 }
 
-container_ok() { docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${1}$"; }
+container_ok() {
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  [[ $'\n'"${names}"$'\n' == *$'\n'"${1}"$'\n'* ]]
+}
 
 # ─── 站点 PHP 版本：未指定时走默认 lnmp-php / service php ───
 _php_ver_no_dot() { printf '%s' "${1//./}"; }
@@ -60,7 +64,7 @@ site_php_version_file() { printf '%s/%s.php-version' "$NGINX_CONF" "$1"; }
 _php_ver_for_site() {
   local f; f="$(site_php_version_file "$1")"
   [[ -f "$f" ]] || { printf ''; return 0; }
-  local v; v="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]')"
+  local v; v="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
   [[ "$v" =~ ^[0-9]+\.[0-9]+$ ]] && printf '%s' "$v" || printf ''
 }
 
@@ -91,7 +95,9 @@ _php_container_for_site() {
 
 _iter_php_containers() {
   # 默认 lnmp-php 在最前；其余 lnmp-phpNN（与 compose container_name 一致）按数值升序
-  docker ps --format '{{.Names}}' 2>/dev/null \
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  printf '%s\n' "$names" \
     | awk '
       $0 == "lnmp-php" { has_def = 1; next }
       $0 ~ /^lnmp-php[0-9]+$/ {

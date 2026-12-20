@@ -23,7 +23,7 @@ check_cert_expiry() {
     return 1
   fi
   local notafter enddate_epoch now_epoch
-  notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/notAfter=//')"
+  notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/notAfter=//' || true)"
   enddate_epoch="$(date -d "$notafter" +%s 2>/dev/null || date -j -f "%b %d %T %Y %Z" "$notafter" +%s 2>/dev/null || echo 0)"
   now_epoch="$(date +%s)"
   if [[ "$enddate_epoch" -le 0 ]]; then
@@ -117,10 +117,10 @@ _collect_ssl_dns_creds_interactive() {
 
 _host_local_addrs() {
   {
-    ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
-    ip -6 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
-    hostname -I 2>/dev/null | tr ' ' '\n'
-  } | sed '/^$/d' | grep -vE '^(127\.|::1$)' | sort -u
+    ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true
+    ip -6 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true
+    hostname -I 2>/dev/null | tr ' ' '\n' || true
+  } | sed '/^$/d' | grep -vE '^(127\.|::1$)' | sort -u || true
 }
 
 _dns_lookup_addrs() {

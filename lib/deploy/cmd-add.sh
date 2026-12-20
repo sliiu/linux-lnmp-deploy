@@ -880,7 +880,7 @@ _cmd_add_webhook_release_site() {
   if [[ "$SITE_TYPE" = "pm2" ]]; then
     gen_nginx_pm2 "$domain"
     _nginx_reload_or_die
-    ok "Caddy 反代已生成（→ $(_docker_host_gateway):$(pm2_port_for_site "$domain")）"
+    ok "Caddy 反代已生成（→ $(_docker_host_gateway):$(pm2_port_for_site "$domain" || echo '?')）"
   else
     gen_nginx_frontend "$domain" ""
     _nginx_reload_or_die
@@ -912,7 +912,7 @@ _cmd_add_webhook_release_site() {
   if [[ "$SITE_TYPE" = "pm2" ]]; then
     ok "PM2 Webhook Release 站点已注册"
     info "目录: ${WWW_ROOT}/${domain}"
-    info "PM2 端口: $(pm2_port_for_site "$domain")（待 webhook 推送后启动）"
+    info "PM2 端口: $(pm2_port_for_site "$domain" || echo '?')（待 webhook 推送后启动）"
     info "下一步: 配置 .env.production → $0 webhook setup → CI 推送 gateway-release"
   else
     ok "前端 Webhook Release 站点已注册"
@@ -1316,7 +1316,7 @@ cmd_add() {
     fi
     gen_nginx_pm2 "$DOMAIN"
     _nginx_reload_or_die
-    ok "Caddy 反代已生成（→ $(_docker_host_gateway):$(pm2_port_for_site "$DOMAIN")）"
+    ok "Caddy 反代已生成（→ $(_docker_host_gateway):$(pm2_port_for_site "$DOMAIN" || echo '?')）"
   elif [[ "$SITE_TYPE" = "spring" ]]; then
     mkdir -p "${WWW_ROOT}/${DOMAIN}/.well-known/acme-challenge"
     chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${DOMAIN}/.well-known" 2>/dev/null || true
@@ -1406,7 +1406,7 @@ cmd_add() {
     ok "PM2 站点部署完成"
     info "访问: https://${DOMAIN}"
     info "目录: ${WWW_ROOT}/${DOMAIN}"
-    info "PM2: $(pm2_app_name "$DOMAIN")  端口: $(pm2_port_for_site "$DOMAIN")"
+    info "PM2: $(pm2_app_name "$DOMAIN")  端口: $(pm2_port_for_site "$DOMAIN" || echo '?')"
     info "日志: su - ${DEVOPS_USER} -c 'pm2 logs $(pm2_app_name "$DOMAIN")'"
     if [[ "${WEBHOOK_ENABLE:-0}" -eq 1 || -n "${WEBHOOK_MODE:-}" ]]; then
       info "请执行: $0 webhook setup（若尚未安装监听）"

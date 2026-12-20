@@ -48,9 +48,24 @@ _ssh_current_operator() {
   fi
 }
 
+_sshd_effective() {
+  local key="$1" dump line k v
+  dump="$(sshd -T 2>/dev/null || true)"
+  [[ -n "$dump" ]] || return 0
+  while IFS= read -r line; do
+    k="${line%% *}"
+    v="${line#* }"
+    if [[ "$k" = "$key" ]]; then
+      printf '%s' "$v"
+      return 0
+    fi
+  done <<< "$dump"
+  return 0
+}
+
 _ssh_password_login_disabled() {
   local v
-  v="$(sshd -T 2>/dev/null | awk '/^passwordauthentication / {print $2; exit}')"
+  v="$(_sshd_effective passwordauthentication)"
   [[ "$v" = "no" ]]
 }
 
@@ -176,13 +191,16 @@ _ssh_set_directive() {
 }
 
 _sudo_keep_cloud_nopasswd() {
-  local u hash f=/etc/sudoers.d/zz-cloud-nopasswd lines=""
+  local u hash hash_line f=/etc/sudoers.d/zz-cloud-nopasswd lines=""
   for u in "${SUDO_USER:-}" $(_ssh_cloud_logins); do
     [[ -n "$u" && "$u" != "root" ]] || continue
     id "$u" &>/dev/null || continue
-    hash=$(getent shadow "$u" 2>/dev/null | cut -d: -f2)
+    hash_line="$(getent shadow "$u" 2>/dev/null || true)"
+    [[ -n "$hash_line" ]] || continue
+    hash="${hash_line#*:}"
+    hash="${hash%%:*}"
     case "$hash" in
-      ""|"!"|"*"|"!!"|!*) ;;
+      "!"|"*"|"!!"|!*) ;;
       *) continue ;;
     esac
     lines+="${u} ALL=(ALL) NOPASSWD:ALL"$'\n'
@@ -220,7 +238,7 @@ install_ssh() {
   esac
 
   # 必须在写入新 Port 之前读取，否则 sshd -T 会返回新端口，旧端口关不掉
-  old_port="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}')"
+  old_port="$(_sshd_effective port)"
   if [[ -z "$old_port" ]]; then
     old_port="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2; exit}' "$sshd_conf" 2>/dev/null || true)"
   fi
@@ -277,7 +295,7 @@ uninstall_ssh() {
   if [[ -f "${sshd_conf}.pristine" ]]; then
     cp "${sshd_conf}.pristine" "$sshd_conf"
     sshd -t || die "恢复后的 sshd 配置无效"
-    restored_port="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}')"
+    restored_port="$(_sshd_effective port)"
     [[ -n "$restored_port" ]] || restored_port=22
     if declare -F _firewall_allow_port &>/dev/null; then
       if is_firewall_on || systemctl is-enabled firewalld &>/dev/null; then
@@ -424,7 +442,10 @@ setup_devops_user() {
     _useradd_login "${DEVOPS_USER}" || die "创建用户失败"
     printf '%s:%s\n' "${DEVOPS_USER}" "$pwd" | chpasswd || die "设置密码失败"
     _account_passwd_ready "${DEVOPS_USER}"
-    chmod 700 "$(getent passwd "${DEVOPS_USER}" | cut -d: -f6)"
+    local _dhome
+    _dhome="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
+    [[ -n "$_dhome" && -d "$_dhome" ]] || die "无法读取 ${DEVOPS_USER} 家目录"
+    chmod 700 "$_dhome"
     ok "${DEVOPS_USER} 创建完成"
   else
     ok "${DEVOPS_USER} 已存在"
@@ -496,7 +517,8 @@ setup_wheel_user() {
   usermod -aG lnmp-deploy "${WHEEL_USER}" 2>/dev/null || true
   _account_maybe_docker_group "${WHEEL_USER}"
   local _whome
-  _whome="$(getent passwd "${WHEEL_USER}" | cut -d: -f6)"
+  _whome="$(getent passwd "${WHEEL_USER}" | cut -d: -f6 || true)"
+  [[ -n "$_whome" && -d "$_whome" ]] || die "无法读取 ${WHEEL_USER} 家目录"
   mkdir -p "${_whome}/.ssh"
   chmod 700 "${_whome}/.ssh"
   chown -R "${WHEEL_USER}:${WHEEL_USER}" "${_whome}/.ssh"

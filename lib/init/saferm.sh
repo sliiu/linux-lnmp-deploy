@@ -263,7 +263,7 @@ deletefiles() {
 # Add function to get folder size (in MB)
 get_folder_size() {
 	local folder="$1"
-	local size=$(du -sm "$folder" | cut -f1)
+	local size=$(du -sm "$folder" | cut -f1 || true)
 	echo "$size"
 }
 
