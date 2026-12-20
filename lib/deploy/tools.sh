@@ -231,13 +231,23 @@ ensure_composer_in_lnmp_php() {
   else
     info "在 ${cname} 内安装 Composer ${want_major}.x（PHP ${php_ver}）..."
   fi
-  # 容器内可能既无 curl 也无 wget；优先 wget（alpine 自带 busybox wget），失败则装 curl
-  docker exec -u root "$cname" sh -c \
-    "( command -v curl >/dev/null 2>&1 && curl -fsSL https://getcomposer.org/installer ) \
-     || ( command -v wget >/dev/null 2>&1 && wget -qO- https://getcomposer.org/installer ) \
-     | php -- --install-dir=/usr/local/bin --filename=composer --${want_major}" \
-    || die "${cname} 内安装 Composer 失败"
+  docker exec -u root -e "_COMPOSER_MAJOR=${want_major}" "$cname" sh -c '
+    set -e
+    inst=/tmp/composer-setup.php
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL https://getcomposer.org/installer -o "$inst"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -qO "$inst" https://getcomposer.org/installer
+    else
+      echo "容器内没有 curl 或 wget，无法下载 Composer 安装器" >&2
+      exit 1
+    fi
+    php "$inst" --install-dir=/usr/local/bin --filename=composer --"${_COMPOSER_MAJOR}"
+    rm -f "$inst"
+  ' || die "${cname} 内安装 Composer 失败"
   docker exec -u root "$cname" chmod 755 /usr/local/bin/composer 2>/dev/null || true
+  docker exec "$cname" sh -c 'command -v composer >/dev/null 2>&1' \
+    || die "${cname} 内安装 Composer 后仍找不到 composer"
 }
 
 ensure_lnmp_php_laravel_extensions() {

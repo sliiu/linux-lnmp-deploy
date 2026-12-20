@@ -90,7 +90,9 @@ setup_laravel() {
   docker exec -u "${uid}:${gid}" -e COMPOSER_CACHE_DIR=/tmp/composer-cache "$cname" \
     composer install \
     --working-dir="${CONTAINER_WWW}/${domain}" \
-    --no-dev --no-interaction --optimize-autoloader --no-progress --prefer-dist
+    --no-dev --no-interaction --optimize-autoloader --no-progress --prefer-dist \
+    || die "composer install 失败（${domain}）"
+  [[ -f "${site_dir}/vendor/autoload.php" ]] || die "composer install 后仍缺少 ${site_dir}/vendor/autoload.php"
 
   chmod -R 775 "${site_dir}/storage" "${site_dir}/bootstrap/cache"
   chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}/storage" "${site_dir}/bootstrap/cache"
@@ -103,7 +105,7 @@ setup_laravel() {
   fi
 
   info "artisan key:generate..."
-  docker_php_artisan "$domain" key:generate --force
+  docker_php_artisan "$domain" key:generate --force || die "artisan key:generate 失败（${domain}）"
 
   info "artisan storage:link..."
   docker_php_artisan "$domain" storage:link --force 2>/dev/null \
@@ -1454,7 +1456,9 @@ cmd_update() {
     docker exec -u "${uid}:${gid}" -e COMPOSER_CACHE_DIR=/tmp/composer-cache "$cname" \
       composer install \
       --working-dir="${CONTAINER_WWW}/${DOMAIN}" \
-      --no-dev --no-interaction --optimize-autoloader --no-progress --prefer-dist
+      --no-dev --no-interaction --optimize-autoloader --no-progress --prefer-dist \
+      || die "composer install 失败（${DOMAIN}）"
+    [[ -f "${site_dir}/vendor/autoload.php" ]] || die "composer install 后仍缺少 ${site_dir}/vendor/autoload.php"
 
     chmod -R 775 "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true
     chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true
