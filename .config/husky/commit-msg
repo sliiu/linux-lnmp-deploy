@@ -1,7 +1,7 @@
 #!/bin/sh
 # ============================================================
 #  commit-msg hook
-#  1. 校验是否关联 Issue（三种格式均可）
+#  1. 校验是否关联 Issue（#123 / I123 / Issue URL）
 #  2. 调用 commitlint 校验 Conventional Commits 格式
 # ============================================================
 
@@ -23,14 +23,12 @@ if echo "$commit_msg" | grep -qiE "^(wip|WIP)[[:space:]:!]"; then
 fi
 
 # ── Issue 关联校验 ──────────────────────────────────────────
-# 支持格式：
-#   GitHub 风格:    Closes #123 | Fixes #IHQ475 | Refs I456 | Closes IHQ5YM
-#   Gitee 小写风格: closes #ihq5ym | fix #ihq5ym | link #ihq5ym
-#   纯编号:         #123 | #IHQ475 | I456 | IHQ5YM | #ihq5ym
-#   Issue URL:      https://github.com/.../issues/123
-#                   https://gitee.com/.../issues/IHQ5YM
-# 注意：支持 GitHub 风格和 Gitee 小写风格（带或不带 # 前缀）
-ISSUE_PATTERN='(Closes|Fixes|Refs|closes|fixes|close|fix|link|linked|linking|relate|related|relating)[[:space:]]+(#[A-Za-z0-9]+|I[0-9]+|[A-Za-z][A-Za-z0-9]+)|(#[A-Za-z0-9]+|I[0-9]+|[A-Za-z][A-Za-z0-9]+)|https://(github|gitee)\.com/[^/]+/[^/]+/issues/([A-Za-z0-9]+)'
+# 只接受带前缀的编号或 Issue URL，普通单词（如 main、login）不能通过：
+#   #123 | #ihq5ym | I123
+#   Closes #123 | Fixes #ihq5ym | Refs I123
+#   https://github.com/.../issues/123
+#   https://gitee.com/.../issues/IHQ5YM
+ISSUE_PATTERN='(^|[^A-Za-z0-9_])(#[A-Za-z0-9]+|I[0-9]+)([^A-Za-z0-9_]|$)|https://(github|gitee)\.com/[^[:space:]]+/issues/[A-Za-z0-9]+'
 
 # 提取远程仓库信息用于错误提示
 REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
@@ -45,7 +43,7 @@ if ! echo "$commit_msg" | grep -qE "$ISSUE_PATTERN"; then
     printf "${RED}${BOLD}  ║  ✖  提交被拒绝：必须关联 Issue              ║${RESET}\n"
     printf "${RED}${BOLD}  ╚══════════════════════════════════════════════╝${RESET}\n"
     printf "\n"
-    
+
     if [ "$IS_GITEE" = "true" ]; then
         printf "${YELLOW}${BOLD}  📍 检测到 Gitee 仓库，Issue 格式说明:${RESET}\n\n"
         printf "${CYAN}  Gitee Issue 格式（推荐小写）:${RESET}\n"
@@ -78,7 +76,7 @@ if ! echo "$commit_msg" | grep -qE "$ISSUE_PATTERN"; then
         printf "${DIM}    feat: 新功能 https://github.com/user/repo/issues/99${RESET}\n"
         printf "${DIM}    fix:  修复 https://gitee.com/user/repo/issues/IHQ475${RESET}\n\n"
     fi
-    
+
     printf "${YELLOW}  💡 使用 ${BOLD}pnpm commit${RESET}${YELLOW} 可通过交互式界面自动填写${RESET}\n\n"
     exit 1
 fi

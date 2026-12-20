@@ -29,6 +29,93 @@ _adding_webhook_release_site() {
 
 _webhook_history_file() { printf '%s/%s/history.tsv' "$WEBHOOK_HISTORY_DIR" "$1"; }
 _webhook_lock_file()    { printf '%s/%s/.deploy.lock' "$WEBHOOK_HISTORY_DIR" "$1"; }
+_webhook_flock_file()   { printf '%s/%s/.deploy.flock' "$WEBHOOK_HISTORY_DIR" "$1"; }
+_webhook_delivery_dir() { printf '%s/deliveries' "$WEBHOOK_DIR"; }
+_webhook_incoming_dir() { printf '%s/incoming' "$WEBHOOK_DIR"; }
+
+_webhook_realpath() {
+  local p="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$p"
+  elif readlink -f "$p" >/dev/null 2>&1; then
+    readlink -f "$p"
+  else
+    python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$p"
+  fi
+}
+
+_webhook_incoming_file_ok() {
+  local f="$1" dir real incoming expected
+  [[ -n "$f" && -f "$f" && ! -L "$f" ]] || return 1
+  incoming="$(_webhook_incoming_dir)"
+  [[ -d "$incoming" && ! -L "$incoming" && ! -L "${WEBHOOK_DIR}" ]] || return 1
+  dir="$(_webhook_realpath "$incoming")" || return 1
+  expected="$(_webhook_realpath "${DATA_DIR}")/webhook/incoming" || return 1
+  [[ "$dir" = "$expected" ]] || return 1
+  real="$(_webhook_realpath "$f")" || return 1
+  case "$real" in
+    "$dir"/*) return 0 ;;
+  esac
+  return 1
+}
+
+_webhook_assert_incoming_file() {
+  _webhook_incoming_file_ok "$1" || die "webhook 文件必须位于 $(_webhook_incoming_dir)"
+}
+
+_webhook_handle_tmp_dir() {
+  printf '%s/handle-tmp' "$WEBHOOK_DIR"
+}
+
+_webhook_snapshot_incoming() {
+  local src="$1" dest_dir incoming
+  _webhook_assert_incoming_file "$src"
+  dest_dir="$(_webhook_handle_tmp_dir)"
+  incoming="$(_webhook_incoming_dir)"
+  mkdir -p "$dest_dir"
+  chmod 700 "$dest_dir"
+  python3 - "$src" "$incoming" "$dest_dir" <<'PY'
+import os, stat, sys, tempfile
+src, incoming, dest_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+name = os.path.basename(src)
+if name in ("", ".", "..") or "/" in name:
+    raise SystemExit(1)
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+dirfd = os.open(incoming, dir_flags)
+try:
+    fd = os.open(name, file_flags, dir_fd=dirfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(1)
+        out = tempfile.NamedTemporaryFile(delete=False, dir=dest_dir, prefix="handle-")
+        with os.fdopen(fd, "rb") as inf, open(out.name, "wb") as ouf:
+            fd = None
+            while True:
+                chunk = inf.read(65536)
+                if not chunk:
+                    break
+                ouf.write(chunk)
+        os.chmod(out.name, 0o600)
+        print(out.name)
+    finally:
+        if fd is not None:
+            os.close(fd)
+finally:
+    os.close(dirfd)
+PY
+}
+
+WEBHOOK_MAX_BODY_BYTES="${WEBHOOK_MAX_BODY_BYTES:-5242880}"
+WEBHOOK_LOCK_WAIT="${WEBHOOK_LOCK_WAIT:-1800}"
+_WEBHOOK_LOCK_FD=""
+_WEBHOOK_LOCK_DOMAIN=""
+
+_webhook_secret_prefix() {
+  local s="${1:-}"
+  printf '%s' "${s:0:8}"
+}
 
 # 收集站点 webhook secret：CLI --webhook-secret 优先；更新时保留原值；否则交互输入（必填）
 _webhook_collect_secret() {
@@ -91,13 +178,14 @@ _webhook_read_kv() {
   local file="$1" key="$2" line k v
   [[ -f "$file" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%%#*}"
+    line="${line%$'\r'}"
     line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" || "$line" != *=* ]] && continue
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" != *=* ]] && continue
     k="${line%%=*}"; v="${line#*=}"
     k="${k#"${k%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
-    [[ "$k" = "$key" ]] && { printf '%s' "$v"; return 0; }
+    v="${v%$'\r'}"
+    [[ "$k" = "$key" ]] && { printf '%s' "$(_webhook_unquote_env_value "$v")"; return 0; }
   done < "$file"
   return 1
 }
@@ -181,25 +269,29 @@ _webhook_write_site_config() {
     cat > "$f" <<EOF
 enabled=1
 mode=release
-git_repo=${git_repo}
-release_name=${release_name}
-secret=${secret}
+git_repo=$(_webhook_quote_env_value "$git_repo")
+release_name=$(_webhook_quote_env_value "$release_name")
+secret=$(_webhook_quote_env_value "$secret")
 incremental=${inc}
 EOF
   else
     cat > "$f" <<EOF
 enabled=1
-mode=${mode}
-git_repo=${git_repo}
-release_name=${release_name}
-secret=${secret}
+mode=$(_webhook_quote_env_value "$mode")
+git_repo=$(_webhook_quote_env_value "$git_repo")
+release_name=$(_webhook_quote_env_value "$release_name")
+secret=$(_webhook_quote_env_value "$secret")
 EOF
   fi
-  [[ -n "${WEBHOOK_SITE_GITHUB_TOKEN:-}" ]] && printf 'github_token=%s\n' "$WEBHOOK_SITE_GITHUB_TOKEN" >> "$f"
-  [[ -n "${WEBHOOK_SITE_GITEE_TOKEN:-}" ]] && printf 'gitee_token=%s\n' "$WEBHOOK_SITE_GITEE_TOKEN" >> "$f"
-  [[ -n "${WEBHOOK_ASSET_NAME:-}" ]] && printf 'asset_name=%s\n' "$WEBHOOK_ASSET_NAME" >> "$f"
-  [[ -n "${WEBHOOK_ASSET_MIRROR_URL:-}" ]] && printf 'asset_mirror_url=%s\n' "$WEBHOOK_ASSET_MIRROR_URL" >> "$f"
+  [[ -n "${WEBHOOK_SITE_GITHUB_TOKEN:-}" ]] && printf 'github_token=%s\n' "$(_webhook_quote_env_value "$WEBHOOK_SITE_GITHUB_TOKEN")" >> "$f"
+  [[ -n "${WEBHOOK_SITE_GITEE_TOKEN:-}" ]] && printf 'gitee_token=%s\n' "$(_webhook_quote_env_value "$WEBHOOK_SITE_GITEE_TOKEN")" >> "$f"
+  [[ -n "${WEBHOOK_ASSET_NAME:-}" ]] && printf 'asset_name=%s\n' "$(_webhook_quote_env_value "$WEBHOOK_ASSET_NAME")" >> "$f"
+  [[ -n "${WEBHOOK_ASSET_MIRROR_URL:-}" ]] && printf 'asset_mirror_url=%s\n' "$(_webhook_quote_env_value "$WEBHOOK_ASSET_MIRROR_URL")" >> "$f"
   chmod 600 "$f"
+  if id "${DEVOPS_USER}" &>/dev/null; then
+    chown "root:${DEVOPS_USER}" "$f" 2>/dev/null || true
+    chmod 640 "$f"
+  fi
   printf '%s' "$secret"
 }
 
@@ -225,6 +317,62 @@ _webhook_site_download_token() {
   printf '%s' "$(_webhook_trim_token "${WEBHOOK_GITHUB_TOKEN:-${WEBHOOK_GITEE_TOKEN:-}}")"
 }
 
+_webhook_unquote_env_value() {
+  local v="${1:-}"
+  if command -v python3 &>/dev/null; then
+    python3 -c 'import ast, shlex, sys
+s = sys.argv[1]
+if s.startswith("$'\''") and s.endswith("'\''"):
+    try:
+        print(ast.literal_eval("'\''" + s[2:-1] + "'\''"), end="")
+    except Exception:
+        print(s, end="")
+    raise SystemExit(0)
+if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\''\"":
+    try:
+        xs = shlex.split(s, posix=True)
+        print(xs[0] if xs else "", end="")
+    except ValueError:
+        print(s, end="")
+    raise SystemExit(0)
+print(s, end="")
+' "$v"
+    return 0
+  fi
+  if [[ "$v" == \'*\' ]]; then
+    v="${v:1:${#v}-2}"
+    v="${v//\'\\\'\'/\'}"
+  elif [[ "$v" == \"*\" ]]; then
+    v="${v:1:${#v}-2}"
+  fi
+  printf '%s' "$v"
+}
+
+_webhook_quote_env_value() {
+  local v="${1:-}"
+  if command -v python3 &>/dev/null; then
+    python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]), end="")' "$v"
+    return 0
+  fi
+  printf '%s' "$(_shell_quote "$v")"
+}
+
+_webhook_load_env_file() {
+  local file="$1" line k raw v
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    [[ "$line" != *=* ]] && continue
+    k="${line%%=*}"; raw="${line#*=}"
+    k="${k#"${k%%[![:space:]]*}"}"; k="${k%"${k##*[![:space:]]}"}"
+    [[ "$k" == WEBHOOK_* ]] || continue
+    v="$(_webhook_unquote_env_value "$raw")"
+    printf -v "$k" '%s' "$v"
+  done < "$file"
+}
+
 _webhook_load_listener_env() {
   local _pm="${WEBHOOK_PUBLIC_MODE:-}" _bind="${WEBHOOK_BIND:-}" _port="${WEBHOOK_PORT:-}" \
         _path="${WEBHOOK_PATH:-}" _proxy="${WEBHOOK_PROXY_DOMAIN:-}" _notify="${WEBHOOK_NOTIFY_URL:-}"
@@ -233,13 +381,8 @@ _webhook_load_listener_env() {
   WEBHOOK_PATH="${WEBHOOK_PATH:-/hooks}"
   WEBHOOK_PUBLIC_MODE="${WEBHOOK_PUBLIC_MODE:-local}"
   WEBHOOK_PROXY_DOMAIN="${WEBHOOK_PROXY_DOMAIN:-}"
-  if [[ -f "${CONF_FILE:-/etc/lnmp-env.conf}" ]]; then
-    # shellcheck disable=SC1090
-    source "${CONF_FILE:-/etc/lnmp-env.conf}" 2>/dev/null || true
-  fi
   if [[ -f "$WEBHOOK_LISTENER_ENV" ]]; then
-    # shellcheck disable=SC1090
-    source "$WEBHOOK_LISTENER_ENV"
+    _webhook_load_env_file "$WEBHOOK_LISTENER_ENV"
   fi
   [[ -n "$_pm" ]]    && WEBHOOK_PUBLIC_MODE="$_pm"
   [[ -n "$_bind" ]]  && WEBHOOK_BIND="$_bind"
@@ -252,79 +395,151 @@ _webhook_load_listener_env() {
   fi
 }
 
-_webhook_acquire_lock() {
-  local domain="$1"
-  local lf holder
-  lf="$(_webhook_lock_file "$domain")"
-  mkdir -p "$(dirname "$lf")"
-  if ( set -o noclobber; echo "$$" > "$lf" ) 2>/dev/null; then
+_webhook_nginx_bind_addr() {
+  local gw=""
+  gw="$(_docker_host_gateway 2>/dev/null || true)"
+  if [[ -n "$gw" ]] && _ipv4_is_local "$gw"; then
+    printf '%s' "$gw"
     return 0
   fi
-  holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
-  if [[ -n "$holder" && "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
-    warn "站点 ${domain} 陈旧部署锁（pid ${holder} 已退出），已清除并重试"
-    rm -f "$lf"
-    if ( set -o noclobber; echo "$$" > "$lf" ) 2>/dev/null; then
-      return 0
-    fi
-    holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
+  printf '127.0.0.1'
+}
+
+_webhook_acquire_lock() {
+  local domain="$1"
+  local lf ff holder
+  lf="$(_webhook_lock_file "$domain")"
+  ff="$(_webhook_flock_file "$domain")"
+  mkdir -p "$(dirname "$lf")"
+  command -v flock >/dev/null 2>&1 || { warn "缺少 flock，无法获取站点 ${domain} 部署锁"; return 1; }
+  if [[ -n "${_WEBHOOK_LOCK_FD:-}" && "${_WEBHOOK_LOCK_DOMAIN:-}" = "$domain" ]]; then
+    return 0
   fi
-  warn "站点 ${domain} 正在部署中（锁 pid=${holder:-?}），跳过"
-  return 1
+  exec {_WEBHOOK_LOCK_FD}>>"$ff" || { warn "无法打开站点 ${domain} 部署锁"; return 1; }
+  info "等待站点 ${domain} 部署锁..."
+  if ! flock -w "${WEBHOOK_LOCK_WAIT:-1800}" "$_WEBHOOK_LOCK_FD"; then
+    eval "exec ${_WEBHOOK_LOCK_FD}>&-"
+    _WEBHOOK_LOCK_FD=""
+    warn "等待站点 ${domain} 部署锁超时"
+    return 1
+  fi
+  holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
+  if [[ -n "$holder" && "$holder" =~ ^[0-9]+$ && "$holder" != "$$" ]] && kill -0 "$holder" 2>/dev/null; then
+    warn "站点 ${domain} 部署锁仍由 pid ${holder} 持有，继续等待 flock"
+  fi
+  printf '%s\n' "$$" > "$lf"
+  _WEBHOOK_LOCK_DOMAIN="$domain"
+  return 0
 }
 
 _webhook_release_lock() {
   local domain="$1"
-  rm -f "$(_webhook_lock_file "$domain")" 2>/dev/null || true
+  local lf holder
+  lf="$(_webhook_lock_file "$domain")"
+  holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
+  if [[ "$holder" = "$$" ]]; then
+    rm -f "$lf" 2>/dev/null || true
+  fi
+  if [[ -n "${_WEBHOOK_LOCK_FD:-}" && "${_WEBHOOK_LOCK_DOMAIN:-}" = "$domain" ]]; then
+    flock -u "$_WEBHOOK_LOCK_FD" 2>/dev/null || true
+    eval "exec ${_WEBHOOK_LOCK_FD}>&-"
+    _WEBHOOK_LOCK_FD=""
+    _WEBHOOK_LOCK_DOMAIN=""
+  fi
+}
+
+_webhook_trim_history() {
+  local domain="$1" hf dir line bid
+  local -a keep=()
+  hf="$(_webhook_history_file "$domain")"
+  dir="$(dirname "$hf")"
+  [[ -f "$hf" ]] || return 0
+  tail -n 20 "$hf" > "${hf}.tmp" 2>/dev/null && mv "${hf}.tmp" "$hf" || return 1
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    bid="${line##*|}"
+    [[ -n "$bid" ]] && keep+=("$bid")
+  done < "$hf"
+  local d k found
+  shopt -s nullglob
+  for d in "$dir"/*; do
+    [[ -d "$d" ]] || continue
+    found=0
+    for k in "${keep[@]+"${keep[@]}"}"; do
+      [[ "$d" = "$k" ]] && { found=1; break; }
+    done
+    [[ "$found" -eq 1 ]] && continue
+    rm -rf "$d"
+  done
+  shopt -u nullglob
 }
 
 _webhook_backup_site() {
   local domain="$1" version="$2" mode="$3"
   local site_dir="${WWW_ROOT}/${domain}"
-  local ts bid hf meta
+  local ts bid hf meta st_now ref=""
   ts="$(date '+%Y%m%d%H%M%S')"
   bid="${WEBHOOK_HISTORY_DIR}/${domain}/${ts}_${version//\//_}"
   hf="$(_webhook_history_file "$domain")"
-  mkdir -p "$bid" "$(dirname "$hf")"
+  mkdir -p "$bid" "$(dirname "$hf")" || { warn "无法创建备份目录 ${bid}"; return 1; }
 
-  local st_now ref=""
   st_now="$(_site_type_for_domain "$domain")"
-  if [[ "$st_now" = "spring" || -f "${site_dir}/artisan" ]]; then
-    if [[ -d "${site_dir}/.git" ]]; then
-      ref="$(su - "${DEVOPS_USER}" -c "cd '${site_dir}' && git rev-parse HEAD 2>/dev/null" || true)"
-    fi
-    meta="${bid}/meta.conf"
-    if [[ "$st_now" = "spring" ]]; then
+  meta="${bid}/meta.conf"
+  case "$st_now" in
+    laravel|spring)
+      if [[ -d "${site_dir}/.git" ]]; then
+        ref="$(_devops_git "$site_dir" rev-parse HEAD 2>/dev/null || true)"
+      fi
+      if [[ -z "$ref" ]]; then
+        warn "站点 ${domain} 预部署备份失败：无法记录 git_ref"
+        rm -rf "$bid"
+        return 1
+      fi
+      _validate_git_ref "$ref" || { warn "站点 ${domain} 预部署备份失败：无效 git_ref"; rm -rf "$bid"; return 1; }
+      if [[ "$st_now" = "laravel" ]] && declare -F dump_site_database >/dev/null 2>&1; then
+        dump_site_database "$domain" "${bid}/db.sql" || { warn "站点 ${domain} 预部署数据库备份失败"; rm -rf "$bid"; return 1; }
+      fi
       cat > "$meta" <<EOF
 mode=${mode}
 version=${version}
 git_ref=${ref}
-site_type=spring
+site_type=${st_now}
 EOF
-    else
+      ;;
+    *)
       cat > "$meta" <<EOF
 mode=${mode}
 version=${version}
-git_ref=${ref}
-site_type=laravel
+site_type=${st_now}
 EOF
-    fi
-  else
-    meta="${bid}/meta.conf"
-    cat > "$meta" <<EOF
-mode=${mode}
-version=${version}
-site_type=frontend
-EOF
-    if [[ -d "$site_dir" ]]; then
-      rsync -a --delete "${site_dir}/" "${bid}/snapshot/" 2>/dev/null \
-        || cp -a "${site_dir}/." "${bid}/snapshot/" 2>/dev/null || true
-    fi
-  fi
+      if [[ -d "$site_dir" ]]; then
+        mkdir -p "${bid}/snapshot" || { warn "无法创建 snapshot 目录"; rm -rf "$bid"; return 1; }
+        if ! rsync -a --delete "${site_dir}/" "${bid}/snapshot/" 2>/dev/null; then
+          if ! cp -a "${site_dir}/." "${bid}/snapshot/"; then
+            warn "站点 ${domain} 预部署备份失败"
+            rm -rf "$bid"
+            return 1
+          fi
+        fi
+      fi
+      ;;
+  esac
+  [[ -f "$meta" ]] || { warn "写入备份 meta 失败"; rm -rf "$bid"; return 1; }
 
-  printf '%s|%s|%s|%s\n' "$ts" "$version" "$mode" "$bid" >> "$hf"
-  tail -n 20 "$hf" > "${hf}.tmp" 2>/dev/null && mv "${hf}.tmp" "$hf" || true
+  printf '%s|%s|%s|%s\n' "$ts" "$version" "$mode" "$bid" >> "$hf" || { warn "写入部署历史失败"; rm -rf "$bid"; return 1; }
+  _webhook_trim_history "$domain" || warn "清理过期备份目录失败"
   printf '%s' "$bid"
+}
+
+_webhook_history_count() {
+  local domain="$1" hf line n=0
+  hf="$(_webhook_history_file "$domain")"
+  [[ -f "$hf" ]] || { printf '0'; return 0; }
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    n=$((n + 1))
+  done < "$hf"
+  printf '%s' "$n"
 }
 
 _webhook_list_history() {
@@ -359,11 +574,16 @@ _webhook_restore_backup() {
   [[ -f "$meta" ]] || die "缺少 meta.conf"
 
   st="$(_webhook_read_kv "$meta" site_type)"
+  [[ -n "$st" ]] || st="$(_site_type_for_domain "$domain")"
   if [[ "$st" = "laravel" || "$st" = "spring" ]]; then
     local ref; ref="$(_webhook_read_kv "$meta" git_ref)"
     [[ -n "$ref" ]] || die "备份无 git_ref"
+    _validate_git_ref "$ref" || die "无效 git ref: ${ref}"
     [[ -d "${site_dir}/.git" ]] || die "站点无 .git，无法回退 git ref"
     _git_fetch_checkout "$site_dir" "$ref"
+    if [[ "$st" = "laravel" && -f "${backup_dir}/db.sql" ]] && declare -F restore_site_database >/dev/null 2>&1; then
+      restore_site_database "$domain" "${backup_dir}/db.sql" || die "回退站点数据库失败"
+    fi
     DOMAIN="$domain"
     deploy_log_bind_domain "$domain"
     YES=1
@@ -371,43 +591,76 @@ _webhook_restore_backup() {
     SKIP_GIT=1
     cmd_update
     SKIP_GIT=0
+  elif [[ "$st" = "pm2" ]]; then
+    [[ -d "${backup_dir}/snapshot" ]] || die "PM2 备份 snapshot 不存在"
+    mkdir -p "$site_dir"
+    rsync -aI --delete "${backup_dir}/snapshot/" "${site_dir}/" 2>/dev/null \
+      || { rm -rf "${site_dir:?}/"* 2>/dev/null; cp -a "${backup_dir}/snapshot/." "${site_dir}/"; }
+    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+    _webhook_merge_gateway_env "$site_dir"
+    DOMAIN="$domain"
+    deploy_log_bind_domain "$domain"
+    YES=1
+    SKIP_GIT=1
+    PM2_BUILD=n
+    cmd_update
+    SKIP_GIT=0
+    gen_nginx_pm2 "$domain"
+    fix_site_readable_for_nginx "$domain" "pm2" ""
+    _caddy_reload_soft "Caddy 已 reload"
   else
     [[ -d "${backup_dir}/snapshot" ]] || die "前端备份 snapshot 不存在"
-    rsync -a --delete "${backup_dir}/snapshot/" "${site_dir}/" 2>/dev/null \
+    rsync -aI --delete "${backup_dir}/snapshot/" "${site_dir}/" 2>/dev/null \
       || { rm -rf "${site_dir:?}/"* 2>/dev/null; cp -a "${backup_dir}/snapshot/." "${site_dir}/"; }
     chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
     _webhook_flatten_frontend_root "$site_dir"
-    local fe=""
-    fe="$(effective_frontend_subdir "$domain")"
-    gen_nginx_frontend "$domain" "$fe"
-    fix_site_readable_for_nginx "$domain" "frontend" "$fe"
-    _caddy_reload_soft "Caddy 已 reload"
+    DOMAIN="$domain"
+    deploy_log_bind_domain "$domain"
+    YES=1
+    SKIP_GIT=1
+    cmd_update
+    SKIP_GIT=0
   fi
+}
+
+_webhook_apply_site_update() {
+  local domain="$1"
+  DOMAIN="$domain"
+  deploy_log_bind_domain "$domain"
+  YES=1
+  SKIP_GIT=1
+  cmd_update
+  SKIP_GIT=0
+}
+
+_webhook_hmac_sha256_file() {
+  local secret="$1" body_file="$2" digest=""
+  command -v python3 &>/dev/null || return 1
+  digest="$(WH_HMAC_SECRET="$secret" python3 -c '
+import hmac, hashlib, os, sys
+secret = os.environ.get("WH_HMAC_SECRET", "").encode("utf-8")
+with open(sys.argv[1], "rb") as f:
+    body = f.read()
+print(hmac.new(secret, body, hashlib.sha256).hexdigest())
+' "$body_file")" || return 1
+  printf '%s' "$digest"
 }
 
 _webhook_verify_github_sig() {
   local body_file="$1" sig="${2:-}" secret="${3:-}"
-  [[ -n "$secret" ]] || return 1
-  local body expected digest
-  body="$(cat "$body_file")"
-  if [[ "$sig" =~ ^sha256=([a-f0-9]+)$ ]]; then
-    expected="${BASH_REMATCH[1]}"
-    digest="$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$secret" 2>/dev/null | awk '{print $NF}')"
-    [[ "$digest" = "$expected" ]]
-    return $?
-  fi
-  if [[ "$sig" =~ ^sha1=([a-f0-9]+)$ ]]; then
-    expected="${BASH_REMATCH[1]}"
-    digest="$(printf '%s' "$body" | openssl dgst -sha1 -hmac "$secret" 2>/dev/null | awk '{print $NF}')"
-    [[ "$digest" = "$expected" ]]
-    return $?
-  fi
-  return 1
+  [[ -n "$secret" && -f "$body_file" ]] || return 1
+  local expected digest
+  [[ "$sig" =~ ^sha256=([A-Fa-f0-9]+)$ ]] || return 1
+  expected="${BASH_REMATCH[1]}"
+  expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  digest="$(_webhook_hmac_sha256_file "$secret" "$body_file")" || return 1
+  _secret_eq "$digest" "$expected"
 }
 
 _webhook_verify_gitee_token() {
   local token="${1:-}" secret="${2:-}"
-  [[ -n "$secret" && "$token" = "$secret" ]]
+  [[ -n "$secret" && -n "$token" ]] || return 1
+  _secret_eq "$token" "$secret"
 }
 
 _webhook_json_field() {
@@ -416,16 +669,16 @@ _webhook_json_field() {
 }
 
 _webhook_sites_for_repo() {
-  local norm="$1" conf name mode repo want slug
-  want="$(_webhook_repo_slug "$norm")"
+  local norm="$1" conf name mode repo site_norm
   for conf in "${NGINX_CONF}"/*.webhook; do
     [[ -f "$conf" ]] || continue
     [[ "$(_webhook_read_kv "$conf" enabled)" = "1" ]] || continue
     repo="$(_webhook_read_kv "$conf" git_repo)"
     [[ -n "$repo" ]] || continue
-    slug="$(_webhook_repo_slug "$repo")"
-    [[ "$slug" = "$want" ]] || continue
+    site_norm="$(_webhook_normalize_repo "$repo")"
+    [[ "$site_norm" = "$norm" ]] || continue
     name=$(basename "$conf" .webhook)
+    _validate_domain "$name" || continue
     mode="$(_webhook_read_kv "$conf" mode)"
     printf '%s|%s\n' "$name" "$mode"
   done
@@ -453,11 +706,28 @@ _webhook_release_name_match() {
   return 1
 }
 
+_webhook_ci_release_match() {
+  local expected="${1:-}" release="${2:-}" app="${3:-}" tag="${4:-}"
+  local expected_lc app_lc
+  [[ -n "$expected" ]] || return 0
+  _webhook_release_name_match "$expected" "$release" "$tag" && return 0
+  [[ -n "$app" ]] || return 1
+  expected_lc="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  app_lc="$(printf '%s' "$app" | tr '[:upper:]' '[:lower:]')"
+  [[ "$expected_lc" = "$app_lc" ]]
+}
+
+_webhook_release_event_ok() {
+  local event="${1:-}"
+  [[ "$event" = "release" || "$event" = "Release Hook" ]]
+}
+
 _webhook_release_action_ok() {
   local action="${1:-}" event="${2:-}"
-  [[ "$event" = "Release Hook" ]] && return 0
+  _webhook_release_event_ok "$event" || return 1
+  [[ -n "$action" ]] || return 1
   case "$action" in
-    published|publish|released|prereleased|"") return 0 ;;
+    published|publish|released|prereleased|release) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -573,7 +843,7 @@ _webhook_with_gh_proxy() {
   [[ "$url" == "$prefix/"* ]] && { printf '%s' "$url"; return 0; }
   [[ -n "${WEBHOOK_HTTP_PROXY:-}" ]] && { printf '%s' "$url"; return 0; }
   case "$url" in
-    https://github.com/*|http://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*)
+    https://github.com/*|https://objects.githubusercontent.com/*|https://release-assets.githubusercontent.com/*)
       printf '%s/%s' "$prefix" "$url"
       ;;
     *)
@@ -602,16 +872,19 @@ _webhook_curl_proxy_args() {
 
 _webhook_github_api_curl() {
   local url="$1" token="$2"
-  local err_file proxy=() rc=0 out=""
+  local err_file proxy=() rc=0 out="" hf=""
+  _webhook_url_is_allowed_download "$url" || { warn "拒绝非允许的 GitHub API URL"; return 1; }
   err_file="$(mktemp "${TMPDIR:-/tmp}/webhook-gh-api.XXXXXX")"
+  hf="$(_webhook_write_auth_header_file "$token")"
   read -r -a proxy <<< "$(_webhook_curl_proxy_args)"
-  out="$(curl -sS --connect-timeout 30 --max-time 60 \
+  out="$(curl -sS --connect-timeout 30 --max-time 60 --proto =https --max-redirs 0 \
     "${proxy[@]}" \
-    -H "Authorization: Bearer ${token}" \
+    -H "@${hf}" \
     -H "Accept: application/vnd.github+json" \
     -H "User-Agent: lnmp-deploy-webhook" \
     -w $'\nHTTP_CODE:%{http_code}' \
     "$url" 2>"$err_file")" || rc=$?
+  rm -f "$hf"
   if [[ "$rc" -ne 0 ]]; then
     warn "GitHub API 请求失败: ${url%%\?*}（$(tr '\n' ' ' <"$err_file" | sed 's/  */ /g' | head -c 200)）"
     rm -f "$err_file"
@@ -622,55 +895,174 @@ _webhook_github_api_curl() {
 }
 
 _webhook_resolve_github_release_cdn() {
-  local api_url="$1" token="$2" proxy=() out=""
+  local api_url="$1" token="$2" proxy=() out="" hf=""
   [[ -n "$token" ]] || return 1
+  _webhook_url_is_allowed_download "$api_url" || return 1
+  hf="$(_webhook_write_auth_header_file "$token")"
   read -r -a proxy <<< "$(_webhook_curl_proxy_args)"
-  out="$(curl -fsS --connect-timeout 30 --max-time 60 \
+  out="$(curl -fsS --connect-timeout 30 --max-time 60 --proto =https --max-redirs 0 \
     "${proxy[@]}" \
-    -H "Authorization: Bearer ${token}" \
+    -H "@${hf}" \
     -H "Accept: application/octet-stream" \
-    -o /dev/null -w '%{redirect_url}' "$api_url" 2>/dev/null)" || return 1
+    -o /dev/null -w '%{redirect_url}' "$api_url" 2>/dev/null)" || { rm -f "$hf"; return 1; }
+  rm -f "$hf"
+  if [[ -n "$out" ]]; then
+    _webhook_url_is_allowed_download "$out" || return 1
+  fi
   printf '%s' "$out"
 }
 
 _webhook_curl_common_opts() {
   local speed_time="${1:-60}" extra=""
   curl --help 2>/dev/null | grep -q -- '--retry-all-errors' && extra="--retry-all-errors"
-  printf '%s' "--http1.1 --connect-timeout 30 --max-time 1800 --retry 5 --retry-delay 5 ${extra} --speed-time ${speed_time} --speed-limit 1024 -C -"
+  printf '%s' "--http1.1 --connect-timeout 30 --max-time 1800 --retry 5 --retry-delay 5 ${extra} --speed-time ${speed_time} --speed-limit 1024 -C - --proto =https --proto-redir =https"
 }
 
+_webhook_url_host() {
+  local url="$1"
+  command -v python3 &>/dev/null || return 1
+  python3 -c '
+from urllib.parse import urlparse
+import sys
+u = urlparse(sys.argv[1])
+if u.scheme != "https" or u.username or u.password or not u.hostname:
+    raise SystemExit(1)
+print(u.hostname.lower(), end="")
+' "$url"
+}
+
+_webhook_allowed_download_host() {
+  case "${1:-}" in
+    github.com|api.github.com|gitee.com|objects.githubusercontent.com|release-assets.githubusercontent.com) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_webhook_url_is_allowed_download() {
+  local url="$1" host inner prefix
+  host="$(_webhook_url_host "$url")" || return 1
+  _webhook_allowed_download_host "$host" && return 0
+  if _webhook_url_is_gh_proxied "$url"; then
+    prefix="$(_webhook_gh_proxy_prefix)"
+    inner="${url#"${prefix}/"}"
+    _webhook_url_is_allowed_download "$inner"
+    return $?
+  fi
+  return 1
+}
+
+_webhook_url_is_https() {
+  local host
+  host="$(_webhook_url_host "$1")" || return 1
+  [[ -n "$host" ]]
+}
+
+_webhook_token_for_url() {
+  local url="$1" token="${2:-}" host
+  [[ -n "$token" ]] || return 0
+  host="$(_webhook_url_host "$url")" || return 0
+  _webhook_allowed_download_host "$host" || return 0
+  printf '%s' "$token"
+}
+
+_webhook_write_auth_header_file() {
+  local token="$1" f
+  f="$(mktemp "${TMPDIR:-/tmp}/webhook-auth.XXXXXX")"
+  chmod 600 "$f"
+  printf 'Authorization: Bearer %s\n' "$token" > "$f"
+  printf '%s' "$f"
+}
+
+
 _webhook_download_url_one() {
-  local url="$1" dest="$2" token="${3:-}" speed_time="${4:-60}"
+  local url="$1" dest="$2" token="${3:-}" speed_time="${4:-60}" allow_mirror="${5:-0}"
   local hdr=() err rc=0 t0 t1 nbytes monitor_pid=0 stop_file fetch_url cdn_url curl_opts
+  local use_token="" hf="" loc="" curl_opts_extra=()
   _webhook_load_listener_env
   fetch_url="$url"
+  if [[ "$allow_mirror" = "1" ]]; then
+    _webhook_url_is_https "$url" || { warn "镜像地址必须为 https: ${url%%\?*}"; return 1; }
+    use_token=""
+  else
+    _webhook_url_is_allowed_download "$url" || { warn "拒绝非允许的下载地址: ${url%%\?*}"; return 1; }
+    use_token="$(_webhook_token_for_url "$url" "$token")"
+  fi
   if _webhook_url_is_gh_proxied "$url"; then
     hdr=()
+    use_token=""
     info "GitHub 代理: ${fetch_url%%\?*}"
   elif [[ "$url" == *"api.github.com/"*"/releases/assets/"* ]]; then
     hdr=(-H "Accept: application/octet-stream")
-    [[ -n "$token" ]] && hdr+=(-H "Authorization: Bearer ${token}")
-    cdn_url="$(_webhook_resolve_github_release_cdn "$url" "$token")" || true
+    if [[ -n "$use_token" ]]; then
+      hf="$(_webhook_write_auth_header_file "$use_token")"
+      hdr+=(-H "@${hf}")
+    fi
+    cdn_url="$(_webhook_resolve_github_release_cdn "$url" "$use_token")" || true
     if [[ -n "$cdn_url" ]]; then
       fetch_url="$cdn_url"
       hdr=()
+      rm -f "$hf"
+      hf=""
+      use_token=""
       info "GitHub API → CDN（HTTP/1.1）"
     fi
-  elif [[ -n "$token" && "$url" == *"github.com/"*"/releases/download/"* ]]; then
-    hdr=(-H "Authorization: Bearer ${token}")
+  elif [[ -n "$use_token" && "$url" == *"github.com/"*"/releases/download/"* ]]; then
+    hf="$(_webhook_write_auth_header_file "$use_token")"
+    hdr=(-H "@${hf}")
+  elif [[ -n "$use_token" ]]; then
+    hf="$(_webhook_write_auth_header_file "$use_token")"
+    hdr=(-H "@${hf}")
   fi
+  curl_opts_extra=(--max-redirs 0)
   read -r -a curl_opts <<< "$(_webhook_curl_common_opts "$speed_time")"
   stop_file="$(mktemp -u "${TMPDIR:-/tmp}/webhook-dl-stop.XXXXXX")"
   t0=$(date +%s)
+  : > "$dest"
+  if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER}" &>/dev/null; then
+    chown "${DEVOPS_USER}:${DEVOPS_USER}" "$dest" 2>/dev/null || true
+    [[ -n "$hf" ]] && chown "${DEVOPS_USER}:${DEVOPS_USER}" "$hf" 2>/dev/null || true
+  fi
   _webhook_download_progress_monitor "$dest" "$stop_file" &
   monitor_pid=$!
   if command -v curl &>/dev/null; then
-    if [[ -n "${WEBHOOK_HTTP_PROXY:-}" ]]; then
-      err="$(curl -fsSL "${curl_opts[@]}" --proxy "${WEBHOOK_HTTP_PROXY}" "${hdr[@]}" -o "$dest" "$fetch_url" 2>&1)" || rc=$?
-    else
-      err="$(curl -fsSL "${curl_opts[@]}" "${hdr[@]}" -o "$dest" "$fetch_url" 2>&1)" || rc=$?
-    fi
+    local hops=0 redir_file=""
+    redir_file="$(mktemp "${TMPDIR:-/tmp}/webhook-redir.XXXXXX")"
+    while [[ "$hops" -lt 6 ]]; do
+      hops=$((hops + 1))
+      rc=0
+      : > "$redir_file"
+      if [[ -n "${WEBHOOK_HTTP_PROXY:-}" ]]; then
+        err="$(_webhook_run_as_devops_cmd curl -fsS "${curl_opts[@]}" "${curl_opts_extra[@]}" --proxy "${WEBHOOK_HTTP_PROXY}" "${hdr[@]}" -o "$dest" -w '%{redirect_url}' "$fetch_url" 2>&1 >"$redir_file")" || rc=$?
+      else
+        err="$(_webhook_run_as_devops_cmd curl -fsS "${curl_opts[@]}" "${curl_opts_extra[@]}" "${hdr[@]}" -o "$dest" -w '%{redirect_url}' "$fetch_url" 2>&1 >"$redir_file")" || rc=$?
+      fi
+      loc=""
+      [[ "$rc" -eq 0 ]] && loc="$(tr -d '\r\n' < "$redir_file" 2>/dev/null || true)"
+      if [[ "$rc" -eq 0 && "$loc" == https://* ]]; then
+        if [[ "$allow_mirror" = "1" ]]; then
+          _webhook_url_is_https "$loc" || {
+            _webhook_download_progress_stop "$monitor_pid" "$stop_file"
+            rm -f "$hf" "$dest" "$redir_file"
+            warn "拒绝跟随到非 https 的镜像重定向"
+            return 1
+          }
+        elif ! _webhook_url_is_allowed_download "$loc"; then
+          _webhook_download_progress_stop "$monitor_pid" "$stop_file"
+          rm -f "$hf" "$dest" "$redir_file"
+          warn "拒绝跟随到非允许主机的重定向"
+          return 1
+        fi
+        rm -f "$hf" "$dest"
+        hf=""
+        fetch_url="$loc"
+        hdr=()
+        use_token=""
+        continue
+      fi
+      break
+    done
     _webhook_download_progress_stop "$monitor_pid" "$stop_file"
+    rm -f "$hf" "$redir_file"
     t1=$(date +%s)
     if [[ "$rc" -ne 0 ]]; then
       warn "${err:-curl 下载失败}"
@@ -680,13 +1072,24 @@ _webhook_download_url_one() {
     info "下载完成: ${nbytes} 字节, 耗时 $((t1 - t0)) 秒"
     return 0
   elif command -v wget &>/dev/null; then
-    local wget_hdr=()
-    [[ -n "$token" && "$url" == *"api.github.com/"* ]] && wget_hdr+=(--header="Authorization: Bearer ${token}")
+    local wget_hdr=() wget_cfg=""
+    if [[ -n "$use_token" ]]; then
+      wget_cfg="$(mktemp "${TMPDIR:-/tmp}/webhook-wget.XXXXXX")"
+      chmod 600 "$wget_cfg"
+      printf 'header = Authorization: Bearer %s\n' "$use_token" > "$wget_cfg"
+    fi
     [[ "$fetch_url" == *"api.github.com/"*"/releases/assets/"* ]] \
       && wget_hdr+=(--header="Accept: application/octet-stream")
     [[ -n "${WEBHOOK_HTTP_PROXY:-}" ]] && wget_hdr+=(--execute="use_proxy=yes" --execute="https_proxy=${WEBHOOK_HTTP_PROXY}")
-    wget -q --timeout=30 --tries=5 --waitretry=5 -c "${wget_hdr[@]}" -O "$dest" "$fetch_url" || rc=$?
+    if [[ -n "$wget_cfg" ]]; then
+      chown "${DEVOPS_USER}:${DEVOPS_USER}" "$wget_cfg" 2>/dev/null || true
+      _webhook_run_as_devops_cmd wget -q --timeout=30 --tries=5 --waitretry=5 --max-redirect=0 -c --config="$wget_cfg" "${wget_hdr[@]}" -O "$dest" "$fetch_url" || rc=$?
+      rm -f "$wget_cfg"
+    else
+      _webhook_run_as_devops_cmd wget -q --timeout=30 --tries=5 --waitretry=5 --max-redirect=0 -c "${wget_hdr[@]}" -O "$dest" "$fetch_url" || rc=$?
+    fi
     _webhook_download_progress_stop "$monitor_pid" "$stop_file"
+    rm -f "$hf"
     [[ "$rc" -eq 0 ]] || return 1
     t1=$(date +%s)
     nbytes="$(_webhook_file_size "$dest")"
@@ -694,6 +1097,7 @@ _webhook_download_url_one() {
     return 0
   else
     _webhook_download_progress_stop "$monitor_pid" "$stop_file"
+    rm -f "$hf"
     die "缺少 curl/wget"
   fi
 }
@@ -703,14 +1107,18 @@ _webhook_notify() { ops_notify "$1"; }
 _webhook_download_try_urls() {
   local dest="$1" token="$2" speed_time="${3:-60}"
   shift 3
-  local u n="$#" i=0
+  local u n="$#" i=0 allow_mirror=0
   [[ "$n" -gt 0 ]] || return 1
   for u in "$@"; do
     [[ -z "$u" ]] && continue
     i=$((i + 1))
     [[ "$i" -gt 1 ]] && rm -f "$dest"
+    if ! _webhook_url_is_allowed_download "$u"; then
+      warn "跳过非法下载地址: ${u%%\?*}"
+      continue
+    fi
     info "下载 (${i}/${n}): ${u%%\?*}"
-    if _webhook_download_url_one "$u" "$dest" "$token" "$speed_time"; then
+    if _webhook_download_url_one "$u" "$dest" "$token" "$speed_time" 0; then
       return 0
     fi
     [[ "$i" -lt "$n" ]] && warn "当前地址失败，尝试下一地址"
@@ -740,19 +1148,78 @@ _webhook_flatten_frontend_root() {
   done
 }
 
+_webhook_archive_members_safe() {
+  local archive="$1"
+  command -v python3 &>/dev/null || return 1
+  python3 - "$archive" <<'PY'
+import os, sys, tarfile, zipfile
+archive = sys.argv[1]
+def bad(name):
+    if not name:
+        return False
+    n = name.replace("\\", "/")
+    if n.startswith("/") or n.startswith("../") or n == "..":
+        return True
+    parts = [p for p in n.split("/") if p not in ("", ".")]
+    return ".." in parts
+names = []
+if archive.endswith(".zip"):
+    with zipfile.ZipFile(archive) as z:
+        names = z.namelist()
+elif archive.endswith(".tar.gz") or archive.endswith(".tgz") or archive.endswith(".tar"):
+    mode = "r:gz" if archive.endswith(".gz") or archive.endswith(".tgz") else "r:"
+    with tarfile.open(archive, mode) as t:
+        names = t.getnames()
+else:
+    raise SystemExit(1)
+for name in names:
+    if bad(name):
+        sys.stderr.write("unsafe archive member: %s\n" % name)
+        raise SystemExit(1)
+PY
+}
+
+_webhook_run_as_devops_cmd() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    id "${DEVOPS_USER}" &>/dev/null || die "缺少部署用户 ${DEVOPS_USER}，拒绝以 root 下载或解压"
+    if command -v setpriv >/dev/null 2>&1; then
+      setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- "$@"
+    else
+      runuser -u "${DEVOPS_USER}" -- "$@"
+    fi
+  else
+    "$@"
+  fi
+}
+
+_webhook_make_tmp() {
+  local tmp
+  tmp="$(mktemp -d)"
+  if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER}" &>/dev/null; then
+    chown "${DEVOPS_USER}:${DEVOPS_USER}" "$tmp"
+    chmod 700 "$tmp"
+  fi
+  printf '%s' "$tmp"
+}
+
 _webhook_extract_archive() {
   local archive="$1" dest="$2"
   mkdir -p "$dest"
+  chown "${DEVOPS_USER}:${DEVOPS_USER}" "$dest" 2>/dev/null || true
+  _webhook_archive_members_safe "$archive" || die "压缩包包含绝对路径或 .. 成员，已拒绝解压"
   case "$archive" in
     *.zip)
       command -v unzip &>/dev/null || die "缺少 unzip"
-      unzip -oq "$archive" -d "$dest"
+      _webhook_run_as_devops_cmd unzip -oq "$archive" -d "$dest" \
+        || die "以 ${DEVOPS_USER} 解压 zip 失败"
       ;;
     *.tar.gz|*.tgz)
-      tar -xzf "$archive" -C "$dest"
+      _webhook_run_as_devops_cmd tar -xzf "$archive" -C "$dest" \
+        || die "以 ${DEVOPS_USER} 解压 tar.gz 失败"
       ;;
     *.tar)
-      tar -xf "$archive" -C "$dest"
+      _webhook_run_as_devops_cmd tar -xf "$archive" -C "$dest" \
+        || die "以 ${DEVOPS_USER} 解压 tar 失败"
       ;;
     *) die "不支持的压缩包: ${archive}" ;;
   esac
@@ -764,6 +1231,38 @@ _webhook_extract_archive() {
     rmdir "$top" 2>/dev/null || true
     shopt -u dotglob
   fi
+}
+
+_webhook_install_pm2_prod_deps() {
+  local site_dir="$1" pm
+  [[ -f "${site_dir}/package.json" ]] || die "未找到 ${site_dir}/package.json"
+  pm="$(_pm2_detect_pkg_manager "$site_dir")" || die "无法检测包管理器"
+  info "${pm} install（生产依赖）..."
+  case "$pm" in
+    pnpm) _pm2_run_as_devops "$site_dir" "pnpm install --prod --frozen-lockfile || pnpm install --prod" ;;
+    yarn) _pm2_run_as_devops "$site_dir" "yarn install --production --frozen-lockfile || yarn install --production" ;;
+    npm)  _pm2_run_as_devops "$site_dir" "npm ci --omit=dev || npm install --omit=dev" ;;
+    *) die "不支持的包管理器: ${pm}" ;;
+  esac
+  ok "依赖安装完成"
+}
+
+_webhook_try_mirror_then_urls() {
+  local dest="$1" token="$2" mirror="$3"
+  shift 3
+  if [[ -n "$mirror" ]]; then
+    if _webhook_url_is_https "$mirror"; then
+      info "下载镜像: ${mirror%%\?*}"
+      if _webhook_download_url_one "$mirror" "$dest" "" 60 1; then
+        return 0
+      fi
+      warn "镜像下载失败，尝试下一地址"
+      rm -f "$dest"
+    else
+      warn "镜像地址必须为 https，已跳过"
+    fi
+  fi
+  _webhook_download_try_urls "$dest" "$token" 60 "$@"
 }
 
 _webhook_pick_release_asset_url() {
@@ -820,14 +1319,30 @@ PY
   printf '%s' "$url"
 }
 
+_webhook_fail_restore() {
+  local domain="$1" backup_dir="$2"
+  warn "站点 ${domain} 部署失败，正在恢复本次备份"
+  if [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+    if ! ( _webhook_restore_backup "$domain" "$backup_dir" ); then
+      warn "自动恢复备份失败"
+    fi
+  fi
+}
+
 _webhook_deploy_release() {
   local domain="$1" body_file="$2" release_name="${3:-}" release_tag="${4:-}" download_url="${5:-}"
-  if [[ "$(_site_type_for_domain "$domain")" = "spring" ]]; then
-    warn "站点 ${domain} 为 Spring 站点，跳过 release 压缩包（请用 git tag webhook 或 deploy-site update）"
+  local st
+  st="$(_site_type_for_domain "$domain")"
+  if [[ "$st" != "frontend" && "$st" != "pm2" ]]; then
+    warn "站点 ${domain} 类型 ${st} 不支持 release 压缩包（请用 git tag webhook 或 deploy-site update）"
     return 1
   fi
-  local site_dir="${WWW_ROOT}/${domain}" wf asset_hint token tmp arch ver
-  local mirror asset_file dl_urls=() proxied
+  if [[ "$st" = "pm2" ]]; then
+    _webhook_deploy_gateway_release "$domain" "$body_file" "$release_name" "$release_tag" "$download_url"
+    return $?
+  fi
+  local site_dir="${WWW_ROOT}/${domain}" wf asset_hint token tmp arch ver backup_dir=""
+  local mirror="" asset_file dl_urls=() proxied expanded_mirror=""
   wf="$(site_webhook_file "$domain")"
   asset_hint="$(_webhook_read_kv "$wf" asset_name)"
   token="$(_webhook_site_download_token "$domain")"
@@ -835,83 +1350,102 @@ _webhook_deploy_release() {
   [[ -n "$ver" ]] || ver="release"
 
   _webhook_acquire_lock "$domain" || return 1
-  trap '_webhook_release_lock "'"$domain"'"' RETURN
 
-  _webhook_backup_site "$domain" "$ver" "release" >/dev/null
+  backup_dir="$(_webhook_backup_site "$domain" "$ver" "release")" || {
+    _webhook_release_lock "$domain"
+    warn "站点 ${domain} 预部署备份失败，中止部署"
+    return 1
+  }
 
-  [[ -n "$download_url" ]] || download_url="$(_webhook_pick_release_asset_url "$body_file" "$asset_hint")"
-  [[ -n "$download_url" ]] || die "未找到 release 下载地址"
+  if ! (
+    [[ -n "$download_url" ]] || download_url="$(_webhook_pick_release_asset_url "$body_file" "$asset_hint")"
+    [[ -n "$download_url" ]] || die "未找到 release 下载地址"
+    _webhook_url_is_allowed_download "$download_url" || die "release 下载地址不在允许列表"
 
-  if [[ -z "$token" && "$download_url" == *"github.com/"*"/releases/download/"* ]]; then
-    warn "未配置 github_token，私有仓库 release 附件将 404"
-  elif [[ -n "$token" && "$download_url" == *"github.com/"*"/releases/download/"* ]]; then
-    info "github_token: ${token:0:8}...（用于拉取 release 附件）"
+    if [[ -z "$token" && "$download_url" == *"github.com/"*"/releases/download/"* ]]; then
+      warn "未配置 github_token，私有仓库 release 附件将 404"
+    elif [[ -n "$token" && "$download_url" == *"github.com/"*"/releases/download/"* ]]; then
+      info "已配置下载 token，用于拉取 release 附件"
+    fi
+    _webhook_resolve_github_download_url download_url "$download_url" "$token"
+
+    mirror="$(_webhook_read_kv "$wf" asset_mirror_url)" || true
+    asset_file="$(_webhook_pick_release_asset_name "$body_file" "$asset_hint")" || true
+    _webhook_load_listener_env
+    if [[ -n "$mirror" ]]; then
+      expanded_mirror="$(_webhook_expand_mirror_url "$mirror" "$ver" "$asset_file")"
+    fi
+    proxied="$(_webhook_gh_proxy_release_url "$(_webhook_read_kv "$wf" git_repo)" "$ver" "$asset_file")" || true
+    [[ -z "$token" && -n "$proxied" ]] && dl_urls+=("$proxied")
+    dl_urls+=("$download_url")
+
+    tmp="$(_webhook_make_tmp)"
+    arch="${tmp}/pkg"
+    case "$download_url" in
+      *.zip|*zipball*) arch="${arch}.zip" ;;
+      *) arch="${arch}.tar.gz" ;;
+    esac
+    _webhook_try_mirror_then_urls "$arch" "$token" "$expanded_mirror" "${dl_urls[@]}" || die "下载失败"
+
+    local incremental
+    incremental="$(_webhook_site_incremental "$wf")"
+    _webhook_extract_archive "$arch" "${tmp}/extract"
+    mkdir -p "$site_dir"
+    if [[ "$incremental" = "1" ]]; then
+      info "增量部署：覆盖同名文件，保留站点内其余文件"
+      rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
+        || cp -a "${tmp}/extract/." "$site_dir/"
+    else
+      info "全量部署：下载完成，清空站点目录后替换"
+      _webhook_clear_site_dir "$site_dir"
+      rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
+        || cp -a "${tmp}/extract/." "$site_dir/"
+    fi
+    rm -rf "$tmp"
+    _webhook_flatten_frontend_root "$site_dir"
+    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+    _webhook_apply_site_update "$domain"
+    ok "站点 ${domain} 已更新到 release ${ver}"
+  ); then
+    _webhook_fail_restore "$domain" "$backup_dir"
+    _webhook_release_lock "$domain"
+    return 1
   fi
-  _webhook_resolve_github_download_url download_url "$download_url" "$token"
-
-  mirror="$(_webhook_read_kv "$wf" asset_mirror_url)" || true
-  asset_file="$(_webhook_pick_release_asset_name "$body_file" "$asset_hint")" || true
-  _webhook_load_listener_env
-  if [[ -n "$mirror" ]]; then
-    dl_urls+=("$(_webhook_expand_mirror_url "$mirror" "$ver" "$asset_file")")
-  fi
-  proxied="$(_webhook_gh_proxy_release_url "$(_webhook_read_kv "$wf" git_repo)" "$ver" "$asset_file")" || true
-  [[ -z "$token" && -n "$proxied" ]] && dl_urls+=("$proxied")
-  dl_urls+=("$download_url")
-
-  tmp="$(mktemp -d)"
-  arch="${tmp}/pkg"
-  case "$download_url" in
-    *.zip|*zipball*) arch="${arch}.zip" ;;
-    *) arch="${arch}.tar.gz" ;;
-  esac
-  _webhook_download_try_urls "$arch" "$token" 60 "${dl_urls[@]}" || die "下载失败"
-
-  local incremental
-  incremental="$(_webhook_site_incremental "$wf")"
-  _webhook_extract_archive "$arch" "${tmp}/extract"
-  mkdir -p "$site_dir"
-  if [[ "$incremental" = "1" ]]; then
-    info "增量部署：覆盖同名文件，保留站点内其余文件"
-    rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
-      || cp -a "${tmp}/extract/." "$site_dir/"
-  else
-    info "全量部署：下载完成，清空站点目录后替换"
-    _webhook_clear_site_dir "$site_dir"
-    rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
-      || cp -a "${tmp}/extract/." "$site_dir/"
-  fi
-  rm -rf "$tmp"
-  _webhook_flatten_frontend_root "$site_dir"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
-
-  local fe_sub
-  fe_sub="$(effective_frontend_subdir "$domain")"
-  gen_nginx_frontend "$domain" "$fe_sub"
-  fix_site_readable_for_nginx "$domain" "frontend" "$fe_sub"
-  _caddy_reload_soft "Caddy 已 reload"
-  ok "站点 ${domain} 已更新到 release ${ver}"
+  _webhook_release_lock "$domain"
+  return 0
 }
 
 _webhook_deploy_tag() {
   local domain="$1" tag="$2"
-  local site_dir="${WWW_ROOT}/${domain}"
-  [[ -d "${site_dir}/.git" ]] || die "站点 ${domain} 无 .git，无法按 tag 更新"
+  local site_dir="${WWW_ROOT}/${domain}" backup_dir=""
+  [[ -d "${site_dir}/.git" ]] || { warn "站点 ${domain} 无 .git，无法按 tag 更新"; return 1; }
+  _validate_git_ref "$tag" || { warn "无效 git tag/ref: ${tag}"; return 1; }
 
   _webhook_acquire_lock "$domain" || return 1
-  trap '_webhook_release_lock "'"$domain"'"' RETURN
 
-  _webhook_backup_site "$domain" "$tag" "tag" >/dev/null
-  _git_fetch_checkout "$site_dir" "$tag"
-  DOMAIN="$domain"
-  deploy_log_bind_domain "$domain"
-  YES=1
-  RUN_MIGRATE="${WEBHOOK_RUN_MIGRATE:-y}"
-  GIT_REF=""
-  SKIP_GIT=1
-  cmd_update
-  SKIP_GIT=0
-  ok "站点 ${domain} 已更新到 tag ${tag}"
+  backup_dir="$(_webhook_backup_site "$domain" "$tag" "tag")" || {
+    _webhook_release_lock "$domain"
+    warn "站点 ${domain} 预部署备份失败，中止部署"
+    return 1
+  }
+  if ! (
+    _git_fetch_checkout "$site_dir" "$tag"
+    DOMAIN="$domain"
+    deploy_log_bind_domain "$domain"
+    YES=1
+    RUN_MIGRATE="${WEBHOOK_RUN_MIGRATE:-y}"
+    GIT_REF=""
+    SKIP_GIT=1
+    cmd_update
+    SKIP_GIT=0
+    ok "站点 ${domain} 已更新到 tag ${tag}"
+  ); then
+    _webhook_fail_restore "$domain" "$backup_dir"
+    _webhook_release_lock "$domain"
+    return 1
+  fi
+  _webhook_release_lock "$domain"
+  return 0
 }
 
 _webhook_json_release_name() {
@@ -965,7 +1499,8 @@ _webhook_bearer_from_headers() {
 
 _webhook_verify_bearer_token() {
   local token="${1:-}" secret="${2:-}"
-  [[ -n "$token" && -n "$secret" && "$token" = "$secret" ]]
+  [[ -n "$token" && -n "$secret" ]] || return 1
+  _secret_eq "$token" "$secret"
 }
 
 _webhook_github_release_asset_download_url() {
@@ -1072,9 +1607,9 @@ PY
 
 _webhook_deploy_gateway_release() {
   local domain="$1" body_file="$2" release_name="${3:-}" release_tag="${4:-}" download_url="${5:-}"
-  local site_dir="${WWW_ROOT}/${domain}" wf asset_hint token tmp arch ver
-  local dl_urls=() mirror asset_file proxied
-  [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || die "站点 ${domain} 非 pm2 类型，无法部署 gateway-release"
+  local site_dir="${WWW_ROOT}/${domain}" wf asset_hint token tmp arch ver backup_dir=""
+  local dl_urls=() mirror="" asset_file proxied expanded_mirror=""
+  [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || { warn "站点 ${domain} 非 pm2 类型，无法部署 gateway-release"; return 1; }
 
   wf="$(site_webhook_file "$domain")"
   asset_hint="$(_webhook_read_kv "$wf" asset_name)"
@@ -1083,72 +1618,79 @@ _webhook_deploy_gateway_release() {
   [[ -n "$ver" ]] || ver="release"
 
   _webhook_acquire_lock "$domain" || return 1
-  trap '_webhook_release_lock "'"$domain"'"' RETURN
 
-  _webhook_backup_site "$domain" "$ver" "gateway-release" >/dev/null
+  backup_dir="$(_webhook_backup_site "$domain" "$ver" "gateway-release")" || {
+    _webhook_release_lock "$domain"
+    warn "站点 ${domain} 预部署备份失败，中止部署"
+    return 1
+  }
 
-  [[ -n "$download_url" ]] || download_url="$(_webhook_pick_release_asset_url "$body_file" "$asset_hint")"
-  [[ -n "$download_url" ]] || die "未找到 gateway release 下载地址"
+  if ! (
+    [[ -n "$download_url" ]] || download_url="$(_webhook_pick_release_asset_url "$body_file" "$asset_hint")"
+    [[ -n "$download_url" ]] || die "未找到 gateway release 下载地址"
+    _webhook_url_is_allowed_download "$download_url" || die "gateway release 下载地址不在允许列表"
 
-  if [[ -z "$token" && "$download_url" == *"github.com/"*"/releases/download/"* ]]; then
-    warn "未配置 github_token，私有仓库 release 附件将 404"
+    if [[ -z "$token" && "$download_url" == *"github.com/"*"/releases/download/"* ]]; then
+      warn "未配置 github_token，私有仓库 release 附件将 404"
+    fi
+    _webhook_resolve_github_download_url download_url "$download_url" "$token"
+
+    mirror="$(_webhook_read_kv "$wf" asset_mirror_url)" || true
+    asset_file="$(_webhook_pick_release_asset_name "$body_file" "$asset_hint")" || true
+    _webhook_load_listener_env
+    if [[ -n "$mirror" ]]; then
+      expanded_mirror="$(_webhook_expand_mirror_url "$mirror" "$ver" "$asset_file")"
+    fi
+    proxied="$(_webhook_gh_proxy_release_url "$(_webhook_read_kv "$wf" git_repo)" "$ver" "$asset_file")" || true
+    [[ -z "$token" && -n "$proxied" ]] && dl_urls+=("$proxied")
+    dl_urls+=("$download_url")
+
+    tmp="$(_webhook_make_tmp)"
+    arch="${tmp}/pkg"
+    case "$download_url" in
+      *.zip|*zipball*) arch="${arch}.zip" ;;
+      *) arch="${arch}.tar.gz" ;;
+    esac
+    _webhook_try_mirror_then_urls "$arch" "$token" "$expanded_mirror" "${dl_urls[@]}" || die "下载失败"
+
+    local incremental
+    incremental="$(_webhook_site_incremental "$wf")"
+    _webhook_extract_archive "$arch" "${tmp}/extract"
+    mkdir -p "$site_dir"
+    if [[ "$incremental" = "1" ]]; then
+      info "增量部署：覆盖同名文件，保留站点内其余文件"
+      rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
+        || cp -a "${tmp}/extract/." "$site_dir/"
+    else
+      info "全量部署：清空站点（保留 .env* / logs / data）后替换"
+      _webhook_clear_gateway_site_dir "$site_dir"
+      rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
+        || cp -a "${tmp}/extract/." "$site_dir/"
+    fi
+    rm -rf "$tmp"
+    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+
+    _webhook_merge_gateway_env "$site_dir"
+
+    ensure_pm2_runtime
+    apply_site_pm2_port_cli "$domain"
+    apply_site_pm2_cmd_cli "$domain"
+    local port
+    port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-8787}")"
+    printf '%s\n' "$port" > "$(site_pm2_port_file "$domain")"
+    chmod 644 "$(site_pm2_port_file "$domain")" 2>/dev/null || true
+
+    _webhook_install_pm2_prod_deps "$site_dir"
+
+    PM2_BUILD=n PM2_INSTALL=n _webhook_apply_site_update "$domain"
+    ok "站点 ${domain} 已更新到 gateway release ${ver}"
+  ); then
+    _webhook_fail_restore "$domain" "$backup_dir"
+    _webhook_release_lock "$domain"
+    return 1
   fi
-  _webhook_resolve_github_download_url download_url "$download_url" "$token"
-
-  mirror="$(_webhook_read_kv "$wf" asset_mirror_url)" || true
-  asset_file="$(_webhook_pick_release_asset_name "$body_file" "$asset_hint")" || true
-  _webhook_load_listener_env
-  if [[ -n "$mirror" ]]; then
-    dl_urls+=("$(_webhook_expand_mirror_url "$mirror" "$ver" "$asset_file")")
-  fi
-  proxied="$(_webhook_gh_proxy_release_url "$(_webhook_read_kv "$wf" git_repo)" "$ver" "$asset_file")" || true
-  [[ -z "$token" && -n "$proxied" ]] && dl_urls+=("$proxied")
-  dl_urls+=("$download_url")
-
-  tmp="$(mktemp -d)"
-  arch="${tmp}/pkg"
-  case "$download_url" in
-    *.zip|*zipball*) arch="${arch}.zip" ;;
-    *) arch="${arch}.tar.gz" ;;
-  esac
-  _webhook_download_try_urls "$arch" "$token" 60 "${dl_urls[@]}" || die "下载失败"
-
-  local incremental
-  incremental="$(_webhook_site_incremental "$wf")"
-  _webhook_extract_archive "$arch" "${tmp}/extract"
-  mkdir -p "$site_dir"
-  if [[ "$incremental" = "1" ]]; then
-    info "增量部署：覆盖同名文件，保留站点内其余文件"
-    rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
-      || cp -a "${tmp}/extract/." "$site_dir/"
-  else
-    info "全量部署：清空站点（保留 .env* / logs / data）后替换"
-    _webhook_clear_gateway_site_dir "$site_dir"
-    rsync -a "${tmp}/extract/" "$site_dir/" 2>/dev/null \
-      || cp -a "${tmp}/extract/." "$site_dir/"
-  fi
-  rm -rf "$tmp"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
-
-  _webhook_merge_gateway_env "$site_dir"
-
-  ensure_pm2_runtime
-  apply_site_pm2_port_cli "$domain"
-  apply_site_pm2_cmd_cli "$domain"
-  local port
-  port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-8787}")"
-  printf '%s\n' "$port" > "$(site_pm2_port_file "$domain")"
-  chmod 644 "$(site_pm2_port_file "$domain")" 2>/dev/null || true
-
-  info "npm install（生产依赖）..."
-  _pm2_run_as_devops "$site_dir" "npm ci --omit=dev || npm install --omit=dev"
-  ok "依赖安装完成"
-
-  PM2_BUILD=n PM2_INSTALL=n reload_pm2_site "$domain"
-  gen_nginx_pm2 "$domain"
-  fix_site_readable_for_nginx "$domain" "pm2" ""
-  _caddy_reload_soft "Caddy 已 reload"
-  ok "站点 ${domain} 已更新到 gateway release ${ver}"
+  _webhook_release_lock "$domain"
+  return 0
 }
 
 _webhook_process_ci_gateway_release() {
@@ -1174,6 +1716,7 @@ _webhook_process_ci_gateway_release() {
   norm="$(_webhook_normalize_repo "$repository")"
   [[ -n "$norm" ]] || { warn "无法解析仓库: ${repository:-}"; return 1; }
   [[ -n "$tag" && -n "$artifact" ]] || { warn "CI payload 缺少 tag 或 artifact"; return 1; }
+  _validate_git_ref "$tag" || { warn "无效 CI tag/ref: ${tag}"; return 1; }
 
   info "webhook 解析: event=gateway-release tag=${tag} artifact=${artifact} buildTarget=${build_target:-} repo=${norm}"
 
@@ -1196,7 +1739,7 @@ _webhook_process_ci_gateway_release() {
     }
 
     expected="$(_webhook_read_kv "$wf" release_name)"
-    if ! _webhook_release_name_match "$expected" "${release:-$app}" "$tag"; then
+    if ! _webhook_ci_release_match "$expected" "$release" "$app" "$tag"; then
       warn "站点 ${domain} 跳过: release 不匹配（期望 ${expected:-任意}，实际 release=${release:-} app=${app:-} tag=${tag}）"
       continue
     fi
@@ -1211,6 +1754,7 @@ _webhook_process_ci_gateway_release() {
       matched=1
     else
       warn "站点 ${domain} gateway release 部署未执行（见上方原因）"
+      return 1
     fi
   done < <(_webhook_sites_for_repo "$norm")
 
@@ -1248,6 +1792,7 @@ _webhook_process_ci_static_release() {
   norm="$(_webhook_normalize_repo "$repository")"
   [[ -n "$norm" ]] || { warn "无法解析仓库: ${repository:-}"; return 1; }
   [[ -n "$tag" && -n "$artifact" ]] || { warn "CI payload 缺少 tag 或 artifact"; return 1; }
+  _validate_git_ref "$tag" || { warn "无效 CI tag/ref: ${tag}"; return 1; }
 
   info "webhook 解析: event=static-release tag=${tag} artifact=${artifact} repo=${norm}"
 
@@ -1264,9 +1809,13 @@ _webhook_process_ci_static_release() {
       continue
     fi
     [[ "$mode" = "release" ]] || { warn "站点 ${domain} 跳过: mode=${mode}（CI 仅支持 release）"; continue; }
+    [[ "$(_site_type_for_domain "$domain")" = "frontend" ]] || {
+      warn "站点 ${domain} 跳过: 非 frontend 类型"
+      continue
+    }
 
     expected="$(_webhook_read_kv "$wf" release_name)"
-    if ! _webhook_release_name_match "$expected" "${release:-$app}" "$tag"; then
+    if ! _webhook_ci_release_match "$expected" "$release" "$app" "$tag"; then
       warn "站点 ${domain} 跳过: release 不匹配（期望 ${expected:-任意}，实际 release=${release:-} app=${app:-} tag=${tag}）"
       continue
     fi
@@ -1281,6 +1830,7 @@ _webhook_process_ci_static_release() {
       matched=1
     else
       warn "站点 ${domain} release 部署未执行（见上方原因）"
+      return 1
     fi
   done < <(_webhook_sites_for_repo "$norm")
 
@@ -1294,6 +1844,67 @@ _webhook_process_ci_static_release() {
     info "webhook 处理完成: 仓库 ${norm} 有 ${site_count} 个站点，均未触发部署（见上方跳过原因）"
   fi
   return 0
+}
+
+_webhook_delivery_id_from_headers() {
+  local headers_file="$1" body_file="$2" id=""
+  id="$(_webhook_header_value "$headers_file" "X-GitHub-Delivery")" || true
+  [[ -n "$id" ]] || id="$(_webhook_header_value "$headers_file" "X-Gitee-Delivery")" || true
+  [[ -n "$id" ]] || id="$(_webhook_header_value "$headers_file" "X-Request-Id")" || true
+  if [[ -z "$id" && -f "$body_file" ]]; then
+    id="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$body_file" 2>/dev/null || true)"
+  fi
+  id="$(printf '%s' "$id" | tr -cd 'A-Za-z0-9._-')"
+  printf '%s' "$id"
+}
+
+_webhook_delivery_done() {
+  local delivery_id="$1" f
+  [[ -n "$delivery_id" ]] || return 1
+  f="$(_webhook_delivery_dir)/${delivery_id}"
+  [[ -f "$f" ]]
+}
+
+_webhook_remember_delivery() {
+  local delivery_id="$1" dir f
+  [[ -n "$delivery_id" ]] || return 1
+  dir="$(_webhook_delivery_dir)"
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  f="${dir}/${delivery_id}"
+  printf '%s\n' "$(date +%s)" > "$f"
+  find "$dir" -type f -mtime +2 -delete 2>/dev/null || true
+  return 0
+}
+
+_webhook_forget_delivery() {
+  local delivery_id="$1"
+  [[ -n "$delivery_id" ]] || return 0
+  rm -f "$(_webhook_delivery_dir)/${delivery_id}"
+}
+
+_WEBHOOK_DELIVERY_FD=""
+
+_webhook_acquire_delivery_lock() {
+  local delivery_id="$1" dir lf
+  [[ -n "$delivery_id" ]] || return 0
+  dir="$(_webhook_delivery_dir)"
+  mkdir -p "$dir"
+  lf="${dir}/${delivery_id}.lock"
+  command -v flock >/dev/null 2>&1 || { warn "缺少 flock，无法锁定 webhook delivery"; return 1; }
+  exec {_WEBHOOK_DELIVERY_FD}>"$lf"
+  if ! flock -w "${WEBHOOK_LOCK_WAIT:-1800}" "$_WEBHOOK_DELIVERY_FD"; then
+    warn "等待 webhook delivery 锁超时: ${delivery_id}"
+    return 1
+  fi
+  return 0
+}
+
+_webhook_release_delivery_lock() {
+  [[ -n "${_WEBHOOK_DELIVERY_FD:-}" ]] || return 0
+  flock -u "$_WEBHOOK_DELIVERY_FD" 2>/dev/null || true
+  eval "exec ${_WEBHOOK_DELIVERY_FD}>&-" 2>/dev/null || true
+  _WEBHOOK_DELIVERY_FD=""
 }
 
 _webhook_process_payload() {
@@ -1370,20 +1981,20 @@ _webhook_process_payload() {
       _webhook_verify_github_sig "$body_file" "$gh_sig" "$secret" && ok_verify=1
     elif [[ "$provider" = "gitee" && -n "$gitee_token" ]]; then
       _webhook_verify_gitee_token "$gitee_token" "$secret" && ok_verify=1
-    elif [[ -n "$gh_sig" ]]; then
-      _webhook_verify_github_sig "$body_file" "$gh_sig" "$secret" && ok_verify=1
-    elif [[ -n "$gitee_token" ]]; then
-      _webhook_verify_gitee_token "$gitee_token" "$secret" && ok_verify=1
     fi
     [[ "$ok_verify" -eq 1 ]] || { warn "站点 ${domain} webhook 签名校验失败，跳过"; continue; }
 
     if [[ "$mode" = "release" ]]; then
-      if [[ "$event" != "release" && "$event" != "Release Hook" && -z "$rel_tag" ]]; then
+      if ! _webhook_release_event_ok "$event"; then
         warn "站点 ${domain} 跳过: event=${event} 非 release"
         continue
       fi
       if ! _webhook_release_action_ok "$action" "$event"; then
         warn "站点 ${domain} 跳过: action=${action} 非发布事件"
+        continue
+      fi
+      if [[ "$(_site_type_for_domain "$domain")" != "frontend" && "$(_site_type_for_domain "$domain")" != "pm2" ]]; then
+        warn "站点 ${domain} 跳过: 当前类型不支持 release 产物包"
         continue
       fi
       local expected="$(_webhook_read_kv "$wf" release_name)"
@@ -1395,15 +2006,18 @@ _webhook_process_payload() {
         matched=1
       else
         warn "站点 ${domain} release 部署未执行（见上方原因）"
+        return 1
       fi
     elif [[ "$mode" = "tag" ]]; then
       local tag="${ref#refs/tags/}"
       [[ -n "$tag" && "$ref" == refs/tags/* ]] || { warn "站点 ${domain} 跳过: 无 tag ref"; continue; }
+      _validate_git_ref "$tag" || { warn "站点 ${domain} 跳过: 无效 tag ${tag}"; continue; }
       [[ "$event" = "push" || "$event" = "Push Hook" || "$event" = "Tag Push Hook" ]] || { warn "站点 ${domain} 跳过: event=${event}"; continue; }
       if _webhook_deploy_tag "$domain" "$tag"; then
         matched=1
       else
         warn "站点 ${domain} tag 部署未执行（见上方原因）"
+        return 1
       fi
     fi
   done < <(_webhook_sites_for_repo "$norm")
@@ -1429,19 +2043,87 @@ _webhook_write_listener_env() {
   _gh_token="${WEBHOOK_GITHUB_TOKEN:-}"
   _ge_token="${WEBHOOK_GITEE_TOKEN:-}"
   mkdir -p "$WEBHOOK_DIR"
-  cat > "$WEBHOOK_LISTENER_ENV" <<EOF
-WEBHOOK_PORT=${WEBHOOK_PORT:-9080}
-WEBHOOK_BIND=${WEBHOOK_BIND:-127.0.0.1}
-WEBHOOK_PATH=${WEBHOOK_PATH:-/hooks}
-WEBHOOK_PUBLIC_MODE=${WEBHOOK_PUBLIC_MODE:-local}
-WEBHOOK_PROXY_DOMAIN=${WEBHOOK_PROXY_DOMAIN:-}
-EOF
-  [[ -n "$_http_proxy" ]] && printf 'WEBHOOK_HTTP_PROXY=%s\n' "$_http_proxy" >> "$WEBHOOK_LISTENER_ENV"
-  [[ -n "$_gh_proxy" ]] && printf 'WEBHOOK_GH_PROXY=%s\n' "$_gh_proxy" >> "$WEBHOOK_LISTENER_ENV"
-  [[ -n "$_notify" ]] && printf 'WEBHOOK_NOTIFY_URL=%s\n' "$_notify" >> "$WEBHOOK_LISTENER_ENV"
-  [[ -n "$_gh_token" ]] && printf 'WEBHOOK_GITHUB_TOKEN=%s\n' "$_gh_token" >> "$WEBHOOK_LISTENER_ENV"
-  [[ -n "$_ge_token" ]] && printf 'WEBHOOK_GITEE_TOKEN=%s\n' "$_ge_token" >> "$WEBHOOK_LISTENER_ENV"
+  {
+    printf 'WEBHOOK_PORT=%s\n' "$(_webhook_quote_env_value "${WEBHOOK_PORT:-9080}")"
+    printf 'WEBHOOK_BIND=%s\n' "$(_webhook_quote_env_value "${WEBHOOK_BIND:-127.0.0.1}")"
+    printf 'WEBHOOK_PATH=%s\n' "$(_webhook_quote_env_value "${WEBHOOK_PATH:-/hooks}")"
+    printf 'WEBHOOK_PUBLIC_MODE=%s\n' "$(_webhook_quote_env_value "${WEBHOOK_PUBLIC_MODE:-local}")"
+    printf 'WEBHOOK_PROXY_DOMAIN=%s\n' "$(_webhook_quote_env_value "${WEBHOOK_PROXY_DOMAIN:-}")"
+    [[ -n "$_http_proxy" ]] && printf 'WEBHOOK_HTTP_PROXY=%s\n' "$(_webhook_quote_env_value "$_http_proxy")"
+    [[ -n "$_gh_proxy" ]] && printf 'WEBHOOK_GH_PROXY=%s\n' "$(_webhook_quote_env_value "$_gh_proxy")"
+    [[ -n "$_notify" ]] && printf 'WEBHOOK_NOTIFY_URL=%s\n' "$(_webhook_quote_env_value "$_notify")"
+    [[ -n "$_gh_token" ]] && printf 'WEBHOOK_GITHUB_TOKEN=%s\n' "$(_webhook_quote_env_value "$_gh_token")"
+    [[ -n "$_ge_token" ]] && printf 'WEBHOOK_GITEE_TOKEN=%s\n' "$(_webhook_quote_env_value "$_ge_token")"
+  } > "$WEBHOOK_LISTENER_ENV"
   chmod 600 "$WEBHOOK_LISTENER_ENV"
+  if id "${DEVOPS_USER}" &>/dev/null; then
+    chown "root:${DEVOPS_USER}" "$WEBHOOK_LISTENER_ENV" 2>/dev/null || true
+    chmod 640 "$WEBHOOK_LISTENER_ENV"
+  fi
+}
+
+_webhook_prepare_runtime_perms() {
+  local script_path="$1" sudo_tmp
+  mkdir -p "$WEBHOOK_DIR" "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming" "$(_webhook_handle_tmp_dir)"
+  chown root:root "$WEBHOOK_DIR" 2>/dev/null || true
+  chmod 755 "$WEBHOOK_DIR" 2>/dev/null || true
+  if [[ -f "$CONF_FILE" ]] && id "${DEVOPS_USER}" &>/dev/null; then
+    chown "root:${DEVOPS_USER}" "$CONF_FILE" 2>/dev/null || true
+    chmod 640 "$CONF_FILE" 2>/dev/null || true
+  fi
+  if id "${DEVOPS_USER}" &>/dev/null; then
+    gpasswd -d "${DEVOPS_USER}" devops >/dev/null 2>&1 || true
+    gpasswd -d "${DEVOPS_USER}" lnmp-deploy >/dev/null 2>&1 || true
+    gpasswd -d "${DEVOPS_USER}" docker >/dev/null 2>&1 || true
+    mkdir -p "$(_horizon_supervisor_conf_dir)"
+    getent group lnmp-deploy >/dev/null 2>&1 || groupadd lnmp-deploy
+    if [[ -f /etc/sudoers.d/devops-deploy ]]; then
+      sudo_tmp="$(mktemp)"
+      echo "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh" > "$sudo_tmp"
+      chmod 440 "$sudo_tmp"
+      if command -v visudo >/dev/null 2>&1 && visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
+        mv "$sudo_tmp" /etc/sudoers.d/devops-deploy
+        chmod 440 /etc/sudoers.d/devops-deploy
+      else
+        rm -f "$sudo_tmp"
+      fi
+    fi
+    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming" "$(_webhook_handle_tmp_dir)" 2>/dev/null || true
+    chmod 700 "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming" "$(_webhook_handle_tmp_dir)" 2>/dev/null || true
+    mkdir -p "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history"
+    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    chmod 700 "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    mkdir -p /usr/local/libexec
+    if [[ -f "${SCRIPT_DIR}/scripts/lnmp-docker" ]]; then
+      install -m 755 "${SCRIPT_DIR}/scripts/lnmp-docker" /usr/local/libexec/lnmp-docker
+    elif [[ ! -x /usr/local/libexec/lnmp-docker ]]; then
+      die "缺少 ${SCRIPT_DIR}/scripts/lnmp-docker"
+    fi
+    if [[ -f "${SCRIPT_DIR}/scripts/lnmp-horizon" ]]; then
+      install -m 755 "${SCRIPT_DIR}/scripts/lnmp-horizon" /usr/local/libexec/lnmp-horizon
+    elif [[ ! -x /usr/local/libexec/lnmp-horizon ]]; then
+      die "缺少 ${SCRIPT_DIR}/scripts/lnmp-horizon"
+    fi
+    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${DATA_DIR}/caddy/sites" "${NGINX_CONF}" 2>/dev/null || true
+    chmod 775 "${DATA_DIR}/caddy/sites" "${NGINX_CONF}" 2>/dev/null || true
+    if [[ -f /etc/lnmp-secrets.conf ]]; then
+      chown "root:${DEVOPS_USER}" /etc/lnmp-secrets.conf 2>/dev/null || true
+      chmod 640 /etc/lnmp-secrets.conf 2>/dev/null || true
+    fi
+    sudo_tmp="$(mktemp)"
+    {
+      printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "$DEVOPS_USER"
+      printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "$DEVOPS_USER"
+    } > "$sudo_tmp"
+    chmod 440 "$sudo_tmp"
+    command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; die "缺少 visudo，拒绝写入 webhook sudoers"; }
+    if ! visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
+      rm -f "$sudo_tmp"
+      die "写入 webhook sudoers 失败"
+    fi
+    mv "$sudo_tmp" /etc/sudoers.d/lnmp-webhook-handle
+    chmod 440 /etc/sudoers.d/lnmp-webhook-handle
+  fi
 }
 
 _webhook_public_callback_url() {
@@ -1488,9 +2170,12 @@ _caddy_strip_webhook_proxy() {
 _caddy_webhook_proxy_block() {
   local hook_path="$1" port="$2" host
   host="$(_docker_host_gateway)"
+  hook_path="${hook_path%/}"
+  [[ -n "$hook_path" ]] || hook_path="/hooks"
   cat <<CADDY
 	# deploy-site webhook-proxy BEGIN
-	handle ${hook_path}* {
+	@deploy_site_webhook path ${hook_path} ${hook_path}/*
+	handle @deploy_site_webhook {
 		reverse_proxy ${host}:${port}
 	}
 	# deploy-site webhook-proxy END
@@ -1534,6 +2219,7 @@ _webhook_gen_standalone_caddy() {
 
 _webhook_apply_nginx_proxy() {
   local domain="$1"
+  require_domain "$domain"
   local hook_path="${WEBHOOK_PATH:-/hooks}"
   local port="${WEBHOOK_PORT:-9080}"
   local conf
@@ -1568,7 +2254,21 @@ _webhook_remove_nginx_proxy() {
 }
 
 _webhook_write_systemd_unit() {
-  local script_path="$1"
+  local script_path="$1" run_user="root" run_group="root"
+  _webhook_prepare_runtime_perms "$script_path"
+  if id "${DEVOPS_USER}" &>/dev/null; then
+    run_user="${DEVOPS_USER}"
+    run_group="${DEVOPS_USER}"
+  fi
+  local rw_paths="" _rw
+  for _rw in /etc/supervisord.d /etc/supervisor/conf.d; do
+    [[ -d "$_rw" ]] && rw_paths="${rw_paths} ${_rw}"
+  done
+  rw_paths="${rw_paths# }"
+  if [[ -z "$rw_paths" ]]; then
+    rw_paths="$(_horizon_supervisor_conf_dir)"
+    mkdir -p "$rw_paths"
+  fi
   cat > "$WEBHOOK_SYSTEMD_UNIT" <<EOF
 [Unit]
 Description=LNMP deploy-site webhook listener
@@ -1576,9 +2276,16 @@ After=network.target docker.service
 
 [Service]
 Type=simple
+User=${run_user}
+Group=${run_group}
 ExecStart=${script_path} webhook serve
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectSystem=true
+ReadWritePaths=${rw_paths}
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -1588,18 +2295,32 @@ EOF
 _webhook_run_python_server() {
   local script_path="$1"
   _webhook_load_listener_env
-  case "${WEBHOOK_BIND:-}" in
-    0.0.0.0|127.0.0.1|::|::1) ;;
+  case "${WEBHOOK_PUBLIC_MODE:-local}" in
+    bind)
+      [[ -n "${WEBHOOK_BIND:-}" ]] || WEBHOOK_BIND=127.0.0.1
+      ;;
+    nginx)
+      if [[ "${WEBHOOK_BIND:-}" = "0.0.0.0" || "${WEBHOOK_BIND:-}" = "::" || -z "${WEBHOOK_BIND:-}" ]]; then
+        WEBHOOK_BIND="$(_webhook_nginx_bind_addr)"
+      elif ! _ipv4_is_local "${WEBHOOK_BIND}" && [[ "${WEBHOOK_BIND}" != "127.0.0.1" && "${WEBHOOK_BIND}" != "::1" ]]; then
+        WEBHOOK_BIND="$(_webhook_nginx_bind_addr)"
+      fi
+      ;;
     *)
-      if ! _ipv4_is_local "${WEBHOOK_BIND:-}"; then
-        WEBHOOK_BIND=0.0.0.0
+      if [[ "${WEBHOOK_BIND:-}" = "0.0.0.0" || "${WEBHOOK_BIND:-}" = "::" || -z "${WEBHOOK_BIND:-}" ]]; then
+        WEBHOOK_BIND=127.0.0.1
+      elif [[ "${WEBHOOK_BIND}" != "127.0.0.1" && "${WEBHOOK_BIND}" != "::1" ]] && ! _ipv4_is_local "${WEBHOOK_BIND}"; then
+        WEBHOOK_BIND=127.0.0.1
       fi
       ;;
   esac
   command -v python3 &>/dev/null || die "需要 python3 运行 webhook 监听"
+  mkdir -p "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming"
   WEBHOOK_SCRIPT="$script_path" WEBHOOK_PORT="$WEBHOOK_PORT" WEBHOOK_BIND="$WEBHOOK_BIND" WEBHOOK_PATH="$WEBHOOK_PATH" \
+    WEBHOOK_PUBLIC_MODE="${WEBHOOK_PUBLIC_MODE:-local}" WEBHOOK_MAX_BODY_BYTES="${WEBHOOK_MAX_BODY_BYTES:-5242880}" \
+    WEBHOOK_DELIVERY_DIR="$(_webhook_delivery_dir)" WEBHOOK_INCOMING_DIR="${WEBHOOK_DIR}/incoming" \
     python3 - <<'PY'
-import os, subprocess, tempfile, sys
+import os, subprocess, tempfile, sys, hashlib, re
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -1610,6 +2331,11 @@ SCRIPT = os.environ["WEBHOOK_SCRIPT"]
 PORT = int(os.environ.get("WEBHOOK_PORT", "9080"))
 BIND = os.environ.get("WEBHOOK_BIND", "127.0.0.1")
 PATH = os.environ.get("WEBHOOK_PATH", "/hooks")
+MODE = os.environ.get("WEBHOOK_PUBLIC_MODE", "local")
+MAX_BODY = int(os.environ.get("WEBHOOK_MAX_BODY_BYTES", "5242880"))
+DELIVERY_DIR = os.environ.get("WEBHOOK_DELIVERY_DIR", "")
+INCOMING_DIR = os.environ.get("WEBHOOK_INCOMING_DIR", "")
+SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -1622,34 +2348,62 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self._hook_path() != (PATH.rstrip("/") or "/"):
             self.send_response(404); self.end_headers(); return
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len == "":
+            self.send_response(411); self.end_headers(); return
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self.send_response(400); self.end_headers(); return
+        if length < 0 or length > MAX_BODY:
+            self.send_response(413); self.end_headers(); return
         body = self.rfile.read(length) if length else b""
+        delivery = (self.headers.get("X-GitHub-Delivery")
+                    or self.headers.get("X-Gitee-Delivery")
+                    or self.headers.get("X-Request-Id")
+                    or hashlib.sha256(body).hexdigest())
+        delivery = SAFE_ID.sub("", delivery)[:128]
+        if DELIVERY_DIR and delivery:
+            os.makedirs(DELIVERY_DIR, exist_ok=True)
+            marker = os.path.join(DELIVERY_DIR, delivery)
+            if os.path.exists(marker):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"already deployed\n")
+                return
         hdr_path = body_path = None
         try:
-            tf = tempfile.NamedTemporaryFile(delete=False, mode="wb")
+            incoming = INCOMING_DIR or tempfile.gettempdir()
+            os.makedirs(incoming, exist_ok=True)
+            tf = tempfile.NamedTemporaryFile(delete=False, mode="wb", dir=incoming)
             tf.write(body); tf.close(); body_path = tf.name
-            hf = tempfile.NamedTemporaryFile(delete=False, mode="w", encoding="utf-8")
+            hf = tempfile.NamedTemporaryFile(delete=False, mode="w", encoding="utf-8", dir=incoming)
             for k, v in self.headers.items():
                 hf.write(f"{k}: {v}\n")
             hf.close(); hdr_path = hf.name
             event = self.headers.get("X-GitHub-Event") or self.headers.get("X-Gitee-Event") or ""
-            gh_sig = self.headers.get("X-Hub-Signature-256") or self.headers.get("X-Hub-Signature") or ""
-            gitee_token = self.headers.get("X-Gitee-Token") or ""
-            subprocess.Popen(
-                [SCRIPT, "webhook", "handle",
-                 "--body-file", body_path,
-                 "--headers-file", hdr_path,
-                 "--event", event,
-                 "--github-signature", gh_sig,
-                 "--gitee-token", gitee_token],
+            cmd = [SCRIPT, "webhook", "handle",
+                   "--body-file", body_path,
+                   "--headers-file", hdr_path,
+                   "--event", event]
+            proc = subprocess.Popen(
+                cmd,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
             )
             body_path = hdr_path = None
-            self.send_response(202)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"accepted\n")
+            rc = proc.wait()
+            if rc == 0:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"deployed\n")
+            else:
+                self.send_response(500)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"deploy failed\n")
         except Exception as exc:
             sys.stderr.write("webhook handle failed: %s\n" % exc)
             self.send_response(500)
@@ -1669,13 +2423,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
 
-try:
-    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
-except OSError as e:
-    if getattr(e, "errno", None) == 99 and BIND not in ("0.0.0.0", "::"):
-        sys.stderr.write("bind %s failed (%s), fallback 0.0.0.0\n" % (BIND, e))
-        ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
-    else:
-        raise
+ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
 PY
 }

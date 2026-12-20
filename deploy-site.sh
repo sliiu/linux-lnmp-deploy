@@ -3,7 +3,48 @@ set -euo pipefail
 
 VERSION="2.0.0"
 CONF_FILE="/etc/lnmp-env.conf"
-[[ -f "$CONF_FILE" ]] && source "$CONF_FILE" 2>/dev/null || true
+
+DEPLOY_HELP_ONLY=0
+DEPLOY_WEBHOOK_SERVE=0
+DEPLOY_WEBHOOK_HANDLE=0
+if [[ "${1:-}" = "-h" || "${1:-}" = "--help" ]]; then
+  DEPLOY_HELP_ONLY=1
+elif [[ "${1:-}" = "webhook" && "${2:-}" = "serve" ]]; then
+  DEPLOY_WEBHOOK_SERVE=1
+elif [[ "${1:-}" = "webhook" && "${2:-}" = "handle" ]]; then
+  DEPLOY_WEBHOOK_HANDLE=1
+elif [[ "$(id -u)" -ne 0 ]]; then
+  echo "✗ 请用 root 执行" >&2
+  exit 1
+fi
+
+readonly NGINX_C_UID=33
+readonly NGINX_C_GID=33
+readonly PHP_C_UID=33
+readonly PHP_C_GID=33
+
+if [[ "$DEPLOY_HELP_ONLY" -ne 1 ]]; then
+  if [[ -f "$CONF_FILE" ]]; then
+    if [[ -r "$CONF_FILE" ]]; then
+      # shellcheck disable=SC1090
+      source "$CONF_FILE" || { echo "✗ 无法加载 ${CONF_FILE}" >&2; exit 1; }
+    elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 ]]; then
+      echo "✗ 无法加载 ${CONF_FILE}" >&2
+      exit 1
+    fi
+  fi
+  if [[ -f /etc/lnmp-secrets.conf ]]; then
+    if [[ -r /etc/lnmp-secrets.conf ]]; then
+      # shellcheck disable=SC1091
+      source /etc/lnmp-secrets.conf || { echo "✗ 无法加载 /etc/lnmp-secrets.conf" >&2; exit 1; }
+    elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 ]]; then
+      echo "✗ 无法加载 /etc/lnmp-secrets.conf" >&2
+      exit 1
+    fi
+  fi
+  export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD 2>/dev/null || true
+fi
+
 ACME_SSL_DNS_DEFAULT="${ACME_SSL_DNS_DEFAULT:-webroot}"
 DATA_DIR="${LNMP_DATA_DIR:-/data/docker-lnmp}"
 CONTAINER_WWW="${CONTAINER_WWW:-${DATA_DIR}/www}"
@@ -14,47 +55,15 @@ SSL_DIR="${DATA_DIR}/ssl"
 # 无 per-site 文件时的全局默认 SSE 前缀（空格分隔）；每站点可写 ${NGINX_CONF}/<域名>.sse-prefixes 覆盖
 LARAVEL_SSE_PREFIXES="${LARAVEL_SSE_PREFIXES:-wave}"
 
-mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
-export DEPLOY_LOG_TEE=1
-export DEPLOY_SESSION_CMD="$0"
-export DEPLOY_SESSION_ARGS="$*"
-readonly NGINX_C_UID=33
-readonly NGINX_C_GID=33
-readonly PHP_C_UID=33
-readonly PHP_C_GID=33
-
-# ═══════════════════════════════════════════════
-#  lib 加载（本地优先，缺失时从 Gitee 自动下载）
-# ═══════════════════════════════════════════════
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-_LIB_RAW_BASE="${_LIB_RAW_BASE:-https://gitee.com/sliiu/alibaba-cloud-ecs-deployment/raw/main}"
 _LIB_TMPDIR=""
-
-_source_lib() {
-  local rel="$1"
-  local path="${SCRIPT_DIR}/${rel}"
-  if [[ ! -f "$path" ]]; then
-    if [[ -z "$_LIB_TMPDIR" ]]; then
-      _LIB_TMPDIR="$(mktemp -d)"
-      trap 'rm -rf "$_LIB_TMPDIR"' EXIT
-    fi
-    local fname="${rel##*/}"
-    path="${_LIB_TMPDIR}/${fname}"
-    local url="${_LIB_RAW_BASE}/${rel}"
-    echo "  ↓ 下载依赖 ${rel} ..." >&2
-    if command -v curl &>/dev/null; then
-      curl -fsSL "$url" -o "$path" || { echo "✗ 下载失败: ${url}" >&2; exit 1; }
-    elif command -v wget &>/dev/null; then
-      wget -qO "$path" "$url" || { echo "✗ 下载失败: ${url}" >&2; exit 1; }
-    else
-      echo "✗ 缺少 curl/wget，无法下载依赖: ${rel}" >&2; exit 1
-    fi
-  fi
-  # shellcheck disable=SC1090
-  . "$path"
-}
+[[ -f "${SCRIPT_DIR}/lib/load.sh" ]] || { echo "✗ 缺少 lib/load.sh，请使用完整仓库" >&2; exit 1; }
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/lib/load.sh"
+_lib_raw_base_from_checkout
 
 _source_lib lib/common.sh
+_lib_cleanup_register
 _source_lib lib/deploy/tools.sh
 _source_lib lib/deploy/db.sh
 _source_lib lib/deploy/perms.sh
@@ -70,8 +79,34 @@ _source_lib lib/deploy/cmd-list.sh
 _source_lib lib/deploy/cmd-ssl.sh
 _source_lib lib/deploy/cmd-webhook.sh
 
-deploy_log_init ""
-deploy_log_session_start "$0" "$*"
+if [[ "$DEPLOY_HELP_ONLY" -eq 1 ]]; then
+  usage
+  exit 0
+fi
+
+if [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 && "$(id -u)" -ne 0 ]]; then
+  [[ "$(id -un)" = "${DEVOPS_USER:-devops}" ]] || { echo "✗ webhook handle 只能由 root 或 ${DEVOPS_USER:-devops} 执行" >&2; exit 1; }
+  docker() { sudo -n /usr/local/libexec/lnmp-docker "$@"; }
+fi
+
+if [[ "$(id -u)" -eq 0 ]]; then
+  _drop_devops_docker_group
+fi
+
+if [[ ( "$DEPLOY_WEBHOOK_SERVE" -eq 1 || "$DEPLOY_WEBHOOK_HANDLE" -eq 1 ) && "$(id -u)" -ne 0 ]]; then
+  export DEPLOY_LOG_TEE=0
+  LOG_FILE=""
+  export LOG_FILE
+else
+  mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
+  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  export DEPLOY_LOG_TEE=1
+  export DEPLOY_SESSION_CMD="$0"
+  DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
+  export DEPLOY_SESSION_ARGS
+  deploy_log_init ""
+  deploy_log_session_start "$0" "${DEPLOY_SESSION_ARGS}"
+fi
 
 # ═══════════════════════════════════════════════
 #  主入口

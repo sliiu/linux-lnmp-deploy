@@ -3,64 +3,75 @@ set -euo pipefail
 
 VERSION="2.0.0"
 CONF_FILE="/etc/lnmp-env.conf"
-DATA_DIR="/data/docker-lnmp"
+DATA_DIR="${LNMP_DATA_DIR:-/data/docker-lnmp}"
 COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
 CYBERSEC_MARKER="/etc/cybersecurity-init.done"
 
 # 出厂默认（/etc/lnmp-env.conf 与 CLI 会覆盖；NPM_REGISTRY 空 = 官方）
 FNM_NODE_DIST_MIRROR_DEFAULT="https://npmmirror.com/mirrors/node"
 NPM_REGISTRY_DEFAULT="https://registry.npmmirror.com"
-JAVA_IMAGE_DEFAULT="eclipse-temurin:21-jre"
-JAVA_JDK_IMAGE_DEFAULT="eclipse-temurin:21-jdk"
+JAVA_IMAGE_DEFAULT="eclipse-temurin:21.0.6_7-jre"
+JAVA_JDK_IMAGE_DEFAULT="eclipse-temurin:21.0.6_7-jdk"
 MAVEN_IMAGE_DEFAULT="maven:3.9.11-eclipse-temurin-21"
 GRADLE_IMAGE_DEFAULT="gradle:8.14.3-jdk21"
 
-mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
-LOG_FILE="${DATA_DIR}/logs/init.log"
-# stdout/stderr 进 tee 时变为管道，菜单与 read -p 易不刷到终端；同时写 log 与 /dev/tty
-if [[ -e /dev/tty ]] && [[ -w /dev/tty ]]; then
-  if command -v stdbuf &>/dev/null; then
-    exec > >(stdbuf -oL tee -a "$LOG_FILE" >/dev/tty) 2>&1
-  else
-    exec > >(tee -a "$LOG_FILE" >/dev/tty) 2>&1
-  fi
-else
-  exec > >(tee -a "$LOG_FILE") 2>&1
+if [[ "${1:-}" != "-h" && "${1:-}" != "--help" && "$(id -u)" -ne 0 ]]; then
+  echo "✗ 请使用 root 执行" >&2
+  exit 1
 fi
-echo "===== $(date '+%Y-%m-%d %H:%M:%S') START $0 $* pid=$$ ====="
 
-# ═══════════════════════════════════════════════
-#  lib 加载（本地优先，缺失时从 Gitee 自动下载）
-# ═══════════════════════════════════════════════
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-_LIB_RAW_BASE="${_LIB_RAW_BASE:-https://gitee.com/sliiu/alibaba-cloud-ecs-deployment/raw/main}"
-_LIB_TMPDIR=""
-
-_source_lib() {
-  local rel="$1"
-  local path="${SCRIPT_DIR}/${rel}"
-  if [[ ! -f "$path" ]]; then
-    if [[ -z "$_LIB_TMPDIR" ]]; then
-      _LIB_TMPDIR="$(mktemp -d)"
-      trap 'rm -rf "$_LIB_TMPDIR"' EXIT
-    fi
-    local fname="${rel##*/}"
-    path="${_LIB_TMPDIR}/${fname}"
-    local url="${_LIB_RAW_BASE}/${rel}"
-    echo "  ↓ 下载依赖 ${rel} ..." >&2
-    if command -v curl &>/dev/null; then
-      curl -fsSL "$url" -o "$path" || { echo "✗ 下载失败: ${url}" >&2; exit 1; }
-    elif command -v wget &>/dev/null; then
-      wget -qO "$path" "$url" || { echo "✗ 下载失败: ${url}" >&2; exit 1; }
+if [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]]; then
+  mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
+  LOG_FILE="${DATA_DIR}/logs/init.log"
+  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  # stdout/stderr 进 tee 时变为管道，菜单与 read -p 易不刷到终端；同时写 log 与 /dev/tty
+  if [[ -e /dev/tty ]] && [[ -w /dev/tty ]]; then
+    if command -v stdbuf &>/dev/null; then
+      exec > >(stdbuf -oL tee -a "$LOG_FILE" >/dev/tty) 2>&1
     else
-      echo "✗ 缺少 curl/wget，无法下载依赖: ${rel}" >&2; exit 1
+      exec > >(tee -a "$LOG_FILE" >/dev/tty) 2>&1
     fi
+  else
+    exec > >(tee -a "$LOG_FILE") 2>&1
   fi
-  # shellcheck disable=SC1090
-  . "$path"
+fi
+_redact_boot_args() {
+  local out="" tok key skip_next=0
+  for tok in "$@"; do
+    if [[ "$skip_next" -eq 1 ]]; then
+      out+="*** "
+      skip_next=0
+      continue
+    fi
+    case "$tok" in
+      --mysql-pwd=*|--postgres-pwd=*|--redis-pwd=*|--redis-password=*)
+        key="${tok%%=*}"
+        out+="${key}=*** "
+        ;;
+      --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password)
+        out+="${tok} "
+        skip_next=1
+        ;;
+      *) out+="${tok} " ;;
+    esac
+  done
+  printf '%s' "${out% }"
 }
+if [[ "${1:-}" != "-h" && "${1:-}" != "--help" ]]; then
+  echo "===== $(date '+%Y-%m-%d %H:%M:%S') START $0 $(_redact_boot_args "$@") pid=$$ ====="
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_LIB_TMPDIR=""
+[[ -f "${SCRIPT_DIR}/lib/load.sh" ]] || { echo "✗ 缺少 lib/load.sh，请使用完整仓库" >&2; exit 1; }
+# shellcheck disable=SC1091
+. "${SCRIPT_DIR}/lib/load.sh"
+_lib_raw_base_from_checkout
 
 _source_lib lib/common.sh
+[[ -n "${_LIB_TMPDIR:-}" ]] && _LIB_TMP_FOR_CLEANUP="$_LIB_TMPDIR"
+_lib_cleanup_register
 _source_lib lib/init/tools.sh
 _source_lib lib/init/config.sh
 _source_lib lib/init/detect.sh
@@ -128,19 +139,20 @@ usage() {
   --java-jdk-image=IMG   Spring 构建 JDK 镜像 [${JAVA_JDK_IMAGE_DEFAULT}]
   --maven-image=IMG      无 mvnw 时的 Maven 镜像 [${MAVEN_IMAGE_DEFAULT}]
   --gradle-image=IMG     无 gradlew 时的 Gradle 镜像 [${GRADLE_IMAGE_DEFAULT}]
-  --php-version=VER       PHP 主版本，对应 dunglas/frankenphp:phpVER（8.2–8.5）
+  --php-version=VER       PHP 主版本，对应 dunglas/frankenphp:1.14.2-phpVER（8.2–8.5）
   --php-ext=EXT,...       PHP 扩展（逗号分隔）
-  --caddy-image=IMG       Caddy 镜像 (如 caddy:2-alpine)
+  --caddy-image=IMG       Caddy 镜像 (如 caddy:2.9.1-alpine)
   --nginx-image=IMG       兼容别名，写入 CADDY_IMAGE
-  --mysql-image=IMG       MySQL 镜像 (如 mysql:8.0)
-  --postgres-image=IMG    PostgreSQL 镜像 (如 postgres:16-alpine)
-  --redis-image=IMG       Redis 镜像 (如 redis:alpine)
-  --acme-image=IMG        acme.sh 镜像 (如 neilpang/acme.sh:latest)
-  --phpmyadmin-image=IMG  phpMyAdmin 镜像 (如 phpmyadmin:latest)
+  --mysql-image=IMG       MySQL 镜像 (如 mysql:8.0.40)
+  --postgres-image=IMG    PostgreSQL 镜像 (如 postgres:16.6-alpine)
+  --redis-image=IMG       Redis 镜像 (如 redis:7.4.2-alpine)
+  --acme-image=IMG        acme.sh 镜像 (如 neilpang/acme.sh:3.1.1)
+  --phpmyadmin-image=IMG  phpMyAdmin 镜像 (如 phpmyadmin:5.2.2)
   --phpmyadmin-bind=ADDR  phpMyAdmin 绑定地址（默认 127.0.0.1）
   --phpmyadmin-port=PORT  phpMyAdmin 端口（默认 8080）
   --mysql-pwd=PWD         MySQL root 密码
   --postgres-pwd=PWD      PostgreSQL 超级用户密码
+  --redis-pwd=PWD         Redis 密码
   --acme-email=EMAIL      ACME 邮箱
   --ssh-port=PORT         SSH 端口
   --root-login=no|key     SSH root 策略
@@ -155,14 +167,14 @@ usage() {
   $0 install node --npm-registry=-
   $0 install pm2
   $0 install java
-  $0 install java --java-image=eclipse-temurin:21-jre
+  $0 install java --java-image=eclipse-temurin:21.0.6_7-jre
   # PM2 网关栈（无 php）：caddy 反代 + 宿主机 PM2；postgres/redis 按需另装
   $0 install docker --docker-mirrors=https://docker.m.daocloud.io
   $0 install devops
   $0 install caddy --acme-email=a@b.com
   $0 install pm2 --node-version=20
   $0 install lnmp --php-version=8.3 --mysql-pwd=secret --postgres-pwd=secret --acme-email=a@b.com
-  $0 install postgres --postgres-image=postgres:16-alpine --postgres-pwd=secret
+  $0 install postgres --postgres-image=postgres:16.6-alpine --postgres-pwd=secret
   $0 update lnmp
   $0 update lnmp php
   $0 install ssh --ssh-port=2222 --root-login=no
@@ -176,13 +188,19 @@ EOF
 #  主函数
 # ═══════════════════════════════════════════════
 main() {
+  local cmd="${1:-}"
+  if [[ "$cmd" = "-h" || "$cmd" = "--help" ]]; then usage; exit 0; fi
+
   if [[ "$(id -u)" -ne 0 ]]; then die "请使用 root 执行"; fi
 
   conf_load
+  export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD 2>/dev/null || true
+  DATA_DIR="${LNMP_DATA_DIR:-${DATA_DIR}}"
+  COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+  mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
+  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  LOG_FILE="${DATA_DIR}/logs/init.log"
   _fix_alinux4_docker_repo
-
-  local cmd="${1:-}"
-  if [[ "$cmd" = "-h" || "$cmd" = "--help" ]]; then usage; exit 0; fi
 
   if [[ -z "$cmd" ]]; then
     interactive_setup
@@ -193,51 +211,137 @@ main() {
 
   for arg in "$@"; do
     case "$arg" in
-      --gh-proxy=*)       GH_PROXY="${arg#*=}" ;;
-      --docker-mirrors=*) DOCKER_MIRRORS_STR="${arg#*=}" ;;
-      --alpine-mirror=*)  ALPINE_MIRROR="${arg#*=}" ;;
-      --php-version=*)    PHP_VERSION="${arg#*=}" ;;
-      --node-version=*)   NODE_VERSION="${arg#*=}" ;;
-      --node-mirror=*)    FNM_NODE_DIST_MIRROR="${arg#*=}" ;;
-      --java-image=*)     JAVA_IMAGE="${arg#*=}" ;;
-      --java-jdk-image=*) JAVA_JDK_IMAGE="${arg#*=}" ;;
-      --maven-image=*)    MAVEN_IMAGE="${arg#*=}" ;;
-      --gradle-image=*)   GRADLE_IMAGE="${arg#*=}" ;;
+      --gh-proxy=*)
+        GH_PROXY="${arg#*=}"
+        [[ -z "$GH_PROXY" ]] || _validate_https_url "$GH_PROXY" || die "无效 --gh-proxy"
+        ;;
+      --docker-mirrors=*)
+        DOCKER_MIRRORS_STR="${arg#*=}"
+        local _mirror_re='^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%[-]+(,https://[A-Za-z0-9._~:/?#@!$&()*+,;=%[-]+)*$'
+        [[ "$DOCKER_MIRRORS_STR" =~ $_mirror_re ]] || die "无效 --docker-mirrors"
+        ;;
+      --alpine-mirror=*)
+        ALPINE_MIRROR="${arg#*=}"
+        [[ -z "$ALPINE_MIRROR" || "$ALPINE_MIRROR" =~ ^[A-Za-z0-9.-]+$ ]] || die "无效 --alpine-mirror"
+        ;;
+      --php-version=*)
+        PHP_VERSION="${arg#*=}"
+        _validate_php_version "$PHP_VERSION" || die "无效 --php-version: ${PHP_VERSION}（仅 8.2–8.5）"
+        ;;
+      --node-version=*)
+        NODE_VERSION="${arg#*=}"
+        [[ "$NODE_VERSION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "无效 --node-version: ${NODE_VERSION}"
+        ;;
+      --node-mirror=*)
+        FNM_NODE_DIST_MIRROR="${arg#*=}"
+        local _node_mirror_re='^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%[-]+$'
+        [[ "$FNM_NODE_DIST_MIRROR" =~ $_node_mirror_re ]] || die "无效 --node-mirror"
+        ;;
+      --java-image=*)
+        JAVA_IMAGE="${arg#*=}"
+        _validate_image_ref "$JAVA_IMAGE" || die "无效 --java-image"
+        ;;
+      --java-jdk-image=*)
+        JAVA_JDK_IMAGE="${arg#*=}"
+        _validate_image_ref "$JAVA_JDK_IMAGE" || die "无效 --java-jdk-image"
+        ;;
+      --maven-image=*)
+        MAVEN_IMAGE="${arg#*=}"
+        _validate_image_ref "$MAVEN_IMAGE" || die "无效 --maven-image"
+        ;;
+      --gradle-image=*)
+        GRADLE_IMAGE="${arg#*=}"
+        _validate_image_ref "$GRADLE_IMAGE" || die "无效 --gradle-image"
+        ;;
       --npm-registry=*)
         local _npm_reg="${arg#*=}"
         [[ "$_npm_reg" = "-" ]] && NPM_REGISTRY="" || NPM_REGISTRY="${_npm_reg%/}"
         ;;
-      --php-ext=*)        PHP_EXTENSIONS="${arg#*=}" ;;
-      --caddy-image=*)    CADDY_IMAGE="${arg#*=}" ;;
-      --nginx-image=*)    CADDY_IMAGE="${arg#*=}" ;;
-      --mysql-image=*)    MYSQL_IMAGE="${arg#*=}" ;;
-      --postgres-image=*) POSTGRES_IMAGE="${arg#*=}" ;;
-      --redis-image=*)    REDIS_IMAGE="${arg#*=}" ;;
-      --acme-image=*)     ACME_IMAGE="${arg#*=}" ;;
-      --phpmyadmin-image=*) PHPMYADMIN_IMAGE="${arg#*=}" ;;
-      --phpmyadmin-bind=*)  PHPMYADMIN_BIND="${arg#*=}" ;;
-      --phpmyadmin-port=*)  PHPMYADMIN_PORT="${arg#*=}" ;;
+      --php-ext=*)
+        PHP_EXTENSIONS="${arg#*=}"
+        [[ "$PHP_EXTENSIONS" =~ ^[A-Za-z0-9_,]+$ ]] || die "无效 --php-ext"
+        ;;
+      --caddy-image=*)
+        CADDY_IMAGE="${arg#*=}"
+        _validate_image_ref "$CADDY_IMAGE" || die "无效 --caddy-image"
+        ;;
+      --nginx-image=*)
+        CADDY_IMAGE="${arg#*=}"
+        _validate_image_ref "$CADDY_IMAGE" || die "无效 --nginx-image"
+        ;;
+      --mysql-image=*)
+        MYSQL_IMAGE="${arg#*=}"
+        _validate_image_ref "$MYSQL_IMAGE" || die "无效 --mysql-image"
+        ;;
+      --postgres-image=*)
+        POSTGRES_IMAGE="${arg#*=}"
+        _validate_image_ref "$POSTGRES_IMAGE" || die "无效 --postgres-image"
+        ;;
+      --redis-image=*)
+        REDIS_IMAGE="${arg#*=}"
+        _validate_image_ref "$REDIS_IMAGE" || die "无效 --redis-image"
+        ;;
+      --acme-image=*)
+        ACME_IMAGE="${arg#*=}"
+        _validate_image_ref "$ACME_IMAGE" || die "无效 --acme-image"
+        ;;
+      --phpmyadmin-image=*)
+        PHPMYADMIN_IMAGE="${arg#*=}"
+        _validate_image_ref "$PHPMYADMIN_IMAGE" || die "无效 --phpmyadmin-image"
+        ;;
+      --phpmyadmin-bind=*)
+        PHPMYADMIN_BIND="${arg#*=}"
+        [[ "$PHPMYADMIN_BIND" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "无效 --phpmyadmin-bind"
+        ;;
+      --phpmyadmin-port=*)
+        PHPMYADMIN_PORT="${arg#*=}"
+        _validate_port "$PHPMYADMIN_PORT" || die "无效 --phpmyadmin-port"
+        ;;
       --mysql-pwd=*)      MYSQL_ROOT_PWD="${arg#*=}" ;;
       --postgres-pwd=*)   POSTGRES_PWD="${arg#*=}" ;;
-      --acme-email=*)     ACME_EMAIL="${arg#*=}" ;;
-      --ssh-port=*)       SSH_PORT="${arg#*=}" ;;
+      --acme-email=*)
+        ACME_EMAIL="${arg#*=}"
+        [[ "$ACME_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "无效 --acme-email"
+        ;;
+      --ssh-port=*)
+        SSH_PORT="${arg#*=}"
+        [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) || die "无效 --ssh-port: ${SSH_PORT}"
+        ;;
       --root-login=*)
         local v="${arg#*=}"
-        [[ "$v" = "no" ]] && ROOT_LOGIN="no" || ROOT_LOGIN="prohibit-password"
+        case "$v" in
+          no) ROOT_LOGIN="no" ;;
+          key) ROOT_LOGIN="prohibit-password" ;;
+          *) die "无效 --root-login: ${v}（no|key）" ;;
+        esac
         ;;
-      --devops-user=*)    DEVOPS_USER="${arg#*=}" ;;
-      --wheel-user=*)     WHEEL_USER="${arg#*=}" ;;
+      --devops-user=*)
+        DEVOPS_USER="${arg#*=}"
+        [[ "$DEVOPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]] || die "无效 --devops-user"
+        ;;
+      --wheel-user=*)
+        WHEEL_USER="${arg#*=}"
+        [[ -z "$WHEEL_USER" || "$WHEEL_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$ ]] || die "无效 --wheel-user"
+        ;;
+      --redis-pwd=*)      REDIS_PASSWORD="${arg#*=}" ;;
+      -*) die "未知选项: ${arg}" ;;
     esac
   done
+
+  [[ -z "${ALPINE_MIRROR:-}" || "$ALPINE_MIRROR" =~ ^[A-Za-z0-9.-]+$ ]] || die "无效 ALPINE_MIRROR"
 
   case "$cmd" in
     status)
       show_status
       ;;
     install)
-      local target="${1:-}"
+      local target=""
+      for arg in "$@"; do
+        [[ "$arg" == -* ]] && continue
+        target="$arg"
+        break
+      done
       if [[ -z "$target" ]]; then usage; die "请指定要安装的组件"; fi
-      shift 2>/dev/null || true
 
       case "$target" in
         bbr)      install_bbr ;;
@@ -245,7 +349,18 @@ main() {
         docker)   install_docker ;;
         zsh)      install_zsh ;;
         ssh)      install_ssh ;;
-        lnmp)     install_lnmp ;;
+        lnmp)
+          if [[ ",${LNMP_SERVICES}," = *",mysql,"* ]]; then
+            [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "安装 LNMP/MySQL 需要 --mysql-pwd="
+          fi
+          if [[ ",${LNMP_SERVICES}," = *",postgres,"* ]]; then
+            [[ -n "${POSTGRES_PWD:-}" ]] || die "安装 PostgreSQL 需要 --postgres-pwd="
+          fi
+          if [[ ",${LNMP_SERVICES}," = *",redis,"* ]]; then
+            [[ -n "${REDIS_PASSWORD:-}" ]] || die "安装 Redis 需要 --redis-pwd="
+          fi
+          install_lnmp
+          ;;
         nginx|caddy)
           if has_service "php"; then
             info "php（FrankenPHP）已含 Caddy"
@@ -257,9 +372,18 @@ main() {
           fi
           ;;
         php)      LNMP_SERVICES="${LNMP_SERVICES},php";   install_lnmp "php" ;;
-        mysql)    LNMP_SERVICES="${LNMP_SERVICES},mysql";  install_lnmp "mysql" ;;
-        postgres) LNMP_SERVICES="${LNMP_SERVICES},postgres"; install_lnmp "postgres" ;;
-        redis)    LNMP_SERVICES="${LNMP_SERVICES},redis";  install_lnmp "redis" ;;
+        mysql)
+          [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "安装 MySQL 需要 --mysql-pwd="
+          LNMP_SERVICES="${LNMP_SERVICES},mysql";  install_lnmp "mysql"
+          ;;
+        postgres)
+          [[ -n "${POSTGRES_PWD:-}" ]] || die "安装 PostgreSQL 需要 --postgres-pwd="
+          LNMP_SERVICES="${LNMP_SERVICES},postgres"; install_lnmp "postgres"
+          ;;
+        redis)
+          [[ -n "${REDIS_PASSWORD:-}" ]] || die "安装 Redis 需要 --redis-pwd="
+          LNMP_SERVICES="${LNMP_SERVICES},redis";  install_lnmp "redis"
+          ;;
         acme)     LNMP_SERVICES="${LNMP_SERVICES},acme";   install_lnmp "acme" ;;
         phpmyadmin) LNMP_SERVICES="${LNMP_SERVICES},phpmyadmin"; install_lnmp "phpmyadmin" ;;
         node)     install_node ;;
@@ -274,14 +398,15 @@ main() {
       conf_save
       ;;
     update)
-      local u_target="${1:-}"
+      local u_target="" sub=""
+      for arg in "$@"; do
+        [[ "$arg" == -* ]] && continue
+        if [[ -z "$u_target" ]]; then u_target="$arg"; else sub="$arg"; break; fi
+      done
       [[ -z "$u_target" ]] && { usage; die "请指定 update 目标: lnmp"; }
-      shift 2>/dev/null || true
       case "$u_target" in
         lnmp)
-          local sub="${1:-}"
-          if [[ -n "$sub" && "${sub:0:1}" != "-" ]]; then
-            shift 2>/dev/null || true
+          if [[ -n "$sub" ]]; then
             update_lnmp "$sub"
           else
             update_lnmp
@@ -291,7 +416,12 @@ main() {
       esac
       ;;
     uninstall)
-      local target="${1:-}"
+      local target=""
+      for arg in "$@"; do
+        [[ "$arg" == -* ]] && continue
+        target="$arg"
+        break
+      done
       if [[ -z "$target" ]]; then usage; die "请指定要卸载的组件"; fi
 
       case "$target" in
@@ -313,6 +443,9 @@ main() {
         pm2)      uninstall_pm2 ;;
         java)     uninstall_java ;;
         saferm)   uninstall_saferm ;;
+        wheel)    uninstall_wheel ;;
+        cyber)    uninstall_cyber ;;
+        devops)   uninstall_devops ;;
         *)        die "未知组件: $target" ;;
       esac
       conf_save

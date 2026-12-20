@@ -3,8 +3,8 @@
 # Java 运行时是四张容器镜像，不是宿主机 JDK。
 
 JAVA_MARKER="/etc/java-init.done"
-JAVA_IMAGE_DEFAULT="${JAVA_IMAGE_DEFAULT:-eclipse-temurin:21-jre}"
-JAVA_JDK_IMAGE_DEFAULT="${JAVA_JDK_IMAGE_DEFAULT:-eclipse-temurin:21-jdk}"
+JAVA_IMAGE_DEFAULT="${JAVA_IMAGE_DEFAULT:-eclipse-temurin:21.0.6_7-jre}"
+JAVA_JDK_IMAGE_DEFAULT="${JAVA_JDK_IMAGE_DEFAULT:-eclipse-temurin:21.0.6_7-jdk}"
 MAVEN_IMAGE_DEFAULT="${MAVEN_IMAGE_DEFAULT:-maven:3.9.11-eclipse-temurin-21}"
 GRADLE_IMAGE_DEFAULT="${GRADLE_IMAGE_DEFAULT:-gradle:8.14.3-jdk21}"
 
@@ -86,6 +86,8 @@ _java_apply_image_defaults() {
 }
 
 install_java() {
+  local force=""
+  [[ "${1:-}" = "update" || "${1:-}" = "force" ]] && force="force"
   hr; info "安装 Java 运行时（容器镜像）"; echo ""
 
   is_docker_ok || die "安装 Java 运行时需要 Docker；请先执行 init.sh install docker"
@@ -93,10 +95,12 @@ install_java() {
 
   local img
   for img in "$JAVA_IMAGE" "$JAVA_JDK_IMAGE" "$MAVEN_IMAGE" "$GRADLE_IMAGE"; do
-    info "拉取 ${img} ..."
-    docker pull "$img" || die "拉取镜像失败: ${img}"
+    if [[ -z "$force" ]] && java_image_present "$img"; then
+      ok "镜像已存在，跳过拉取: ${img}"
+      continue
+    fi
+    _docker_pull "$img" "$force" || die "拉取镜像失败: ${img}"
     java_image_present "$img" || die "镜像未就绪: ${img}"
-    ok "已拉取 ${img}"
   done
 
   _java_remove_host_tools

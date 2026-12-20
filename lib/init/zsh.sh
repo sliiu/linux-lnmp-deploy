@@ -4,21 +4,30 @@ install_zsh() {
   run_pkg install -y zsh
 
   local gh_url="${GH_PROXY:+${GH_PROXY}/}https://github.com"
-  /bin/rm -rf /usr/local/share/ohmyzsh
+  local _omz_stage
+  _omz_stage="$(mktemp -d /tmp/ohmyzsh.XXXXXX)"
   local -a _omz_repos=(
-    "ohmyzsh/ohmyzsh|/usr/local/share/ohmyzsh"
-    "zsh-users/zsh-autosuggestions|/usr/local/share/ohmyzsh/plugins/zsh-autosuggestions"
-    "zsh-users/zsh-syntax-highlighting|/usr/local/share/ohmyzsh/plugins/zsh-syntax-highlighting"
-    "romkatv/powerlevel10k|/usr/local/share/ohmyzsh/themes/powerlevel10k"
+    "ohmyzsh/ohmyzsh|${_omz_stage}/ohmyzsh|00c141115932577ef6b619e18e9238bf3ffdb283"
+    "zsh-users/zsh-autosuggestions|${_omz_stage}/ohmyzsh/plugins/zsh-autosuggestions|e52ee8ca55bcc56a17c828767a3f98f22a68d4eb"
+    "zsh-users/zsh-syntax-highlighting|${_omz_stage}/ohmyzsh/plugins/zsh-syntax-highlighting|db085e4661f6aafd24e5acb5b2e17e4dd5dddf3e"
+    "romkatv/powerlevel10k|${_omz_stage}/ohmyzsh/themes/powerlevel10k|9f33d6567bf835c84b717f3c3251ef576e61b065"
   )
-  local _entry _repo _dir
+  local _entry _repo _rest _dir _sha
   for _entry in "${_omz_repos[@]}"; do
-    _repo="${_entry%%|*}"; _dir="${_entry#*|}"
-    _git_clone_retry "${gh_url}/${_repo}.git" "$_dir" \
-      || die "clone ${_repo##*/} 失败（可重试或在向导中选择 GitHub 代理）"
+    _repo="${_entry%%|*}"
+    _rest="${_entry#*|}"
+    _dir="${_rest%%|*}"
+    _sha="${_rest#*|}"
+    _git_clone_pinned "${gh_url}/${_repo}.git" "$_dir" "$_sha" \
+      || { /bin/rm -rf "$_omz_stage"; die "clone ${_repo##*/} 失败（可重试或在向导中选择 GitHub 代理）"; }
   done
+  /bin/rm -rf /usr/local/share/ohmyzsh
+  mkdir -p /usr/local/share
+  mv "${_omz_stage}/ohmyzsh" /usr/local/share/ohmyzsh
+  /bin/rm -rf "$_omz_stage"
 
-  mv /etc/zshrc /etc/zshrc.bak 2>/dev/null || true
+  [[ -f /etc/zshrc && ! -f /etc/zshrc.bak ]] && mv /etc/zshrc /etc/zshrc.bak
+  [[ -f /etc/zshenv && ! -f /etc/zshenv.bak ]] && cp /etc/zshenv /etc/zshenv.bak
 
   cat > /etc/zshrc <<'ZEOF'
 export ZSH="/usr/local/share/ohmyzsh"
@@ -29,9 +38,6 @@ source $ZSH/oh-my-zsh.sh
 [[ -f /etc/p10k.zsh ]] && source /etc/p10k.zsh
 alias ll="ls -l"
 alias la="ls -la"
-# >>> saferm init.sh >>>
-[ -f /etc/profile.d/saferm-rm.sh ] && . /etc/profile.d/saferm-rm.sh
-# <<< saferm init.sh <<<
 ZEOF
 
   cat > /etc/zshenv <<'ZEOF'
@@ -249,7 +255,8 @@ uninstall_zsh() {
   /bin/rm -rf /usr/local/share/ohmyzsh
   /bin/rm -f /etc/profile.d/lnmp-zsh.sh
   if [[ -f /etc/zshrc.bak ]]; then mv /etc/zshrc.bak /etc/zshrc; fi
-  /bin/rm -f /etc/p10k.zsh /etc/zshenv
+  if [[ -f /etc/zshenv.bak ]]; then mv /etc/zshenv.bak /etc/zshenv; else /bin/rm -f /etc/zshenv; fi
+  /bin/rm -f /etc/p10k.zsh
   if declare -F is_fnm_ok &>/dev/null && is_fnm_ok && declare -F _node_write_devops_shell &>/dev/null; then
     touch /etc/zshenv
     _node_write_devops_shell

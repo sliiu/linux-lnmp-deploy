@@ -74,7 +74,8 @@ menu_multi() {
     local -a result=()
     IFS=',' read -ra parts <<< "$input"
     for p in "${parts[@]}"; do
-      local idx=$((p - 1))
+        [[ "$p" =~ ^[1-9][0-9]*$ ]] || continue
+        local idx=$((p - 1))
       if [[ $idx -ge 0 && $idx -lt ${#items[@]} ]]; then result+=("$idx"); fi
     done
     MENU_MULTI_RESULT="${result[*]}"
@@ -83,9 +84,11 @@ menu_multi() {
 
 fetch_url() {
   local url="$1" out="${2:--}"
-  wget -q --no-check-certificate -O "$out" "$url" 2>/dev/null \
-    || (command -v curl &>/dev/null && curl -fsSL -o "$out" "$url") \
-    || return 1
+  if command -v curl &>/dev/null; then
+    curl -fsSL --connect-timeout 10 --max-time 120 -o "$out" "$url" && return 0
+  fi
+  wget -q --timeout=30 -O "$out" "$url" && return 0
+  return 1
 }
 
 _git_clone_retry() {
@@ -106,13 +109,40 @@ _git_clone_retry() {
   return 1
 }
 
+_git_clone_pinned() {
+  local url="$1" dir="$2" sha="$3"
+  local attempts="${4:-5}" wait="${5:-5}" i got
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  for ((i = 1; i <= attempts; i++)); do
+    /bin/rm -rf "$dir"
+    mkdir -p "$dir"
+    if git -C "$dir" init -q \
+      && git -C "$dir" remote add origin "$url" \
+      && env GIT_HTTP_LOW_SPEED_LIMIT=500 GIT_HTTP_LOW_SPEED_TIME=600 \
+        git -C "$dir" -c http.version=HTTP/1.1 -c http.postBuffer=524288000 \
+        fetch --depth=1 origin "$sha" \
+      && git -C "$dir" checkout -q --detach FETCH_HEAD; then
+      got="$(git -C "$dir" rev-parse HEAD)"
+      [[ "$got" = "$sha" ]] && return 0
+    fi
+    if ((i < attempts)); then
+      warn "git pin 失败（${url##*/} @ ${sha:0:12}），${wait}s 后重试 (${i}/${attempts})..."
+      sleep "$wait"
+    fi
+  done
+  return 1
+}
+
 run_pkg() {
   if command -v dnf &>/dev/null; then
     dnf "$@"
   elif command -v yum &>/dev/null; then
     yum "$@"
   elif command -v apt-get &>/dev/null; then
-    apt-get "$@"
+    if [[ "${1:-}" = "install" ]]; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -y
+    fi
+    DEBIAN_FRONTEND=noninteractive apt-get "$@"
   else
     die "未找到包管理器"
   fi

@@ -21,6 +21,184 @@ _laravel_sse_prefixes_resolve() {
   printf '%s' "${LARAVEL_SSE_PREFIXES:-wave}"
 }
 
+_laravel_sse_escape_static_for_re() {
+  local s="$1" out="" i c
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      .|\^|\$|\*|\+|\?|\(|\)|\{|\}|\||\[|\]|\\) out+="\\${c}" ;;
+      *) out+="$c" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+_laravel_sse_brace_path_to_regex() {
+  local s="$1" out="" post inner
+  [[ "$s" == /* ]] || s="/$s"
+  s="${s#/}"
+  while [[ "$s" == *'{'* ]]; do
+    [[ "$s" == *'{'*'}'* ]] || return 1
+    post="${s#*\{}"
+    inner="${post%%\}*}"
+    [[ -n "$inner" ]] || return 1
+    [[ "$inner" == *'{'* ]] && return 1
+    post="${post#"$inner"\}}"
+    out+="$(_laravel_sse_escape_static_for_re "${s%%\{*}")"
+    out+='[^/]+'
+    s="$post"
+  done
+  out+="$(_laravel_sse_escape_static_for_re "$s")"
+  printf '^/%s$' "$out"
+}
+
+_caddy_quote() {
+  local v="$1"
+  v="${v//\\/\\\\}"
+  v="${v//\"/\\\"}"
+  printf '"%s"' "$v"
+}
+
+_laravel_sse_caddy_matcher_body() {
+  local tok="$1" rx prefix
+  [[ "$tok" != *$'\n'* && "$tok" != *$'\r'* ]] || return 1
+  if [[ "$tok" =~ ^~\*(.+)$ ]]; then
+    rx="${BASH_REMATCH[1]}"
+    [[ "$rx" != *'"'* && "$rx" != *'{'* && "$rx" != *'}'* ]] || return 1
+    printf '\t\tpath_regexp %s\n' "$(_caddy_quote "(?i)${rx}")"
+    return 0
+  fi
+  if [[ "$tok" =~ ^~(.+)$ ]]; then
+    rx="${BASH_REMATCH[1]}"
+    [[ "$rx" != *'"'* && "$rx" != *'{'* && "$rx" != *'}'* ]] || return 1
+    printf '\t\tpath_regexp %s\n' "$(_caddy_quote "$rx")"
+    return 0
+  fi
+  if [[ "$tok" == *'{'*'}'* ]]; then
+    tok="${tok#/}"
+    [[ "$tok" == /* ]] || tok="/$tok"
+    rx="$(_laravel_sse_brace_path_to_regex "$tok")" || return 1
+    printf '\t\tpath_regexp %s\n' "$(_caddy_quote "$rx")"
+    return 0
+  fi
+  tok="${tok#/}"
+  tok="${tok%/}"
+  [[ -z "$tok" || "$tok" == '~' ]] && return 1
+  [[ "$tok" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  prefix="/${tok}"
+  printf '\t\tpath %s*\n' "$prefix"
+}
+
+_caddy_indent_block() {
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '\t%s\n' "$line"
+  done <<< "$1"
+}
+
+_laravel_sse_tokens() {
+  local raw="${1:-}" line tok seen=" "
+  local -a parts
+  [[ -z "$raw" ]] && raw="${LARAVEL_SSE_PREFIXES:-wave}"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] && continue
+    read -ra parts <<< "$(printf '%s' "$line" | tr ',' ' ')"
+    for tok in "${parts[@]}"; do
+      tok="${tok#"${tok%%[![:space:]]*}"}"
+      tok="${tok%"${tok##*[![:space:]]}"}"
+      [[ -z "$tok" ]] && continue
+      case "${seen}" in *"|${tok}|"*) continue ;; esac
+      seen+="|${tok}| "
+      printf '%s\n' "$tok"
+    done
+  done < <(printf '%s\n' "$raw")
+}
+
+_caddy_laravel_app_handler() {
+  local domain="$1" svc="$2" encode="${3:-1}"
+  if [[ "$svc" = "php" ]]; then
+    printf '\troot * %s/%s/public\n' "${CONTAINER_WWW}" "$domain"
+    [[ "$encode" = "1" ]] && printf '\tencode zstd gzip\n'
+    cat <<'CADDY'
+	php_server {
+		try_files {path} index.php
+	}
+	@static path *.js *.css *.png *.jpg *.jpeg *.gif *.ico *.svg *.woff *.woff2 *.ttf *.eot
+	header @static Cache-Control "public, immutable"
+CADDY
+  else
+    [[ "$encode" = "1" ]] && printf '\tencode zstd gzip\n'
+    cat <<CADDY
+	reverse_proxy ${svc}:8080 {
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+CADDY
+  fi
+}
+
+# SSE 路径关闭压缩并立即 flush，避免长连接被缓冲。
+_caddy_laravel_sse_handles() {
+  local domain="$1" svc="$2" raw tok idx=0 body
+  raw="$(_laravel_sse_prefixes_resolve "$domain")"
+  while IFS= read -r tok || [[ -n "$tok" ]]; do
+    [[ -z "$tok" ]] && continue
+    body="$(_laravel_sse_caddy_matcher_body "$tok")" || continue
+    printf '\t@lnmp_sse%d {\n' "$idx"
+    printf '%s\n' "$body"
+    printf '\t}\n'
+    printf '\thandle @lnmp_sse%d {\n' "$idx"
+    if [[ "$svc" = "php" ]]; then
+      printf '\t\troot * %s/%s/public\n' "${CONTAINER_WWW}" "$domain"
+      cat <<'CADDY'
+		header Cache-Control "no-cache"
+		header X-Accel-Buffering "no"
+		php_server {
+			try_files {path} index.php
+		}
+CADDY
+    else
+      cat <<CADDY
+		header Cache-Control "no-cache"
+		header X-Accel-Buffering "no"
+		reverse_proxy ${svc}:8080 {
+			flush_interval -1
+			header_up Host {host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-Host {host}
+		}
+CADDY
+    fi
+    printf '\t}\n'
+    idx=$((idx + 1))
+  done < <(_laravel_sse_tokens "$raw")
+}
+
+_caddy_reverse_proxy_body() {
+  local upstream="$1" max_size="${2:-110MB}" with_host="${3:-1}"
+  cat <<CADDY
+	request_body {
+		max_size ${max_size}
+	}
+	reverse_proxy ${upstream} {
+		flush_interval -1
+CADDY
+  if [[ "$with_host" = "1" ]]; then
+    printf '\t\theader_up Host {host}\n'
+  fi
+  cat <<'CADDY'
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+CADDY
+}
+
 apply_site_php_version_cli() {
   local domain="$1"
   [[ "${SITE_PHP_VERSION_CLI:-0}" -ne 1 ]] && return 0
@@ -96,7 +274,7 @@ interactive_sse_prefixes_maybe_for_update() {
   cur_resolved=$(_laravel_sse_prefixes_resolve "$domain")
   cur_one=$(printf '%s' "$cur_resolved" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
   echo ""
-  info "SSE 来源:${src}  当前规则: ${cur_one:-<空>}（FrankenPHP 直出，改用 --sse-prefixes）"
+  info "SSE 来源:${src}  当前规则: ${cur_one:-<空>}（写入 Caddy：匹配路径关闭压缩并立即 flush；改用 --sse-prefixes）"
 }
 
 site_security_file() {
@@ -211,36 +389,18 @@ CADDY
 gen_caddy_laravel() {
   local domain="$1"
   local svc; svc="$(_php_service_for_site "$domain")"
-  local body
-  if [[ "$svc" = "php" ]]; then
-    body=$(cat <<CADDY
-	root * ${CONTAINER_WWW}/${domain}/public
-	encode zstd gzip
-	php_server {
-		try_files {path} index.php
-	}
-	@static path *.js *.css *.png *.jpg *.jpeg *.gif *.ico *.svg *.woff *.woff2 *.ttf *.eot
-	header @static Cache-Control "public, immutable"
+  local body sse
+  sse="$(_caddy_laravel_sse_handles "$domain" "$svc")"
+  body="${sse}"$'\n'
+  body+="	handle {"$'\n'
+  body+="$(_caddy_indent_block "$(_caddy_laravel_app_handler "$domain" "$svc" 1)")"$'\n'
+  body+=$'\t}\n'
+  body+=$(cat <<'CADDY'
 	request_body {
 		max_size 64MB
 	}
 CADDY
 )
-  else
-    body=$(cat <<CADDY
-	encode zstd gzip
-	reverse_proxy ${svc}:8080 {
-		flush_interval -1
-		header_up Host {host}
-		header_up X-Forwarded-Proto {scheme}
-		header_up X-Forwarded-Host {host}
-	}
-	request_body {
-		max_size 64MB
-	}
-CADDY
-)
-  fi
   _caddy_write_site "$domain" "$body"
 }
 
@@ -253,19 +413,7 @@ gen_caddy_pm2() {
   local upstream_host
   upstream_host="$(_docker_host_gateway)"
   local body
-  body=$(cat <<CADDY
-	request_body {
-		max_size 110MB
-	}
-	reverse_proxy ${upstream_host}:${port} {
-		flush_interval -1
-		header_up Host {host}
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
-	}
-CADDY
-)
+  body="$(_caddy_reverse_proxy_body "${upstream_host}:${port}" "110MB" 1)"
   _caddy_write_site "$domain" "$body"
 }
 
@@ -277,19 +425,7 @@ gen_caddy_spring() {
   [[ "$port" =~ ^[0-9]+$ ]] || die "gen_caddy_spring: 无效端口（${domain}）"
   cname="$(spring_container_name "$domain")"
   local body
-  body=$(cat <<CADDY
-	request_body {
-		max_size 110MB
-	}
-	reverse_proxy ${cname}:${port} {
-		flush_interval -1
-		header_up Host {host}
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
-	}
-CADDY
-)
+  body="$(_caddy_reverse_proxy_body "${cname}:${port}" "110MB" 1)"
   _caddy_write_site "$domain" "$body"
 }
 
@@ -345,18 +481,7 @@ gen_caddy_proxy() {
   raw="$(_normalize_proxy_pass "$raw")" || die "gen_caddy_proxy: 无效上游（${domain}）"
   nginx_url="$(_proxy_pass_for_caddy "$raw")"
   local body
-  body=$(cat <<CADDY
-	request_body {
-		max_size 100MB
-	}
-	reverse_proxy ${nginx_url} {
-		flush_interval -1
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
-	}
-CADDY
-)
+  body="$(_caddy_reverse_proxy_body "${nginx_url}" "100MB" 0)"
   _caddy_write_site "$domain" "$body"
 }
 
@@ -391,6 +516,7 @@ effective_frontend_subdir() {
   local fe="${FRONTEND_ROOT:-}"
   [[ "$fe" = "." ]] && fe=""
   if [[ -n "$fe" ]]; then
+    _validate_rel_subdir "$fe" || die "无效前端子目录: ${fe}"
     printf '%s\n' "$fe"
     return
   fi

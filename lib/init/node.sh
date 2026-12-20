@@ -80,11 +80,12 @@ apply_npm_registry() {
 }
 
 _node_shell_block() {
-  local shell="${1:-bash}"
+  local shell="${1:-bash}" mirror_q
+  mirror_q="$(printf '%q' "$(_node_dist_mirror)")"
   cat <<EOF
 # >>> node init.sh >>>
 export FNM_DIR="${FNM_DATA_DIR_REL}"
-export FNM_NODE_DIST_MIRROR="$(_node_dist_mirror)"
+export FNM_NODE_DIST_MIRROR=${mirror_q}
 export PATH="${FNM_BIN_DIR}:\${HOME}/.local/share/fnm/aliases/default/bin:\${PATH}"
 mkdir -p "\${HOME}/.local/share/fnm" "\${HOME}/.local/state/fnm_multishells" 2>/dev/null || true
 command -v fnm >/dev/null 2>&1 && eval "\$(fnm env --shell ${shell})"
@@ -101,8 +102,29 @@ _node_strip_shell_block() {
   done
 }
 
+_node_sha256_file() {
+  local file="$1"
+  if command -v sha256sum &>/dev/null; then
+    sha256sum "$file" | awk '{print $1}'
+  elif command -v shasum &>/dev/null; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+_node_fnm_expected_sha256() {
+  local ver="$1" asset="$2"
+  case "${ver}:${asset}" in
+    v1.39.0:fnm-linux.zip) printf '%s' "7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224" ;;
+    v1.39.0:fnm-arm64.zip) printf '%s' "4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599" ;;
+    v1.39.0:fnm-arm32.zip) printf '%s' "3d11d96a49d49cb3f11051a1aabf968fce30db665e79ee7d81851059731fa4ac" ;;
+    *) return 1 ;;
+  esac
+}
+
 _node_install_fnm_binary() {
-  local arch fnm_ver="${FNM_VERSION:-v1.39.0}" asset url tmpzip
+  local arch fnm_ver="${FNM_VERSION:-v1.39.0}" asset url tmpzip expect got api_json
   arch=$(uname -m)
   case "$arch" in
     x86_64)        asset="fnm-linux.zip" ;;
@@ -114,7 +136,23 @@ _node_install_fnm_binary() {
   mkdir -p "${FNM_BIN_DIR}"
   tmpzip="$(mktemp)"
   info "下载 fnm ${fnm_ver} ..."
-  fetch_url "$url" "$tmpzip" || die "下载 fnm 失败（可配置 --gh-proxy 或 GitHub 代理）"
+  fetch_url "$url" "$tmpzip" || { rm -f "$tmpzip"; die "下载 fnm 失败（可配置 --gh-proxy 或 GitHub 代理）"; }
+  expect="$(_node_fnm_expected_sha256 "$fnm_ver" "$asset" || true)"
+  if [[ -z "$expect" ]]; then
+    api_json="$(mktemp)"
+    if fetch_url "https://api.github.com/repos/Schniz/fnm/releases/tags/${fnm_ver}" "$api_json"; then
+      expect="$(awk -v a="$asset" '
+        $0 ~ "\"name\": \"" a "\"" { hit=1 }
+        hit && $0 ~ "\"digest\": \"sha256:" {
+          gsub(/.*sha256:/, ""); gsub(/".*/, ""); print; exit
+        }
+      ' "$api_json")"
+    fi
+    rm -f "$api_json"
+  fi
+  [[ -n "$expect" ]] || { rm -f "$tmpzip"; die "无法获取 fnm ${fnm_ver} ${asset} 的校验和"; }
+  got="$(_node_sha256_file "$tmpzip")" || { rm -f "$tmpzip"; die "缺少 sha256sum/shasum，无法校验 fnm"; }
+  [[ "$got" = "$expect" ]] || { rm -f "$tmpzip"; die "fnm 校验和不匹配"; }
   run_pkg install -y unzip 2>/dev/null || true
   unzip -oq "$tmpzip" -d "${FNM_BIN_DIR}"
   chmod +x "${FNM_BIN_DIR}/fnm"
@@ -171,10 +209,52 @@ _node_run_devops() {
   devops_bash_c "$1" || die "devops 命令失败: $1"
 }
 
+_node_linux_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) printf 'x64' ;;
+    aarch64|arm64) printf 'arm64' ;;
+    armv7l) printf 'armv7l' ;;
+    *) return 1 ;;
+  esac
+}
+
+_node_verify_dist_checksum() {
+  local major="${1:-${NODE_VERSION:-22}}" mirror arch full idx sums tar expect got tmpd
+  mirror="$(_node_dist_mirror)"
+  arch="$(_node_linux_arch)" || { warn "当前架构无 Node 官方校验文件，跳过 Node 发行包校验"; return 0; }
+  tmpd="$(mktemp -d)"
+  idx="${tmpd}/index.json"
+  sums="${tmpd}/SHASUMS256.txt"
+  if ! fetch_url "${mirror}/index.json" "$idx"; then
+    rm -rf "$tmpd"
+    die "下载 Node index.json 失败"
+  fi
+  full="$(awk -v m="v${major}." '
+    {
+      if (match($0, /"version":[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+"/)) {
+        v=substr($0, RSTART, RLENGTH)
+        gsub(/.*"v/, "v", v); gsub(/".*/, "", v)
+        if (index(v, m) == 1) { print v; exit }
+      }
+    }
+  ' "$idx")"
+  [[ -n "$full" ]] || { rm -rf "$tmpd"; die "无法解析 Node ${major} 的完整版本号"; }
+  fetch_url "${mirror}/${full}/SHASUMS256.txt" "$sums" || { rm -rf "$tmpd"; die "下载 Node SHASUMS256.txt 失败"; }
+  tar="node-${full}-linux-${arch}.tar.xz"
+  expect="$(awk -v f="$tar" '$2==f {print $1; exit}' "$sums")"
+  [[ -n "$expect" ]] || { rm -rf "$tmpd"; die "SHASUMS256.txt 中没有 ${tar}"; }
+  fetch_url "${mirror}/${full}/${tar}" "${tmpd}/${tar}" || { rm -rf "$tmpd"; die "下载 Node 发行包失败: ${tar}"; }
+  got="$(_node_sha256_file "${tmpd}/${tar}")" || { rm -rf "$tmpd"; die "缺少 sha256sum/shasum，无法校验 Node 发行包"; }
+  [[ "$got" = "$expect" ]] || { rm -rf "$tmpd"; die "Node 发行包校验和不匹配: ${tar}"; }
+  rm -rf "$tmpd"
+  ok "Node ${full} 发行包校验通过"
+}
+
 install_node() {
   hr; info "安装 Node.js（fnm）"; echo ""
 
   NODE_VERSION="${NODE_VERSION:-22}"
+  [[ "$NODE_VERSION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "无效 Node 版本: ${NODE_VERSION}"
   FNM_NODE_DIST_MIRROR="$(_node_dist_mirror)"
 
   if ! id "${DEVOPS_USER}" &>/dev/null; then
@@ -194,6 +274,7 @@ install_node() {
   _node_prepare_devops_fnm_data
 
   info "安装 Node.js ${NODE_VERSION}（用户 ${DEVOPS_USER}）..."
+  _node_verify_dist_checksum "$NODE_VERSION"
   _node_run_devops "fnm install ${NODE_VERSION} && fnm default ${NODE_VERSION}"
   apply_npm_registry
   ok "Node.js: $(devops_bash_c 'node -v' 2>/dev/null || echo '?')"

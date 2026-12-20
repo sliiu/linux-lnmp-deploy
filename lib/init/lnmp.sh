@@ -31,6 +31,7 @@ _write_php_laravel_conf() {
   mkdir -p "${DATA_DIR}/${sub}/conf.d"
   cat > "${DATA_DIR}/${sub}/conf.d/99-laravel.ini" <<'PHPINI'
 output_buffering = 4096
+auto_prepend_file = /usr/local/etc/php/lnmp-umask.php
 
 opcache.enable = 1
 opcache.memory_consumption = 96
@@ -39,6 +40,10 @@ opcache.max_accelerated_files = 10000
 opcache.validate_timestamps = 0
 opcache.fast_shutdown = 1
 PHPINI
+  cat > "${DATA_DIR}/${sub}/conf.d/lnmp-umask.php" <<'PHPUMASK'
+<?php
+umask(0002);
+PHPUMASK
 }
 
 _write_caddy_global() {
@@ -88,28 +93,236 @@ _chown_caddy_volumes() {
   fi
   has_service "caddy" || return 0
   local ids u
-  u=$(docker image inspect "${CADDY_IMAGE:-caddy:2-alpine}" --format '{{.Config.User}}' 2>/dev/null || true)
+  u=$(docker image inspect "${CADDY_IMAGE:-caddy:2.9.1-alpine}" --format '{{.Config.User}}' 2>/dev/null || true)
   case "$u" in
     ""|root|0|0:0) return 0 ;;
     [0-9]*:[0-9]*) ids="$u" ;;
     [0-9]*) ids="${u}:${u}" ;;
     *)
-      ids=$(docker run --rm --entrypoint sh "${CADDY_IMAGE:-caddy:2-alpine}" -c 'printf %s:%s "$(id -u)" "$(id -g)"' 2>/dev/null || true)
+      ids=$(docker run --rm --entrypoint sh "${CADDY_IMAGE:-caddy:2.9.1-alpine}" -c 'printf %s:%s "$(id -u)" "$(id -g)"' 2>/dev/null || true)
       [[ "$ids" =~ ^[0-9]+:[0-9]+$ ]] || ids="1000:1000"
       ;;
   esac
   chown -R "$ids" "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config" 2>/dev/null || true
 }
 
+_lnmp_host_mem_mb() {
+  local kb
+  kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [[ "$kb" =~ ^[0-9]+$ ]] && (( kb > 0 )); then
+    printf '%s' $(( kb / 1024 ))
+  else
+    printf '2048'
+  fi
+}
+
+_lnmp_db_buffer_mb() {
+  local mb buf
+  mb="$(_lnmp_host_mem_mb)"
+  if (( mb < 2048 )); then buf=128
+  elif (( mb < 4096 )); then buf=256
+  elif (( mb < 8192 )); then buf=512
+  elif (( mb < 16384 )); then buf=1024
+  else buf=2048
+  fi
+  printf '%s' "$buf"
+}
+
+_lnmp_db_mem_limit_mb() {
+  local mb buf limit cap
+  mb="$(_lnmp_host_mem_mb)"
+  buf="$(_lnmp_db_buffer_mb)"
+  limit=$(( buf * 2 ))
+  (( limit < 384 )) && limit=384
+  cap=$(( mb * 40 / 100 ))
+  (( cap >= 256 && limit > cap )) && limit=$cap
+  printf '%s' "$limit"
+}
+
+_lnmp_svc_mem_limit_mb() {
+  local mb limit
+  mb="$(_lnmp_host_mem_mb)"
+  limit=$(( mb * 20 / 100 ))
+  (( limit < 256 )) && limit=256
+  (( limit > 2048 )) && limit=2048
+  printf '%s' "$limit"
+}
+
+_compose_env_quote() {
+  local v="$1"
+  v="${v//\\/\\\\}"
+  v="${v//\$/\$\$}"
+  v="${v//\"/\\\"}"
+  v="${v//$'\n'/}"
+  printf '"%s"' "$v"
+}
+
+_write_compose_env() {
+  local f="${DATA_DIR}/compose.env"
+  umask 077
+  {
+    if has_service "mysql"; then
+      printf 'MYSQL_ROOT_PASSWORD=%s\n' "$(_compose_env_quote "${MYSQL_ROOT_PWD:-}")"
+      printf 'MYSQL_PWD=%s\n' "$(_compose_env_quote "${MYSQL_ROOT_PWD:-}")"
+    fi
+    if has_service "postgres"; then
+      printf 'POSTGRES_PASSWORD=%s\n' "$(_compose_env_quote "${POSTGRES_PWD:-}")"
+    fi
+    if has_service "redis"; then
+      printf 'REDIS_PASSWORD=%s\n' "$(_compose_env_quote "${REDIS_PASSWORD:-}")"
+      printf 'REDISCLI_AUTH=%s\n' "$(_compose_env_quote "${REDIS_PASSWORD:-}")"
+    fi
+  } > "$f"
+  chmod 600 "$f"
+}
+
+_redis_conf_quote() {
+  local v="$1"
+  v="${v//\\/\\\\}"
+  v="${v//\"/\\\"}"
+  printf '"%s"' "$v"
+}
+
+_write_redis_conf() {
+  has_service "redis" || return 0
+  mkdir -p "${DATA_DIR}/redis" "${DATA_DIR}/redis-docker"
+  umask 077
+  cat > "${DATA_DIR}/redis-docker/lnmp-redis.conf" <<EOF
+requirepass $(_redis_conf_quote "${REDIS_PASSWORD:-}")
+save 60 1
+save 300 10
+loglevel warning
+dir /data
+EOF
+  chown 999:999 "${DATA_DIR}/redis-docker/lnmp-redis.conf" 2>/dev/null || true
+  chmod 600 "${DATA_DIR}/redis-docker/lnmp-redis.conf"
+}
+
 _write_mysql_low_memory_conf() {
   has_service "mysql" || return 0
   mkdir -p "${DATA_DIR}/mysql-docker/conf.d"
-  cat > "${DATA_DIR}/mysql-docker/conf.d/99-lnmp-low-memory.cnf" <<'MYCNF'
+  local buf perf="OFF"
+  buf="$(_lnmp_db_buffer_mb)"
+  (( buf >= 512 )) && perf="ON"
+  cat > "${DATA_DIR}/mysql-docker/conf.d/99-lnmp-low-memory.cnf" <<MYCNF
 [mysqld]
-innodb_buffer_pool_size = 256M
-performance_schema = OFF
+innodb_buffer_pool_size = ${buf}M
+performance_schema = ${perf}
 max_connections = 100
 MYCNF
+}
+
+_lnmp_ssl_key_perms() {
+  [[ -d "${DATA_DIR}/ssl" ]] || return 0
+  chmod 755 "${DATA_DIR}/ssl" 2>/dev/null || true
+  find "${DATA_DIR}/ssl" -type d -exec chmod 755 {} + 2>/dev/null || true
+  find "${DATA_DIR}/ssl" -type f ! -name '*.key' -exec chmod 644 {} + 2>/dev/null || true
+  find "${DATA_DIR}/ssl" -mindepth 2 -maxdepth 2 -type f -name '*.key' -exec chown 33:33 {} + 2>/dev/null || true
+  find "${DATA_DIR}/ssl" -mindepth 2 -maxdepth 2 -type f -name '*.key' -exec chmod 640 {} + 2>/dev/null || true
+  find "${DATA_DIR}/ssl" -type f -name '*.key' ! -path "${DATA_DIR}/ssl/*/*.key" -exec chown root:root {} + 2>/dev/null || true
+  find "${DATA_DIR}/ssl" -type f -name '*.key' ! -path "${DATA_DIR}/ssl/*/*.key" -exec chmod 600 {} + 2>/dev/null || true
+}
+
+_lnmp_restore_special_perms() {
+  chmod 755 "${DATA_DIR}/ssl" 2>/dev/null || true
+  _lnmp_ssl_key_perms
+  mkdir -p "${DATA_DIR}/logs"
+  find "${DATA_DIR}/logs" -type d -exec chmod 700 {} + 2>/dev/null || true
+  find "${DATA_DIR}/logs" -type f -exec chmod 600 {} + 2>/dev/null || true
+  if has_service "php"; then
+    local _ev
+    chmod 1777 "${DATA_DIR}/php/composer-cache" 2>/dev/null || true
+    while IFS= read -r _ev; do
+      [[ -z "$_ev" ]] && continue
+      chmod 1777 "${DATA_DIR}/$(_php_data_subdir "$_ev")/composer-cache" 2>/dev/null || true
+    done < <(_php_extra_list)
+  fi
+  [[ -f "${DATA_DIR}/compose.env" ]] && chmod 600 "${DATA_DIR}/compose.env"
+  [[ -f "${DATA_DIR}/redis-docker/lnmp-redis.conf" ]] && chmod 600 "${DATA_DIR}/redis-docker/lnmp-redis.conf"
+  if [[ -d "${DATA_DIR}/postgres" ]]; then
+    chmod 700 "${DATA_DIR}/postgres" 2>/dev/null || true
+    chown -R 70:70 "${DATA_DIR}/postgres" 2>/dev/null || true
+    find "${DATA_DIR}/postgres" -type d -exec chmod 700 {} + 2>/dev/null || true
+    find "${DATA_DIR}/postgres" -type f -exec chmod 600 {} + 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/mysql" ]]; then
+    chmod 750 "${DATA_DIR}/mysql" 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/redis" ]]; then
+    chmod 750 "${DATA_DIR}/redis" 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/webhook" ]]; then
+    chown root:root "${DATA_DIR}/webhook" 2>/dev/null || true
+    chmod 755 "${DATA_DIR}/webhook" 2>/dev/null || true
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      [[ -d "${DATA_DIR}/webhook/incoming" ]] && chown "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/webhook/incoming" 2>/dev/null || true
+      [[ -d "${DATA_DIR}/webhook/deliveries" ]] && chown -R "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/webhook/deliveries" 2>/dev/null || true
+      mkdir -p "${DATA_DIR}/webhook/handle-tmp"
+      chown "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/webhook/handle-tmp" 2>/dev/null || true
+    fi
+    [[ -d "${DATA_DIR}/webhook/incoming" ]] && chmod 700 "${DATA_DIR}/webhook/incoming" 2>/dev/null || true
+    [[ -d "${DATA_DIR}/webhook/deliveries" ]] && chmod 700 "${DATA_DIR}/webhook/deliveries" 2>/dev/null || true
+    [[ -d "${DATA_DIR}/webhook/handle-tmp" ]] && chmod 700 "${DATA_DIR}/webhook/handle-tmp" 2>/dev/null || true
+  fi
+  if [[ -f "${DATA_DIR}/webhook/listener.env" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown "root:${DEVOPS_USER:-devops}" "${DATA_DIR}/webhook/listener.env" 2>/dev/null || true
+      chmod 640 "${DATA_DIR}/webhook/listener.env"
+    else
+      chmod 600 "${DATA_DIR}/webhook/listener.env"
+    fi
+  fi
+  if [[ -d "${DATA_DIR}/nginx/conf.d" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      find "${DATA_DIR}/nginx/conf.d" -type f -name '*.webhook' -exec chown "root:${DEVOPS_USER:-devops}" {} + 2>/dev/null || true
+      find "${DATA_DIR}/nginx/conf.d" -type f -name '*.webhook' -exec chmod 640 {} + 2>/dev/null || true
+    else
+      find "${DATA_DIR}/nginx/conf.d" -type f -name '*.webhook' -exec chmod 600 {} + 2>/dev/null || true
+    fi
+  fi
+  if [[ -d "${DATA_DIR}/nginx/conf.d" ]]; then
+    find "${DATA_DIR}/nginx/conf.d" -type f -name '*.spring-env' -exec chmod 600 {} + 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/www" ]]; then
+    find "${DATA_DIR}/www" -type f \( -name '.env' -o -name '.env.*' -o -name '.env.production' -o -name '.env.production.local' \) -exec chmod 640 {} + 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/backups" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown -R "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/backups" 2>/dev/null || true
+    fi
+    chmod 700 "${DATA_DIR}/backups" 2>/dev/null || true
+    find "${DATA_DIR}/backups" -type d -exec chmod 700 {} + 2>/dev/null || true
+    find "${DATA_DIR}/backups" -type f -name 'db.sql' -exec chmod 600 {} + 2>/dev/null || true
+    find "${DATA_DIR}/backups" -type f \( -name '.env' -o -name '.env.*' -o -name '.env.production' -o -name '.env.production.local' \) -exec chmod 640 {} + 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/deploy-history" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown -R "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    fi
+    chmod 700 "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    find "${DATA_DIR}/deploy-history" -type d -exec chmod 700 {} + 2>/dev/null || true
+  fi
+  local _caddy_store
+  for _caddy_store in "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config" "${DATA_DIR}/php/caddy-data" "${DATA_DIR}/php/caddy-config" "${DATA_DIR}"/php-*/caddy-data "${DATA_DIR}"/php-*/caddy-config; do
+    [[ -d "$_caddy_store" ]] || continue
+    find "$_caddy_store" -type d -exec chmod 700 {} + 2>/dev/null || true
+    find "$_caddy_store" -type f -exec chmod 600 {} + 2>/dev/null || true
+  done
+}
+
+_lnmp_chown_www() {
+  mkdir -p "${DATA_DIR}/www"
+  chown "${DEVOPS_USER}:${DEVOPS_USER}" "${DATA_DIR}/www" 2>/dev/null || true
+  chmod g+s "${DATA_DIR}/www"
+  shopt -s nullglob
+  local _wd
+  for _wd in "${DATA_DIR}/www"/*/; do
+    [[ -d "$_wd" ]] || continue
+    if [[ -z "$(ls -A "$_wd" 2>/dev/null)" ]]; then
+      chown "${DEVOPS_USER}:${DEVOPS_USER}" "$_wd" 2>/dev/null || true
+    fi
+  done
+  shopt -u nullglob
 }
 
 _ensure_php_pgsql_ext() {
@@ -121,7 +334,7 @@ _ensure_php_pgsql_ext() {
   PHP_EXTENSIONS="${PHP_EXTENSIONS#,}"
 }
 
-_php_franken_image() { printf 'dunglas/frankenphp:php%s' "${1:-${PHP_VERSION}}"; }
+_php_franken_image() { printf 'dunglas/frankenphp:1.14.2-php%s' "${1:-${PHP_VERSION}}"; }
 
 _php_ext_vol_local() {
   local ver="${1:-$PHP_VERSION}"
@@ -226,10 +439,12 @@ _php_service_yaml() {
     image: $(_php_franken_image "$ver")
     container_name: ${cname}
     user: \"33:33\"
+    mem_limit: $(_lnmp_svc_mem_limit_mb)m
     security_opt: [\"no-new-privileges:true\"]${cap}${ports}
     volumes:
       - ${DATA_DIR}/www:${CONTAINER_WWW}
       - ${DATA_DIR}/${sub}/conf.d/99-laravel.ini:/usr/local/etc/php/conf.d/99-laravel.ini:ro
+      - ${DATA_DIR}/${sub}/conf.d/lnmp-umask.php:/usr/local/etc/php/lnmp-umask.php:ro
       - ${DATA_DIR}/${sub}/composer-cache:/tmp/composer-cache
       - ${volname}:/usr/local/lib/php/extensions
 ${vol_caddy}"
@@ -240,6 +455,12 @@ ${php_env}"; fi
     depends_on:
 ${php_deps}"; fi
   out+="
+    healthcheck:
+      test: [\"CMD\", \"php\", \"-r\", \"exit(0);\"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: always
     networks: [lnmp-net]
 "
@@ -265,6 +486,8 @@ lnmp_gen_compose() {
     done < <(_php_extra_list)
   fi
   _write_mysql_low_memory_conf
+  _write_compose_env
+  _write_redis_conf
 
   local yaml="services:"
   local volumes_section=""
@@ -275,6 +498,7 @@ lnmp_gen_compose() {
     image: ${CADDY_IMAGE}
     container_name: lnmp-caddy
     cap_add: [NET_BIND_SERVICE]
+    mem_limit: $(_lnmp_svc_mem_limit_mb)m
     security_opt: [\"no-new-privileges:true\"]
     ports: [\"80:80\", \"443:443\", \"443:443/udp\"]
     volumes:
@@ -286,6 +510,12 @@ lnmp_gen_compose() {
       - ${DATA_DIR}/ssl:/ssl:ro
     environment:
       - ACME_EMAIL=${ACME_EMAIL}
+    healthcheck:
+      test: [\"CMD\", \"caddy\", \"version\"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     restart: always
     networks: [lnmp-net]
 "
@@ -293,14 +523,25 @@ lnmp_gen_compose() {
 
   if has_service "php"; then
     local php_deps="" php_env=""
-    has_service "mysql" && php_deps+="      - mysql
-" && php_env+="      - DB_HOST=mysql
+    if has_service "mysql"; then
+      php_deps+="      mysql:
+        condition: service_healthy
 "
-    has_service "postgres" && php_deps+="      - postgres
+      php_env+="      - DB_HOST=mysql
 "
-    has_service "redis" && php_deps+="      - redis
-" && php_env+="      - REDIS_HOST=redis
+    fi
+    if has_service "postgres"; then
+      php_deps+="      postgres:
+        condition: service_healthy
 "
+    fi
+    if has_service "redis"; then
+      php_deps+="      redis:
+        condition: service_healthy
+"
+      php_env+="      - REDIS_HOST=redis
+"
+    fi
 
     yaml+="$(_php_service_yaml "$PHP_VERSION" "$php_deps" "$php_env")"
     volumes_section="
@@ -316,19 +557,31 @@ volumes:
     done < <(_php_extra_list)
   fi
 
+  local _db_buf _db_limit
+  _db_buf="$(_lnmp_db_buffer_mb)"
+  _db_limit="$(_lnmp_db_mem_limit_mb)"
+
   if has_service "mysql"; then
     yaml+="
   mysql:
     image: ${MYSQL_IMAGE}
     container_name: lnmp-mysql
     security_opt: [\"no-new-privileges:true\"]
+    mem_limit: ${_db_limit}m
     volumes:
       - ${DATA_DIR}/mysql:/var/lib/mysql
       - ${DATA_DIR}/mysql-docker/conf.d/99-lnmp-low-memory.cnf:/etc/mysql/conf.d/99-lnmp-low-memory.cnf:ro
+    healthcheck:
+      test: [\"CMD\", \"mysqladmin\", \"ping\", \"-h\", \"127.0.0.1\", \"-uroot\", \"--silent\"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     restart: always
     networks: [lnmp-net]
+    env_file:
+      - ${DATA_DIR}/compose.env
     environment:
-      - MYSQL_ROOT_PASSWORD=\${MYSQL_ROOT_PASSWORD:-changeme}
       - TZ=Asia/Shanghai
 "
   fi
@@ -339,13 +592,21 @@ volumes:
     image: ${POSTGRES_IMAGE}
     container_name: lnmp-postgres
     security_opt: [\"no-new-privileges:true\"]
-    command: [\"postgres\", \"-c\", \"shared_buffers=256MB\", \"-c\", \"max_connections=100\"]
+    mem_limit: ${_db_limit}m
+    command: [\"postgres\", \"-c\", \"shared_buffers=${_db_buf}MB\", \"-c\", \"max_connections=100\"]
     volumes:
       - ${DATA_DIR}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
     restart: always
     networks: [lnmp-net]
+    env_file:
+      - ${DATA_DIR}/compose.env
     environment:
-      - POSTGRES_PASSWORD=\${POSTGRES_PASSWORD:-changeme}
       - TZ=Asia/Shanghai
 "
   fi
@@ -356,12 +617,16 @@ volumes:
     image: ${REDIS_IMAGE}
     container_name: lnmp-redis
     user: \"999:999\"
+    mem_limit: $(_lnmp_svc_mem_limit_mb)m
     security_opt: [\"no-new-privileges:true\"]
-    command: [\"redis-server\", \"--save\", \"60\", \"1\", \"--save\", \"300\", \"10\", \"--loglevel\", \"warning\"]
+    command: [\"redis-server\", \"/usr/local/etc/redis/lnmp-redis.conf\"]
     volumes:
       - ${DATA_DIR}/redis:/data
+      - ${DATA_DIR}/redis-docker/lnmp-redis.conf:/usr/local/etc/redis/lnmp-redis.conf:ro
+    env_file:
+      - ${DATA_DIR}/compose.env
     healthcheck:
-      test: [\"CMD\", \"redis-cli\", \"ping\"]
+      test: [\"CMD-SHELL\", \"redis-cli ping | grep -q PONG\"]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -373,11 +638,14 @@ volumes:
   if has_service "phpmyadmin"; then
     local pma_deps=""
     has_service "mysql" && pma_deps="
-    depends_on: [mysql]"
+    depends_on:
+      mysql:
+        condition: service_healthy"
     yaml+="
   phpmyadmin:
     image: ${PHPMYADMIN_IMAGE}
     container_name: lnmp-phpmyadmin
+    mem_limit: $(_lnmp_svc_mem_limit_mb)m
     security_opt: [\"no-new-privileges:true\"]${pma_deps}
     ports: [\"${PHPMYADMIN_BIND}:${PHPMYADMIN_PORT}:80\"]
     environment:
@@ -385,6 +653,12 @@ volumes:
       - PMA_PORT=3306
       - UPLOAD_LIMIT=128M
       - TZ=Asia/Shanghai
+    healthcheck:
+      test: [\"CMD\", \"php\", \"-r\", \"exit(0);\"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     restart: always
     networks: [lnmp-net]
 "
@@ -395,16 +669,20 @@ volumes:
   acme:
     image: ${ACME_IMAGE}
     container_name: lnmp-acme
+    mem_limit: 128m
     security_opt: [\"no-new-privileges:true\"]
     volumes:
       - ${DATA_DIR}/ssl:/acme.sh
       - ${DATA_DIR}/www:/www
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /usr/bin/docker:/usr/bin/docker:ro
     environment:
       - ACME_EMAIL=${ACME_EMAIL}
     entrypoint: /bin/sh
     command: \"-c \\\"while true; do sleep 86400; done\\\"\"
+    healthcheck:
+      test: [\"CMD-SHELL\", \"kill -0 1\"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: always
     networks: [lnmp-net]
 "
@@ -423,6 +701,14 @@ install_lnmp() {
   hr; info "部署 LNMP (${component})"; echo ""
 
   run_pkg install -y acl 2>/dev/null || true
+  if ! getent group 33 >/dev/null 2>&1; then
+    groupadd -g 33 lnmp-php 2>/dev/null || true
+  fi
+  if id "${DEVOPS_USER}" >/dev/null 2>&1; then
+    local _php_g
+    _php_g="$(getent group 33 | cut -d: -f1 || true)"
+    [[ -n "$_php_g" ]] && usermod -aG "$_php_g" "${DEVOPS_USER}" 2>/dev/null || true
+  fi
 
   if ! is_docker_ok; then
     info "LNMP 依赖 Docker，先安装 Docker"
@@ -431,6 +717,7 @@ install_lnmp() {
     fi
     install_docker
   fi
+  _drop_devops_docker_group
   systemctl start docker 2>/dev/null || true
 
   if [[ "$component" != "all" ]]; then
@@ -449,42 +736,52 @@ install_lnmp() {
 
   local _dg
   _dg=$(id -gn "${DEVOPS_USER}" 2>/dev/null || echo "${DEVOPS_USER}")
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${DATA_DIR}/www" 2>/dev/null || true
-  chmod g+s "${DATA_DIR}/www"
+  _lnmp_chown_www
   mkdir -p "${DATA_DIR}/caddy/sites" "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config"
   chmod 755 "${DATA_DIR}/caddy/sites" 2>/dev/null || true
   chmod 755 "${DATA_DIR}/ssl" 2>/dev/null || true
-  shopt -s nullglob
-  for _sd in "${DATA_DIR}/ssl"/*/; do
-    [[ -d "$_sd" ]] || continue
-    chmod 755 "$_sd" 2>/dev/null || true
-    chown 33:33 "$_sd" 2>/dev/null || true
-    for _sf in "$_sd"/*; do
-      [[ -f "$_sf" ]] || continue
-      case "${_sf##*/}" in
-        *.key) chmod 640 "$_sf" 2>/dev/null || true ;;
-        *)     chmod 644 "$_sf" 2>/dev/null || true ;;
-      esac
-      chown 33:33 "$_sf" 2>/dev/null || true
-    done
-  done
-  shopt -u nullglob
+  _lnmp_ssl_key_perms
   if [[ -z "$(ls -A "${DATA_DIR}/redis" 2>/dev/null)" ]]; then chown -R 999:999 "${DATA_DIR}/redis" 2>/dev/null || true; fi
   if has_service "postgres" && [[ -z "$(ls -A "${DATA_DIR}/postgres" 2>/dev/null)" ]]; then
     chown -R 70:70 "${DATA_DIR}/postgres" 2>/dev/null || true
   fi
-  chmod -R 755 "${DATA_DIR}"
+  # 不递归改 www 下已有站点树，避免盖掉 Laravel .env 640 和 storage 组权限
+  local _top
+  shopt -s nullglob
+  for _top in "${DATA_DIR}"/*; do
+    case "$(basename "$_top")" in
+      www|mysql|postgres|redis|backups|deploy-history|nginx|caddy|php|php-*|ssl) continue ;;
+    esac
+    chmod -R 755 "$_top" 2>/dev/null || true
+  done
+  shopt -u nullglob
+  [[ -d "${DATA_DIR}/www" ]] && chmod 755 "${DATA_DIR}/www" 2>/dev/null || true
+  if [[ -d "${DATA_DIR}/nginx" ]]; then
+    chmod 755 "${DATA_DIR}/nginx" 2>/dev/null || true
+    [[ -d "${DATA_DIR}/nginx/conf.d" ]] && chmod 755 "${DATA_DIR}/nginx/conf.d" 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/backups" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown -R "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/backups" 2>/dev/null || true
+    fi
+    chmod 700 "${DATA_DIR}/backups" 2>/dev/null || true
+    find "${DATA_DIR}/backups" -type d -exec chmod 700 {} + 2>/dev/null || true
+    find "${DATA_DIR}/backups" -type f -name 'db.sql' -exec chmod 600 {} + 2>/dev/null || true
+    find "${DATA_DIR}/backups" -type f \( -name '.env' -o -name '.env.*' -o -name '.env.production' -o -name '.env.production.local' \) -exec chmod 640 {} + 2>/dev/null || true
+  fi
+  if [[ -d "${DATA_DIR}/deploy-history" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown -R "${DEVOPS_USER:-devops}:${DEVOPS_USER:-devops}" "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    fi
+    chmod 700 "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    find "${DATA_DIR}/deploy-history" -type d -exec chmod 700 {} + 2>/dev/null || true
+  fi
   chown root:"${_dg}" "${DATA_DIR}" 2>/dev/null || true
   chmod 771 "${DATA_DIR}"
-  # chmod -R 755 会盖掉 composer-cache 的 1777，devops 在容器内无法写缓存
-  if has_service "php"; then
-    local _ev
-    chmod -R 1777 "${DATA_DIR}/php/composer-cache" 2>/dev/null || true
-    while IFS= read -r _ev; do
-      [[ -z "$_ev" ]] && continue
-      chmod -R 1777 "${DATA_DIR}/$(_php_data_subdir "$_ev")/composer-cache" 2>/dev/null || true
-    done < <(_php_extra_list)
-  fi
+  # 顶层递归 chmod 会盖掉 ssl *.key 的 640、composer-cache 的 1777，以及 compose.env / Redis 密码文件
+  _lnmp_restore_special_perms
+  _write_compose_env
+  _write_redis_conf
 
   _lnmp_pull_images
   _seed_all_php_ext_volumes
@@ -524,6 +821,7 @@ install_lnmp() {
 _setup_logrotate() {
   command -v logrotate &>/dev/null || { info "logrotate 未安装，跳过日志轮转配置"; return 0; }
   local extra_logs="" _ev _esub
+  extra_logs="${DATA_DIR}/php/log/*.log"
   while IFS= read -r _ev; do
     [[ -z "$_ev" ]] && continue
     _esub="$(_php_data_subdir "$_ev")"
@@ -533,6 +831,7 @@ ${DATA_DIR}/${_esub}/log/*.log"
   cat > /etc/logrotate.d/lnmp <<LOGROTATE
 ${DATA_DIR}/logs/*/*.log
 ${DATA_DIR}/logs/_global/*.log
+${extra_logs}
 /var/log/acme-renew.log {
     daily
     rotate 14
@@ -586,18 +885,18 @@ _lnmp_pull_images() {
 }
 
 _compose_up() {
-  local env_args=()
-  if has_service "mysql" && [[ -n "${MYSQL_ROOT_PWD:-}" ]]; then
-    env_args+=(MYSQL_ROOT_PASSWORD="$MYSQL_ROOT_PWD")
+  _write_compose_env
+  _write_redis_conf
+  if has_service "mysql" && [[ -z "${MYSQL_ROOT_PWD:-}" ]]; then
+    die "MySQL root 密码为空，拒绝启动"
   fi
-  if has_service "postgres" && [[ -n "${POSTGRES_PWD:-}" ]]; then
-    env_args+=(POSTGRES_PASSWORD="$POSTGRES_PWD")
+  if has_service "postgres" && [[ -z "${POSTGRES_PWD:-}" ]]; then
+    die "PostgreSQL 密码为空，拒绝启动"
   fi
-  if [[ ${#env_args[@]} -gt 0 ]]; then
-    env "${env_args[@]}" compose_cmd -f "$COMPOSE_FILE" "$@"
-  else
-    compose_cmd -f "$COMPOSE_FILE" "$@"
+  if has_service "redis" && [[ -z "${REDIS_PASSWORD:-}" ]]; then
+    die "Redis 密码为空，拒绝启动"
   fi
+  compose_cmd -f "$COMPOSE_FILE" "$@"
 }
 
 _compose_lnmp_up_recreate() {
@@ -615,6 +914,7 @@ update_lnmp() {
   if [[ -n "$one" ]]; then info "更新 LNMP 容器: ${one}"; else info "更新 LNMP 镜像并重拉容器"; fi
   echo ""
   is_docker_ok || die "需要先安装 Docker"
+  _drop_devops_docker_group
   [[ -f "$COMPOSE_FILE" ]] || die "未找到 LNMP 编排，请先安装 LNMP"
   lnmp_gen_compose
   docker stop lnmp-nginx 2>/dev/null || true
@@ -698,17 +998,24 @@ _install_php_extensions_one() {
   for e in "${exts[@]}"; do
     e="${e//[[:space:]]/}"
     [[ -z "$e" ]] && continue
+    [[ "$e" =~ ^[A-Za-z0-9_]+$ ]] || die "无效 PHP 扩展名: ${e}"
     _php_ext_loaded "$cname" "$e" && continue
     need+=("$e")
   done
-  [[ ${#need[@]} -gt 0 ]] || { ok "PHP 扩展已齐全（${cname}）"; return 0; }
+  if [[ ${#need[@]} -eq 0 ]]; then
+    if ! _php_ext_restart_satisfied "$cname"; then
+      die "PHP 扩展已安装但 ${cname} 尚未重启，Web 进程仍未加载。请在维护窗口执行: docker restart ${cname}"
+    fi
+    ok "PHP 扩展已齐全（${cname}）"
+    return 0
+  fi
 
   _ensure_php_ext_swap
   _php_container_os_mirror "$cname"
-  _php_apt_clear "$cname"
+  _php_apt_clear "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
   for e in "${need[@]}"; do
     info "安装扩展 ${e}（${cname}）"
-    _php_apt_wait "$cname"
+    _php_apt_wait "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
     if ! docker exec -u root -e IPE_PROCESSOR_COUNT=1 -e MAKEFLAGS=-j1 \
       "$cname" install-php-extensions "$e" 2>&1 | tee -a "$logfile"; then
       _php_ext_show_log_tail "$logfile"
@@ -716,9 +1023,21 @@ _install_php_extensions_one() {
     fi
   done
 
-  docker restart "$cname"
-  local svc="${cname#lnmp-}"
-  _wait_container "$svc" 20
+  local _other=0 _sf
+  shopt -s nullglob
+  for _sf in "${DATA_DIR}/nginx/conf.d"/*.site-type; do
+    [[ -f "$_sf" ]] && _other=1 && break
+  done
+  shopt -u nullglob
+  if [[ "$_other" -eq 1 ]]; then
+    _php_ext_mark_restart_needed "$cname"
+    die "共享 PHP 容器 ${cname} 已安装缺失扩展，但未重启以免中断其他站点。请在维护窗口执行: docker restart ${cname}"
+  else
+    docker restart "$cname"
+    local svc="${cname#lnmp-}"
+    _wait_container "$svc" 20
+    _php_ext_clear_restart_needed "$cname"
+  fi
   ok "PHP 扩展安装完成（${cname}）"
 }
 
@@ -736,13 +1055,17 @@ _install_php_extensions() {
 
 _setup_acme_cron() {
   local common_sh="${SCRIPT_DIR}/lib/common.sh"
+  local data_q conf_q common_q
+  data_q="$(printf '%q' "${DATA_DIR}")"
+  conf_q="$(printf '%q' "${CONF_FILE:-/etc/lnmp-env.conf}")"
+  common_q="$(printf '%q' "${common_sh}")"
   cat > /usr/local/bin/acme-renew.sh <<SH
 #!/bin/bash
-DATA_DIR="${DATA_DIR}"
-CONF_FILE="${CONF_FILE:-/etc/lnmp-env.conf}"
+DATA_DIR=${data_q}
+CONF_FILE=${conf_q}
 DEPLOY_LOG_TEE=1
 # shellcheck disable=SC1091
-[[ -f "${common_sh}" ]] && . "${common_sh}"
+[[ -f ${common_q} ]] && . ${common_q}
 deploy_log_init ""
 rc=0
 docker exec lnmp-acme acme.sh --renew-all --server letsencrypt || rc=\$?
@@ -782,7 +1105,7 @@ uninstall_lnmp() {
     fi
     LNMP_SERVICES=""
     EXTRA_PHP_VERSIONS=""
-    /bin/rm -f "$COMPOSE_FILE"
+    /bin/rm -f "$COMPOSE_FILE" "${DATA_DIR}/compose.env"
     if confirm "是否删除数据目录 ${DATA_DIR}？" "n"; then
       /bin/rm -rf "$DATA_DIR"
     fi
@@ -810,7 +1133,7 @@ uninstall_lnmp() {
     fi
     if has_service "php"; then
       lnmp_gen_compose
-      compose_cmd -f "$COMPOSE_FILE" up -d 2>/dev/null || true
+      _compose_up up -d --remove-orphans || die "卸载后拉起剩余 LNMP 栈失败"
     fi
   else
     if [[ "$component" = "mysql" ]] && has_service "phpmyadmin"; then
@@ -842,7 +1165,7 @@ uninstall_lnmp() {
 
     if [[ -n "$LNMP_SERVICES" ]]; then
       lnmp_gen_compose
-      compose_cmd -f "$COMPOSE_FILE" up -d 2>/dev/null || true
+      _compose_up up -d --remove-orphans || die "卸载后拉起剩余 LNMP 栈失败"
     fi
   fi
 

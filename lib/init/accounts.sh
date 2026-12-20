@@ -4,22 +4,68 @@ _account_valid_login() {
 }
 
 _ssh_config_read_allowusers() {
+  local f=""
+  if declare -F _ssh_hardening_dropin >/dev/null 2>&1; then
+    f="$(_ssh_hardening_dropin)"
+  elif [[ -f /etc/ssh/sshd_config.d/00-lnmp-hardening.conf ]]; then
+    f="/etc/ssh/sshd_config.d/00-lnmp-hardening.conf"
+  elif [[ -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf ]]; then
+    f="/etc/ssh/sshd_config.d/99-lnmp-hardening.conf"
+  fi
+  if [[ -n "$f" && -f "$f" ]]; then
+    grep '^AllowUsers ' "$f" 2>/dev/null | tail -1 | sed 's/^AllowUsers[[:space:]]\{1,\}//' || true
+    return 0
+  fi
   grep '^AllowUsers ' /etc/ssh/sshd_config 2>/dev/null | tail -1 | sed 's/^AllowUsers[[:space:]]\{1,\}//' || true
 }
 
 _ssh_config_set_allowusers_line() {
   local list="$1"
-  local f="/etc/ssh/sshd_config"
-  [[ -f "$f" ]] || { warn "无 /etc/ssh/sshd_config"; return 1; }
-  sed -i '/^AllowUsers/d' "$f"
-  echo "AllowUsers ${list}" >> "$f"
-  systemctl try-reload-or-restart sshd 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+  local f="/etc/ssh/sshd_config.d/00-lnmp-hardening.conf"
+  local bak unit
+  [[ -n "$list" ]] || { warn "AllowUsers 列表为空，拒绝写入以免锁死 SSH"; return 1; }
+  mkdir -p /etc/ssh/sshd_config.d
+  if [[ ! -f "$f" && -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf ]]; then
+    cp /etc/ssh/sshd_config.d/99-lnmp-hardening.conf "$f"
+    rm -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf
+  fi
+  bak="$(mktemp)"
+  [[ -f "$f" ]] && cp "$f" "$bak"
+  if [[ -f "$f" ]] && grep -q '^AllowUsers ' "$f"; then
+    sed -i "s/^AllowUsers .*/AllowUsers ${list}/" "$f"
+  else
+    printf 'AllowUsers %s\n' "$list" >> "$f"
+  fi
+  chmod 600 "$f"
+  if ! sshd -t; then
+    [[ -s "$bak" ]] && cp "$bak" "$f" || rm -f "$f"
+    rm -f "$bak"
+    warn "sshd 配置校验失败，AllowUsers 未更新"
+    return 1
+  fi
+  if declare -F _ssh_unit >/dev/null 2>&1; then
+    unit="$(_ssh_unit)"
+  else
+    unit=sshd
+    systemctl cat ssh.service &>/dev/null && ! systemctl cat sshd.service &>/dev/null && unit=ssh
+  fi
+  if ! systemctl try-reload-or-restart "$unit"; then
+    [[ -s "$bak" ]] && cp "$bak" "$f" || rm -f "$f"
+    rm -f "$bak"
+    warn "sshd reload 失败，AllowUsers 已回滚"
+    return 1
+  fi
+  rm -f "$bak"
 }
 
 _ssh_allowusers_add_user() {
   local u="$1" cur t
   cur="$(_ssh_config_read_allowusers)"
   [[ -n "$cur" ]] || return 0
+  id "$u" &>/dev/null || { warn "AllowUsers 跳过 ${u}：账户不存在"; return 0; }
+  if declare -F _ssh_user_has_key >/dev/null 2>&1; then
+    _ssh_user_has_key "$u" || { warn "AllowUsers 跳过 ${u}：尚未配置公钥"; return 0; }
+  fi
   for t in $cur; do [[ "$t" = "$u" ]] && return 0; done
   _ssh_config_set_allowusers_line "${cur} ${u}"
   ok "AllowUsers 已加入 ${u}"
@@ -34,10 +80,8 @@ _ssh_allowusers_remove_user() {
   local x
   for x in "${arr[@]}"; do [[ "$x" != "$u" ]] && out+=("$x"); done
   if ((${#out[@]} == 0)); then
-    warn "AllowUsers 将无用户，已删除该行，请尽快「重建 AllowUsers」或 install ssh"
-    sed -i '/^AllowUsers/d' /etc/ssh/sshd_config
-    systemctl try-reload-or-restart sshd 2>/dev/null || true
-    return 0
+    warn "拒绝移除最后一个 AllowUsers 账户，以免锁死 SSH"
+    return 1
   fi
   _ssh_config_set_allowusers_line "${out[*]}"
   ok "AllowUsers 已移除 ${u}"
@@ -47,25 +91,40 @@ _account_user_home() {
   getent passwd "$1" | cut -d: -f6
 }
 
-_account_maybe_docker_group() {
+_account_drop_docker_group() {
   local u="$1"
+  [[ -n "$u" ]] || return 0
   getent group docker >/dev/null 2>&1 || return 0
-  id "$u" &>/dev/null || return 0
-  usermod -aG docker "$u" 2>/dev/null || true
+  gpasswd -d "$u" docker >/dev/null 2>&1 || true
+}
+
+_account_maybe_docker_group() {
+  # 部署以 root 执行；默认不把登录用户加入 docker 组，避免等同于宿主机 root。
+  if declare -F _drop_devops_docker_group >/dev/null 2>&1; then
+    _drop_devops_docker_group
+    return 0
+  fi
+  _account_drop_docker_group "$1"
 }
 
 _account_refuse_system_user() {
-  local u="$1" uid
+  local u="$1" uid shell home
   if [[ "$u" = "root" ]]; then warn "不允许操作 root"; return 1; fi
   uid=$(id -u "$u" 2>/dev/null) || { warn "用户不存在: $u"; return 1; }
   if [[ "$uid" -lt 1000 ]]; then warn "仅允许操作 UID≥1000 的登录用户: $u"; return 1; fi
+  shell="$(getent passwd "$u" | cut -d: -f7 || true)"
+  home="$(getent passwd "$u" | cut -d: -f6 || true)"
+  [[ "$shell" = */nologin || "$shell" = */false ]] && { warn "拒绝操作系统账户: $u"; return 1; }
+  [[ "$home" = /home/* ]] || { warn "仅允许操作 /home 下的登录用户: $u"; return 1; }
   return 0
 }
 
 _account_list_login_users() {
-  while IFS=: read -r name _ uid _; do
+  while IFS=: read -r name _ uid _ _ home shell; do
     [[ "$uid" -ge 1000 ]] || continue
-    [[ "$name" = "nobody" ]] && continue
+    [[ "$name" = "nobody" || "$name" = "nfsnobody" ]] && continue
+    [[ "$shell" = */nologin || "$shell" = */false ]] && continue
+    [[ "$home" = /home/* ]] || continue
     printf '%s\n' "$name"
   done < <(getent passwd | sort -t: -k3 -n)
 }
@@ -180,7 +239,10 @@ account_allowusers_resync_from_conf() {
     info "已取消"
     return 0
   fi
-  _ssh_config_set_allowusers_line "$(_ssh_build_allowusers_list)"
+  local allow
+  allow="$(_ssh_build_allowusers_list)"
+  [[ -n "$allow" ]] || { warn "没有已存在且配置了公钥的 AllowUsers 账户，拒绝重建以免锁死 SSH"; return 1; }
+  _ssh_config_set_allowusers_line "$allow"
   ok "AllowUsers 已按配置重建"
 }
 
@@ -211,18 +273,21 @@ account_user_add_interactive() {
   else
     useradd -m -s "$shell" "$name" || { warn "useradd 失败"; return 0; }
   fi
-  echo "${name}:${pwd}" | chpasswd || { warn "chpasswd 失败"; return 0; }
+  printf '%s:%s\n' "${name}" "$pwd" | chpasswd || { warn "chpasswd 失败"; return 0; }
   declare -F _account_passwd_ready &>/dev/null && _account_passwd_ready "$name"
-  chmod 750 "/home/${name}" 2>/dev/null || true
-  mkdir -p "/home/${name}/.ssh"
-  chmod 700 "/home/${name}/.ssh"
-  chown -R "${name}:${name}" "/home/${name}/.ssh"
+  local _home
+  _home="$(_account_user_home "$name")"
+  [[ -n "$_home" ]] || _home="/home/${name}"
+  chmod 750 "$_home" 2>/dev/null || true
+  mkdir -p "${_home}/.ssh"
+  chmod 700 "${_home}/.ssh"
+  chown -R "${name}:${name}" "${_home}/.ssh"
   ok "用户 ${name} 已创建"
 
-  _ssh_allowusers_add_user "$name"
   if confirm "配置 SSH 公钥？" "y"; then
     ensure_user_ssh_access "$name"
   fi
+  _ssh_allowusers_add_user "$name"
 }
 
 account_user_delete_interactive() {
@@ -241,7 +306,7 @@ account_user_delete_interactive() {
   rh=0
   confirm "同时删除家目录？" "y" && rh=1
 
-  _ssh_allowusers_remove_user "$name"
+  _ssh_allowusers_remove_user "$name" || { warn "无法从 AllowUsers 移除 ${name}，已取消删除"; return 0; }
   if [[ $rh -eq 1 ]]; then
     userdel -r "$name" 2>/dev/null || userdel "$name" || { warn "userdel 失败"; return 0; }
   else
@@ -257,7 +322,7 @@ account_user_passwd_interactive() {
   local name="$ACCOUNT_PICK_RESULT" pwd
   _account_refuse_system_user "$name" || return 0
   prompt_secret_confirm_into "${name} 新密码" pwd
-  echo "${name}:${pwd}" | chpasswd || { warn "chpasswd 失败"; return 0; }
+  printf '%s:%s\n' "${name}" "$pwd" | chpasswd || { warn "chpasswd 失败"; return 0; }
   declare -F _account_passwd_ready &>/dev/null && _account_passwd_ready "$name"
   ok "密码已更新"
 }
@@ -378,6 +443,12 @@ account_sshkey_menu_interactive() {
         ;;
       3)
         confirm "清空 ${name} 的 authorized_keys？" "n" || continue
+        if declare -F _ssh_password_login_disabled >/dev/null 2>&1 && _ssh_password_login_disabled; then
+          if ! _ssh_other_allowusers_have_key "$name"; then
+            warn "密码登录已关闭，且没有其他 AllowUsers 账户仍有公钥，拒绝清空以免锁死"
+            continue
+          fi
+        fi
         : >"$ak"
         chmod 600 "$ak" 2>/dev/null || true
         chown "${name}:${name}" "$ak" 2>/dev/null || true

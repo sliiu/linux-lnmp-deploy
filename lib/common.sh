@@ -8,7 +8,204 @@ _deploy_log_safe_slug() {
   local s="$1"
   s="${s//\//_}"
   s="${s// /_}"
+  while [[ "$s" == *..* ]]; do
+    s="${s//../_}"
+  done
+  [[ -n "$s" && "$s" != "." && "$s" != ".." ]] || s="_invalid"
   printf '%s' "$s"
+}
+
+_redact_cli_secret_flag() {
+  case "$1" in
+    --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--db-pwd|--db-password|--webhook-secret|--github-token|--gitee-token|--ssl-dns-token|--cf-token|--ali-key|--ali-secret|--aws-secret-key|--tencent-secret-key|--gd-secret|--dp-key|--webhook-github-token|--webhook-gitee-token|--aws-access-key|--tencent-secret-id|--gd-key|--env)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_redact_cli_argv() {
+  local out="" tok key skip_next=0 env_kv env_key
+  for tok in "$@"; do
+    if [[ "$skip_next" -eq 1 ]]; then
+      out+="*** "
+      skip_next=0
+      continue
+    fi
+    case "$tok" in
+      --*=*)
+        key="${tok%%=*}"
+        if _redact_cli_secret_flag "$key"; then
+          if [[ "$key" = "--env" ]]; then
+            env_kv="${tok#--env=}"
+            env_key="${env_kv%%=*}"
+            out+="--env=${env_key}=*** "
+          else
+            out+="${key}=*** "
+          fi
+          continue
+        fi
+        ;;
+    esac
+    if _redact_cli_secret_flag "$tok"; then
+      out+="${tok} "
+      skip_next=1
+      continue
+    fi
+    out+="${tok} "
+  done
+  printf '%s' "${out% }"
+}
+
+_redact_cli_args() {
+  local raw="${1:-}"
+  raw="$(printf '%s' "$raw" | sed -E \
+    -e 's/(--(mysql-pwd|postgres-pwd|redis-pwd|redis-password|db-pwd|db-password|webhook-secret|github-token|gitee-token|ssl-dns-token|cf-token|ali-key|ali-secret|aws-secret-key|tencent-secret-key|gd-secret|dp-key|webhook-github-token|webhook-gitee-token|aws-access-key|tencent-secret-id|gd-key)=)[^[:space:]]+/\1***/g' \
+    -e 's/(--(mysql-pwd|postgres-pwd|redis-pwd|redis-password|db-pwd|db-password|webhook-secret|github-token|gitee-token|ssl-dns-token|cf-token|ali-key|ali-secret|aws-secret-key|tencent-secret-key|gd-secret|dp-key|webhook-github-token|webhook-gitee-token|aws-access-key|tencent-secret-id|gd-key|env))[[:space:]]+[^[:space:]]+/\1 ***/g' \
+    -e 's/(--env=[A-Za-z_][A-Za-z0-9_]*=)[^[:space:]]+/\1***/g')"
+  printf '%s' "$raw"
+}
+
+_validate_domain() {
+  local d="${1:-}"
+  [[ -n "$d" ]] || return 1
+  [[ "$d" != *"/"* && "$d" != *".."* && "$d" != *" "* ]] || return 1
+  [[ "$d" =~ ^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] && return 0
+  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] && return 0
+  return 1
+}
+
+require_domain() {
+  local d="${1:-}"
+  _validate_domain "$d" || die "无效域名: ${d}（仅允许主机名，禁止路径与 ..）"
+}
+
+_validate_rel_subdir() {
+  local s="${1:-}"
+  [[ -z "$s" ]] && return 0
+  [[ "$s" != /* && "$s" != *".."* && "$s" != *"/"*"/"* ]] || return 1
+  [[ "$s" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  return 0
+}
+
+_validate_git_ref() {
+  local r="${1:-}"
+  [[ -n "$r" ]] || return 1
+  [[ "$r" =~ ^[A-Za-z0-9._/@+-]+$ ]] || return 1
+  [[ "$r" != -* ]] || return 1
+  [[ "$r" != *".."* ]] || return 1
+  return 0
+}
+
+_validate_image_ref() {
+  local r="${1:-}"
+  [[ -n "$r" ]] || return 1
+  [[ "$r" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || return 1
+  [[ "$r" != *..* ]] || return 1
+  return 0
+}
+
+_validate_port() {
+  local p="${1:-}"
+  [[ "$p" =~ ^[0-9]+$ ]] || return 1
+  (( p >= 1 && p <= 65535 ))
+}
+
+_validate_php_version() {
+  case "${1:-}" in
+    8.2|8.3|8.4|8.5) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_validate_https_url() {
+  local u="${1:-}"
+  local _https_re='^https://[A-Za-z0-9._~:/?#@!$&()*+,;=%[-]+$'
+  [[ "$u" =~ $_https_re ]]
+}
+
+_validate_git_repo() {
+  local r="${1:-}"
+  [[ -z "$r" ]] && return 0
+  [[ "$r" != -* ]] || return 1
+  [[ "$r" =~ ^(git@|ssh://|https://|http://) ]] || [[ "$r" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  [[ "$r" != *"'"* && "$r" != *'"'* && "$r" != *'$'* && "$r" != *'`'* && "$r" != *';'* && "$r" != *'|'* && "$r" != *'&'* ]] || return 1
+  return 0
+}
+
+_shell_quote() {
+  printf '%q' "$1"
+}
+
+_conf_get() {
+  local file="$1" key="$2" line
+  [[ -f "$file" ]] || return 1
+  line="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -1 || true)"
+  [[ -n "$line" ]] || return 1
+  local raw="${line#*=}"
+  if declare -F _webhook_unquote_env_value >/dev/null 2>&1; then
+    raw="$(_webhook_unquote_env_value "$raw")"
+  elif [[ "$raw" == \'*\' || "$raw" == \"*\" ]]; then
+    raw="${raw:1:${#raw}-2}"
+  fi
+  printf '%s' "$raw"
+}
+
+_secret_eq() {
+  local a="${1:-}" b="${2:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    printf '%s\0%s' "$a" "$b" | python3 -c 'import hmac,sys
+raw=sys.stdin.buffer.read().split(b"\0",1)
+left=raw[0]
+right=raw[1] if len(raw)>1 else b""
+sys.exit(0 if hmac.compare_digest(left, right) else 1)'
+    return $?
+  fi
+  [[ ${#a} -eq ${#b} ]] || return 1
+  local i diff=0
+  for ((i = 0; i < ${#a}; i++)); do
+    [[ "${a:i:1}" = "${b:i:1}" ]] || diff=1
+  done
+  [[ $diff -eq 0 ]]
+}
+
+_redact_log_text() {
+  sed -E 's/((password|passwd|pwd|secret|token|authorization)[=:][[:space:]]*)[^[:space:]]+/\1***/Ig'
+}
+
+_lib_cleanup_register() {
+  local prev
+  [[ "${_LIB_CLEANUP_REGISTERED:-0}" = "1" ]] && return 0
+  prev="$(trap -p EXIT || true)"
+  _LIB_EXIT_PREV="$prev"
+  _LIB_CLEANUP_REGISTERED=1
+  trap '_lib_cleanup_run' EXIT
+}
+
+_lib_cleanup_run() {
+  local rc
+  rc=$?
+  if [[ $rc -ne 0 && "${_CMD_UPDATE_RESTORE:-0}" = "1" ]] && declare -F _cmd_update_restore_backup >/dev/null 2>&1; then
+    _cmd_update_restore_backup || warn "更新失败后恢复站点备份失败"
+  fi
+  [[ -n "${_LIB_TMPDIR:-}" ]] && rm -rf "${_LIB_TMPDIR}"
+  [[ -n "${_LIB_TMP_FOR_CLEANUP:-}" ]] && rm -rf "${_LIB_TMP_FOR_CLEANUP}"
+  if declare -F _webhook_incoming_file_ok >/dev/null 2>&1; then
+    if [[ -n "${_WEBHOOK_BODY_CLEAN:-}" ]] && _webhook_incoming_file_ok "${_WEBHOOK_BODY_CLEAN}"; then
+      rm -f "${_WEBHOOK_BODY_CLEAN}"
+    fi
+    if [[ -n "${_WEBHOOK_HEADERS_CLEAN:-}" ]] && _webhook_incoming_file_ok "${_WEBHOOK_HEADERS_CLEAN}"; then
+      rm -f "${_WEBHOOK_HEADERS_CLEAN}"
+    fi
+  fi
+  [[ -n "${_WEBHOOK_SNAP_BODY:-}" ]] && rm -f "${_WEBHOOK_SNAP_BODY}"
+  [[ -n "${_WEBHOOK_SNAP_HEADERS:-}" ]] && rm -f "${_WEBHOOK_SNAP_HEADERS}"
+  if declare -F _webhook_release_delivery_lock >/dev/null 2>&1; then
+    _webhook_release_delivery_lock
+  fi
+  if [[ -n "${_LIB_EXIT_PREV:-}" ]]; then
+    eval "${_LIB_EXIT_PREV#trap -- }" 2>/dev/null || true
+  fi
 }
 
 # 日志：${DATA_DIR}/logs/<域名>/YYYY-MM-DD.log；无域名时用 _global/YYYY-MM-DD.log
@@ -38,7 +235,9 @@ deploy_log_bind_domain() {
 
 deploy_log_session_start() {
   local cmd="${1:-deploy-site}" args="${2:-}"
+  args="$(_redact_cli_args "$args")"
   info "===== $(date '+%Y-%m-%d %H:%M:%S') START ${cmd} ${args} pid=$$ log=${LOG_FILE} ====="
+  [[ -n "${LOG_FILE:-}" ]] && chmod 600 "$LOG_FILE" 2>/dev/null || true
 }
 
 _deploy_log_out() {
@@ -51,9 +250,12 @@ _deploy_log_out() {
 ops_notify() {
   local content="$1" url payload envf
   envf="${DATA_DIR:-/data/docker-lnmp}/webhook/listener.env"
-  [[ -f "${CONF_FILE:-/etc/lnmp-env.conf}" ]] && source "${CONF_FILE:-/etc/lnmp-env.conf}" 2>/dev/null || true
-  [[ -f "$envf" ]] && source "$envf" 2>/dev/null || true
   url="${WEBHOOK_NOTIFY_URL:-}"
+  [[ -n "$url" ]] || url="$(_conf_get "${CONF_FILE:-/etc/lnmp-env.conf}" WEBHOOK_NOTIFY_URL 2>/dev/null || true)"
+  [[ -n "$url" ]] || url="$(_conf_get "$envf" WEBHOOK_NOTIFY_URL 2>/dev/null || true)"
+  if declare -F _webhook_unquote_env_value >/dev/null 2>&1; then
+    url="$(_webhook_unquote_env_value "$url")"
+  fi
   [[ -n "$url" ]] || return 0
   command -v python3 &>/dev/null && command -v curl &>/dev/null || return 0
   payload="$(NOTIFY_URL="$url" python3 -c '
@@ -74,10 +276,10 @@ ops_notify_exception() {
   host="$(hostname -s 2>/dev/null || hostname || echo unknown)"
   site="${_deploy_log_bound_domain:-${DOMAIN:-—}}"
   cmd="${DEPLOY_SESSION_CMD:-}"
-  args="${DEPLOY_SESSION_ARGS:-}"
+  args="$(_redact_cli_args "${DEPLOY_SESSION_ARGS:-}")"
   logtail=""
   if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" ]]; then
-    logtail="$(tail -n 20 "$LOG_FILE" 2>/dev/null | sed 's/`/'"'"'/g')"
+    logtail="$(tail -n 20 "$LOG_FILE" 2>/dev/null | sed 's/`/'"'"'/g' | _redact_log_text)"
   fi
   md="$(printf '**%s**\n> <font color="warning">%s</font>\n\n- 主机: `%s`\n- 站点: `%s`\n- 时间: `%s`\n- pid: `%s`' \
     "$title" "$err" "$host" "$site" "$(date '+%Y-%m-%d %H:%M:%S')" "$$")"
@@ -161,7 +363,6 @@ prompt() {
     read -rp "  请输入: " var || var=""
   fi
   PROMPT_RESULT="${var:-$default}"
-  echo "$PROMPT_RESULT"
 }
 
 # 交互：warn 并 return 1（回到菜单）；非 TTY：die
@@ -260,20 +461,22 @@ devops_bash_c() {
   _uid="$(id -u "${DEVOPS_USER}")"
   _gid="$(id -g "${DEVOPS_USER}")"
   _script="
-export HOME=\"${_home}\"
-export USER=\"${DEVOPS_USER}\"
-export LOGNAME=\"${DEVOPS_USER}\"
+export HOME=\"$(_shell_quote "${_home}")\"
+export USER=\"$(_shell_quote "${DEVOPS_USER}")\"
+export LOGNAME=\"$(_shell_quote "${DEVOPS_USER}")\"
 export FNM_DIR=\"\$HOME/.local/share/fnm\"
-export FNM_NODE_DIST_MIRROR=\"${FNM_NODE_DIST_MIRROR:-${FNM_NODE_DIST_MIRROR_DEFAULT:-https://npmmirror.com/mirrors/node}}\"
+export FNM_NODE_DIST_MIRROR=\"$(_shell_quote "${FNM_NODE_DIST_MIRROR:-${FNM_NODE_DIST_MIRROR_DEFAULT:-https://npmmirror.com/mirrors/node}}")\"
 export PATH=\"${_fnm}:\$HOME/.local/share/fnm/aliases/default/bin:\$PATH\"
 mkdir -p \"\$HOME/.local/share/fnm\" \"\$HOME/.local/state/fnm_multishells\"
 if command -v fnm >/dev/null 2>&1; then
   eval \"\$(fnm env --shell bash)\"
-  fnm use default >/dev/null 2>&1 || fnm use ${NODE_VERSION:-22} >/dev/null 2>&1 || true
+  fnm use default >/dev/null 2>&1 || fnm use $(_shell_quote "${NODE_VERSION:-22}") >/dev/null 2>&1 || true
 fi
 $1
 "
-  if command -v setpriv >/dev/null 2>&1; then
+  if [[ "$(id -un)" = "${DEVOPS_USER}" ]]; then
+    /bin/bash -c "${_script}"
+  elif command -v setpriv >/dev/null 2>&1; then
     setpriv --reuid="${_uid}" --regid="${_gid}" --init-groups -- /bin/bash -c "${_script}"
   elif command -v runuser >/dev/null 2>&1; then
     runuser -u "${DEVOPS_USER}" -- /bin/bash -c "${_script}"
@@ -284,40 +487,96 @@ $1
 
 _php_ext_loaded() {
   local cname="$1" e="$2"
+  [[ "$e" =~ ^[A-Za-z0-9_]+$ ]] || return 1
   docker exec "$cname" php -r "exit(extension_loaded('${e}') ? 0 : 1);" 2>/dev/null
+}
+
+_php_ext_pending_file() {
+  printf '%s/php/%s.ext-restart-needed' "${DATA_DIR:-/data/docker-lnmp}" "$1"
+}
+
+_php_iso_to_epoch() {
+  local iso="$1"
+  date -d "$iso" +%s 2>/dev/null && return 0
+  python3 -c 'import sys,datetime
+s=sys.argv[1].replace("Z","+00:00")
+if "." in s:
+    head, rest = s.split(".", 1)
+    frac = ""
+    tz = ""
+    for i, ch in enumerate(rest):
+        if ch.isdigit():
+            frac += ch
+        else:
+            tz = rest[i:]
+            break
+    s = head + "." + frac[:6] + tz
+print(int(datetime.datetime.fromisoformat(s).timestamp()))
+' "$iso"
+}
+
+_php_file_mtime() {
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"
+}
+
+_php_ext_restart_satisfied() {
+  local cname="$1" pending started started_epoch pending_epoch
+  pending="$(_php_ext_pending_file "$cname")"
+  [[ -f "$pending" ]] || return 0
+  started="$(docker inspect -f '{{.State.StartedAt}}' "$cname" 2>/dev/null)" || return 1
+  started_epoch="$(_php_iso_to_epoch "$started")" || return 1
+  pending_epoch="$(_php_file_mtime "$pending")" || return 1
+  if [[ "$started_epoch" -gt "$pending_epoch" ]]; then
+    rm -f "$pending"
+    return 0
+  fi
+  return 1
+}
+
+_php_ext_mark_restart_needed() {
+  local pending
+  pending="$(_php_ext_pending_file "$1")"
+  mkdir -p "$(dirname "$pending")"
+  : > "$pending"
+}
+
+_php_ext_clear_restart_needed() {
+  rm -f "$(_php_ext_pending_file "$1")"
 }
 
 _php_apt_clear() {
   local cname="$1"
   docker exec -u root "$cname" sh -c '
-    for p in /proc/[0-9]*; do
-      cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null) || continue
-      case "$cmd" in
-        *apt-get*|*"/usr/bin/apt "*|*dpkg*) kill -9 "$(basename "$p")" 2>/dev/null || true ;;
-      esac
+    i=0
+    while [ "$i" -lt 30 ]; do
+      if flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null && flock -n /var/lib/apt/lists/lock true 2>/dev/null; then
+        DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+        exit 0
+      fi
+      i=$((i+1))
+      sleep 1
     done
-    sleep 1
-    rm -f /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock
-    DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
-  ' 2>/dev/null || true
+    exit 1
+  '
 }
 
 _php_apt_wait() {
   local cname="$1"
   docker exec -u root "$cname" sh -c '
     i=0
-    while [ "$i" -lt 20 ]; do
+    while [ "$i" -lt 30 ]; do
       flock -n /var/lib/apt/lists/lock true 2>/dev/null || { i=$((i+1)); sleep 1; continue; }
       flock -n /var/lib/dpkg/lock-frontend true 2>/dev/null || { i=$((i+1)); sleep 1; continue; }
       exit 0
     done
-    exit 0
-  ' 2>/dev/null || true
+    exit 1
+  '
 }
 
 _php_os_mirror_host() {
   local h="${ALPINE_MIRROR:-}"
   [[ -n "$h" ]] || return 1
+  [[ "$h" =~ ^[A-Za-z0-9.-]+$ ]] || die "无效 PHP 系统源主机名: ${h}"
   printf '%s' "$h"
 }
 
@@ -327,12 +586,12 @@ _php_container_os_mirror() {
   info "容器 ${cname} 使用软件源 ${host}"
   docker exec -u root -e "_MIRROR=${host}" "$cname" sh -c '
     if grep -qi alpine /etc/os-release 2>/dev/null; then
-      sed -i "s#https\?://dl-cdn.alpinelinux.org/alpine#http://${_MIRROR}/alpine#g" /etc/apk/repositories 2>/dev/null || true
+        sed -i "s#https\?://dl-cdn.alpinelinux.org/alpine#https://${_MIRROR}/alpine#g" /etc/apk/repositories 2>/dev/null || true
     else
       for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
         [ -f "$f" ] || continue
-        sed -i "s#https\?://deb.debian.org#http://${_MIRROR}#g" "$f"
-        sed -i "s#https\?://security.debian.org#http://${_MIRROR}/debian-security#g" "$f"
+        sed -i "s#https\?://deb.debian.org#https://${_MIRROR}#g" "$f"
+        sed -i "s#https\?://security.debian.org#https://${_MIRROR}/debian-security#g" "$f"
       done
     fi
   '
@@ -400,7 +659,111 @@ _lv_ge() {
   [[ $a2 -ge $b2 ]]
 }
 
+_ensure_lnmp_docker_helper_root() {
+  local sudo_tmp src
+  [[ "$(id -u)" -eq 0 ]] || return 1
+  mkdir -p /usr/local/libexec
+  src="${SCRIPT_DIR:-}/scripts/lnmp-docker"
+  if [[ -f "$src" ]]; then
+    install -m 755 "$src" /usr/local/libexec/lnmp-docker || return 1
+  elif [[ ! -x /usr/local/libexec/lnmp-docker ]]; then
+    return 1
+  fi
+  sudo_tmp="$(mktemp)" || return 1
+  printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER:-devops}" > "$sudo_tmp"
+  chmod 440 "$sudo_tmp"
+  command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
+  visudo -cf "$sudo_tmp" >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
+  mv "$sudo_tmp" /etc/sudoers.d/lnmp-docker
+  chmod 440 /etc/sudoers.d/lnmp-docker
+}
+
+_migrate_devops_schedule_cron() {
+  local existing rewritten line changed=0
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  id "${DEVOPS_USER:-devops}" &>/dev/null || return 0
+  command -v crontab >/dev/null 2>&1 || return 0
+  existing="$(crontab -u "${DEVOPS_USER:-devops}" -l 2>/dev/null || true)"
+  [[ -n "$existing" ]] || return 0
+  rewritten=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == *"docker exec"* && "$line" == *"schedule:run"* && "$line" != *"lnmp-docker"* ]]; then
+      line="${line/docker exec/sudo -n /usr/local/libexec/lnmp-docker exec}"
+      changed=1
+    fi
+    rewritten="${rewritten}${line}"$'\n'
+  done <<< "$existing"
+  [[ "$changed" -eq 1 ]] || return 0
+  printf '%s' "$rewritten" | crontab -u "${DEVOPS_USER:-devops}" -
+}
+
+_drop_devops_docker_group() {
+  local u in_docker=0
+  if getent group docker >/dev/null 2>&1; then
+    for u in "${DEVOPS_USER:-devops}" "${WHEEL_USER:-}"; do
+      [[ -n "$u" ]] || continue
+      id -nG "$u" 2>/dev/null | grep -qw docker && in_docker=1
+    done
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ "$in_docker" -eq 1 ]] || crontab -u "${DEVOPS_USER:-devops}" -l 2>/dev/null | grep -q 'docker exec.*schedule:run'; then
+      _ensure_lnmp_docker_helper_root || return 0
+      _migrate_devops_schedule_cron || true
+    fi
+  fi
+  getent group docker >/dev/null 2>&1 || return 0
+  for u in "${DEVOPS_USER:-devops}" "${WHEEL_USER:-}"; do
+    [[ -n "$u" ]] || continue
+    gpasswd -d "$u" docker >/dev/null 2>&1 || true
+  done
+}
+
 # RHEL/Amazon Linux: cronie；Debian/Ubuntu: cron
+_devops_crontab() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    crontab -u "${DEVOPS_USER}" "$@"
+  else
+    crontab "$@"
+  fi
+}
+
+_cron_site_marker() {
+  printf '# lnmp-site:%s' "$1"
+}
+
+_cron_line_matches_site() {
+  local line="$1" domain="$2" cron_log="${3:-}" art="${4:-}"
+  local marker
+  marker="$(_cron_site_marker "$domain")"
+  if [[ "$line" == "$marker" || "$line" == *" ${marker}" ]]; then
+    return 0
+  fi
+  if [[ -n "$cron_log" ]]; then
+    [[ "$line" == *">> ${cron_log}" || "$line" == *">> ${cron_log} "* ]] && return 0
+  fi
+  if [[ -n "$art" ]]; then
+    [[ "$line" == *" ${art} "* || "$line" == *" ${art}" ]] && return 0
+  fi
+  return 1
+}
+
+_cron_text_has_site() {
+  local text="$1" domain="$2" cron_log="${3:-}" art="${4:-}" line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    _cron_line_matches_site "$line" "$domain" "$cron_log" "$art" && return 0
+  done <<< "$text"
+  return 1
+}
+
+_cron_text_without_site() {
+  local text="$1" domain="$2" cron_log="${3:-}" art="${4:-}" line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    _cron_line_matches_site "$line" "$domain" "$cron_log" "$art" && continue
+    printf '%s\n' "$line"
+  done <<< "$text"
+}
+
 ensure_crontab() {
   command -v crontab &>/dev/null && return 0
   info "安装 cron（未找到 crontab）..."
@@ -411,6 +774,7 @@ ensure_crontab() {
     yum install -y cronie 2>/dev/null || return 1
     systemctl enable --now crond 2>/dev/null || true
   elif command -v apt-get &>/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -y || return 1
     DEBIAN_FRONTEND=noninteractive apt-get install -y cron 2>/dev/null || return 1
     systemctl enable --now cron 2>/dev/null || true
   else

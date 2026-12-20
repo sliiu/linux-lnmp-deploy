@@ -1,0 +1,95 @@
+#!/bin/bash
+set -euo pipefail
+
+[[ "$(id -u)" -eq 0 ]] || { echo "lnmp-horizon must run as root" >&2; exit 1; }
+
+action="${1:-}"
+domain="${2:-}"
+[[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "无效域名" >&2; exit 1; }
+
+_data_dir="/data/docker-lnmp"
+_www_dir=""
+if [[ -r /etc/lnmp-env.conf ]]; then
+  _cfg_dir="$(awk -F= '/^LNMP_DATA_DIR=/{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'")"
+  [[ -n "$_cfg_dir" ]] && _data_dir="$_cfg_dir"
+  _www_dir="$(awk -F= '/^CONTAINER_WWW=/{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'")"
+fi
+[[ -n "$_www_dir" ]] || _www_dir="${_data_dir}/www"
+
+_conf_path() {
+  local dir
+  if [[ -f /etc/supervisor/supervisord.conf || -d /etc/supervisor/conf.d ]] && [[ ! -f /etc/supervisord.conf ]]; then
+    dir=/etc/supervisor/conf.d
+  elif [[ -f /etc/supervisord.conf || -d /etc/supervisord.d ]]; then
+    dir=/etc/supervisord.d
+  else
+    dir=/etc/supervisor/conf.d
+  fi
+  mkdir -p "$dir"
+  if [[ "$dir" = /etc/supervisord.d ]]; then
+    printf '%s' "${dir}/${domain}-horizon.ini"
+  else
+    printf '%s' "${dir}/${domain}-horizon.conf"
+  fi
+}
+
+_horizon_conf_ok() {
+  local f="$1" line key val seen_header=0 commands=0
+  local _dom_re="${domain//./\\.}"
+  local _www_re="${_www_dir//./\\.}"
+  local _log_re="${_data_dir//./\\.}/www/${_dom_re}/storage/logs/horizon\\.log"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+    if [[ "$seen_header" -eq 0 ]]; then
+      [[ "$line" = "[program:laravel-horizon-${domain}]" ]] || return 1
+      seen_header=1
+      continue
+    fi
+    [[ "$line" != \[* ]] || return 1
+    [[ "$line" == *=* ]] || return 1
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      command)
+        commands=$((commands + 1))
+        [[ "$commands" -eq 1 ]] || return 1
+        [[ "$line" =~ ^command=docker\ exec\ -u\ [0-9]+:[0-9]+\ -w\ \"?${_www_re}/${_dom_re}\"?\ lnmp-php[0-9]*\ /bin/sh\ -c\ \'umask\ 0002\;\ php\ artisan\ horizon\'$ ]] || return 1
+        ;;
+      process_name) [[ "$val" = '%(program_name)s' ]] || return 1 ;;
+      autostart|autorestart|redirect_stderr) [[ "$val" = true ]] || return 1 ;;
+      user) [[ "$val" = root ]] || return 1 ;;
+      numprocs) [[ "$val" = 1 ]] || return 1 ;;
+      stdout_logfile) [[ "$val" =~ ^${_log_re}$ || "$val" =~ ^${_www_re}/${_dom_re}/storage/logs/horizon\.log$ ]] || return 1 ;;
+      stdout_logfile_maxbytes) [[ "$val" = 10MB ]] || return 1 ;;
+      stdout_logfile_backups) [[ "$val" = 3 ]] || return 1 ;;
+      stopwaitsecs) [[ "$val" = 60 ]] || return 1 ;;
+      stopsignal) [[ "$val" = TERM ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done < "$f"
+  [[ "$seen_header" -eq 1 && "$commands" -eq 1 ]]
+}
+
+case "$action" in
+  write)
+    dest="$(_conf_path)"
+    tmp="$(mktemp)"
+    cat > "$tmp"
+    [[ -s "$tmp" ]] || { rm -f "$tmp"; echo "空 Horizon 配置" >&2; exit 1; }
+    _horizon_conf_ok "$tmp" || { rm -f "$tmp"; echo "Horizon 配置与域名不匹配" >&2; exit 1; }
+    mv "$tmp" "$dest"
+    chmod 644 "$dest"
+    ;;
+  reload)
+    if command -v supervisorctl >/dev/null 2>&1; then
+      supervisorctl reread >/dev/null 2>&1 || true
+      supervisorctl update >/dev/null 2>&1 || true
+      supervisorctl start "laravel-horizon-${domain}" >/dev/null 2>&1 \
+        || supervisorctl restart "laravel-horizon-${domain}" >/dev/null 2>&1 || true
+    fi
+    ;;
+  *)
+    echo "用法: lnmp-horizon write|reload <domain>" >&2
+    exit 1
+    ;;
+esac

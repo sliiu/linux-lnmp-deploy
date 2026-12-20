@@ -3,7 +3,7 @@
 ensure_placeholder_cert() {
   local domain="$1"
   mkdir -p "${SSL_DIR}/${domain}"
-  if [[ ! -f "${SSL_DIR}/${domain}/fullchain.cer" ]]; then
+  if [[ ! -f "${SSL_DIR}/${domain}/fullchain.cer" || ! -f "${SSL_DIR}/${domain}/${domain}.key" ]]; then
     openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
       -keyout "${SSL_DIR}/${domain}/${domain}.key" \
       -out    "${SSL_DIR}/${domain}/fullchain.cer" \
@@ -115,6 +115,52 @@ _collect_ssl_dns_creds_interactive() {
   esac
 }
 
+_host_local_addrs() {
+  {
+    ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+    ip -6 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+    hostname -I 2>/dev/null | tr ' ' '\n'
+  } | sed '/^$/d' | grep -vE '^(127\.|::1$)' | sort -u
+}
+
+_dns_lookup_addrs() {
+  local domain="$1"
+  if command -v dig &>/dev/null; then
+    {
+      dig +short "$domain" A 2>/dev/null || true
+      dig +short "$domain" AAAA 2>/dev/null || true
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$|^[0-9A-Fa-f:]+$' || true
+  else
+    {
+      nslookup "$domain" 2>/dev/null | awk '/^Address: / { print $2 }' | grep -v '#' || true
+      getent ahosts "$domain" 2>/dev/null | awk '{print $1}' || true
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$|^[0-9A-Fa-f:]+$' || true
+  fi
+}
+
+_normalize_ip() {
+  local ip="$1"
+  if command -v python3 &>/dev/null; then
+    python3 -c 'import ipaddress,sys
+try:
+    print(ipaddress.ip_address(sys.argv[1]).compressed)
+except Exception:
+    print(sys.argv[1])
+' "$ip" 2>/dev/null && return 0
+  fi
+  printf '%s' "$ip" | tr 'A-F' 'a-f'
+}
+
+_addr_on_host() {
+  local want="$1" a
+  want="$(_normalize_ip "$want")"
+  while IFS= read -r a || [[ -n "$a" ]]; do
+    a="$(_normalize_ip "$a")"
+    [[ "$a" = "$want" ]] && return 0
+  done < <(_host_local_addrs)
+  return 1
+}
+
 _ssl_validate_dns_ready() {
   local domain="$1" mode="$2"
   # DNS-01 用 DNS API 写 _acme-challenge TXT，不要求站点主机名已有 A/AAAA。
@@ -129,12 +175,99 @@ _ssl_validate_dns_ready() {
   fi
 
   info "检查域名 ${domain} 的 DNS 解析（HTTP-01 / webroot）..."
-  local resolved
-  resolved="$(dig +short "$domain" A 2>/dev/null | head -n1 || nslookup "$domain" 2>/dev/null | awk '/^Address: / { print $2 }' | grep -v '#' | head -n1 || true)"
+  local resolved matched="" rec
+  resolved="$(_dns_lookup_addrs "$domain")"
   if [[ -z "$resolved" ]]; then
-    die "DNS 解析失败（NXDOMAIN）：域名 ${domain} 未解析到本机。HTTP-01 / webroot 需要域名指向本机且 80 端口公网可达。请添加 A 记录并等待生效，或改用 DNS-01（如 --dns=dns_cf；TXT 由 DNS API 写入，不要求 A 记录）。"
+    die "DNS 解析失败（NXDOMAIN）：域名 ${domain} 未解析到本机。HTTP-01 / webroot 需要域名指向本机且 80 端口公网可达。请添加 A/AAAA 记录并等待生效，或改用 DNS-01（如 --dns=dns_cf；TXT 由 DNS API 写入，不要求 A 记录）。"
   fi
-  ok "域名 ${domain} 解析正常: ${resolved}"
+  while IFS= read -r rec || [[ -n "$rec" ]]; do
+    [[ -z "$rec" ]] && continue
+    if _addr_on_host "$rec"; then
+      matched="$rec"
+      break
+    fi
+  done <<< "$resolved"
+  if [[ -z "$matched" ]]; then
+    die "域名 ${domain} 的 A/AAAA（$(printf '%s' "$resolved" | tr '\n' ' ')）未指向本机地址。HTTP-01 / webroot 需要解析到本机且 80 端口公网可达。请修正 DNS，或改用 DNS-01。"
+  fi
+  ok "域名 ${domain} 解析到本机: ${matched}"
+}
+
+_ssl_dns_env_reject_newlines() {
+  local k="$1" v="$2"
+  [[ "$v" != *$'\n'* && "$v" != *$'\r'* ]] || die "DNS 凭证 ${k} 不能含换行"
+}
+
+_ssl_write_dns_env_file() {
+  local mode="$1" dest="$2" old_umask
+  case "$mode" in
+    dns_cf)
+      _ssl_dns_env_reject_newlines CF_Token "${CF_TOKEN}"
+      ;;
+    dns_ali)
+      _ssl_dns_env_reject_newlines Ali_Key "${ALI_KEY}"
+      _ssl_dns_env_reject_newlines Ali_Secret "${ALI_SECRET}"
+      ;;
+    dns_dp)
+      _ssl_dns_env_reject_newlines DP_Id "${DP_ID}"
+      _ssl_dns_env_reject_newlines DP_Key "${DP_KEY}"
+      ;;
+    dns_gd)
+      _ssl_dns_env_reject_newlines GD_Key "${GD_KEY}"
+      _ssl_dns_env_reject_newlines GD_Secret "${GD_SECRET}"
+      ;;
+    dns_aws)
+      _ssl_dns_env_reject_newlines AWS_ACCESS_KEY_ID "${AWS_ACCESS_KEY_ID}"
+      _ssl_dns_env_reject_newlines AWS_SECRET_ACCESS_KEY "${AWS_SECRET_ACCESS_KEY}"
+      ;;
+    dns_tencent)
+      _ssl_dns_env_reject_newlines Tencent_SecretId "${TENCENT_SECRET_ID}"
+      _ssl_dns_env_reject_newlines Tencent_SecretKey "${TENCENT_SECRET_KEY}"
+      ;;
+  esac
+  old_umask="$(umask)"
+  umask 077
+  : > "$dest"
+  chmod 600 "$dest"
+  case "$mode" in
+    dns_cf)
+      printf 'CF_Token=%s\n' "${CF_TOKEN}" >> "$dest"
+      ;;
+    dns_ali)
+      printf 'Ali_Key=%s\nAli_Secret=%s\n' "${ALI_KEY}" "${ALI_SECRET}" >> "$dest"
+      ;;
+    dns_dp)
+      printf 'DP_Id=%s\nDP_Key=%s\n' "${DP_ID}" "${DP_KEY}" >> "$dest"
+      ;;
+    dns_gd)
+      printf 'GD_Key=%s\nGD_Secret=%s\n' "${GD_KEY}" "${GD_SECRET}" >> "$dest"
+      ;;
+    dns_aws)
+      printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' "${AWS_ACCESS_KEY_ID}" "${AWS_SECRET_ACCESS_KEY}" >> "$dest"
+      ;;
+    dns_tencent)
+      printf 'Tencent_SecretId=%s\nTencent_SecretKey=%s\n' "${TENCENT_SECRET_ID}" "${TENCENT_SECRET_KEY}" >> "$dest"
+      ;;
+  esac
+  chown root:root "$dest" 2>/dev/null || chown root "$dest" 2>/dev/null || true
+  chmod 600 "$dest"
+  umask "$old_umask"
+}
+
+# DNS-01 凭证写入 root-only env 文件，避免出现在 docker exec argv。
+_acme_issue_with_dns_env() {
+  local domain="$1" ssl_dns="$2" acme_ca="$3" force="${4:-}"
+  local envf rc=0
+  envf="$(mktemp "${TMPDIR:-/tmp}/lnmp-acme-dns.XXXXXX")"
+  chmod 600 "$envf"
+  _ssl_write_dns_env_file "$ssl_dns" "$envf"
+  docker exec --env-file "$envf" lnmp-acme \
+    acme.sh --issue -d "${domain}" \
+    --config-home /acme.sh \
+    --dns "$ssl_dns" --keylength ec-256 --server "${acme_ca}" \
+    ${force} || rc=$?
+  rm -f "$envf"
+  return "$rc"
 }
 
 issue_ssl() {
@@ -153,22 +286,9 @@ issue_ssl() {
   local acme_exit=0
   if _is_dns_mode "$ssl_dns"; then
     _acme_ssl_validate_dns_creds "$ssl_dns"
-    local dns_env_args=()
-    case "$ssl_dns" in
-      dns_cf)      dns_env_args=(-e "CF_Token=${CF_TOKEN}") ;;
-      dns_ali)     dns_env_args=(-e "Ali_Key=${ALI_KEY}" -e "Ali_Secret=${ALI_SECRET}") ;;
-      dns_dp)      dns_env_args=(-e "DP_Id=${DP_ID}" -e "DP_Key=${DP_KEY}") ;;
-      dns_gd)      dns_env_args=(-e "GD_Key=${GD_KEY}" -e "GD_Secret=${GD_SECRET}") ;;
-      dns_aws)     dns_env_args=(-e "AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}" -e "AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}") ;;
-      dns_tencent) dns_env_args=(-e "Tencent_SecretId=${TENCENT_SECRET_ID}" -e "Tencent_SecretKey=${TENCENT_SECRET_KEY}") ;;
-    esac
     local acme_output acme_tmpfile
     acme_tmpfile="$(mktemp)"
-    docker exec "${dns_env_args[@]}" lnmp-acme \
-      acme.sh --issue -d "${domain}" \
-      --config-home /acme.sh \
-      --dns "$ssl_dns" --keylength ec-256 --server "${acme_ca}" \
-      ${force} 2>&1 | tee "$acme_tmpfile" || acme_exit=$?
+    _acme_issue_with_dns_env "$domain" "$ssl_dns" "$acme_ca" "${force}" 2>&1 | tee "$acme_tmpfile" || acme_exit=$?
     acme_output="$(cat "$acme_tmpfile")"
     rm -f "$acme_tmpfile"
     
@@ -225,6 +345,13 @@ issue_ssl() {
   esac
 
   wait_container_running "$(_web_container)" 30
+  if ! caddy_validate; then
+    if [[ "${SSL_SOFT_FAIL:-0}" = "1" ]]; then
+      warn "Caddy 配置校验失败，未 reload；站点 webhook 已注册"
+      return 1
+    fi
+    die "Caddy 配置校验失败（请检查站点 Caddyfile）"
+  fi
   if ! caddy_reload; then
     if [[ "${SSL_SOFT_FAIL:-0}" = "1" ]]; then
       warn "Caddy reload 失败（证书可能未就绪），站点 webhook 已注册"

@@ -3,22 +3,12 @@
 #  saferm（合并自 saferm.sh，安装到 /usr/local/bin/saferm）
 # ═══════════════════════════════════════════════
 _install_saferm_rm_alias() {
-  mkdir -p /etc/profile.d
-  cat > /etc/profile.d/saferm-rm.sh <<'EOF'
-# init.sh: 交互 shell 中 rm -> saferm
-alias rm='/usr/local/bin/saferm'
-EOF
-  chmod 644 /etc/profile.d/saferm-rm.sh
+  # 不把 rm 全局别名到 saferm：saferm 不是 GNU rm 的兼容替换。
+  /bin/rm -f /etc/profile.d/saferm-rm.sh
   local f
   for f in /etc/bash.bashrc /etc/bashrc /etc/zshrc; do
     [[ -f "$f" ]] || continue
-    grep -qF 'saferm init.sh' "$f" && continue
-    cat >> "$f" <<'EOF'
-
-# >>> saferm init.sh >>>
-[ -f /etc/profile.d/saferm-rm.sh ] && . /etc/profile.d/saferm-rm.sh
-# <<< saferm init.sh <<<
-EOF
+    sed -i '/# >>> saferm init.sh >>>/,/# <<< saferm init.sh <<</d' "$f" 2>/dev/null || true
   done
 }
 
@@ -36,7 +26,7 @@ _saferm_drop_current_shell_alias() {
 }
 
 install_saferm() {
-  hr; info "安装 saferm（/var/trash 安全删除 + 全局 rm 别名）"; echo ""
+  hr; info "安装 saferm（/var/trash 安全删除，不替换系统 rm）"; echo ""
   cat > /usr/local/bin/saferm <<'SAFEEOF'
 #!/bin/bash
 ##
@@ -55,7 +45,7 @@ version="1.1"
 
 ## Configuration
 cleanup_days=60     # Remove files from trash after specified days (0 to disable)
-auto_cleanup=""     # Enable automatic cleanup on each run (empty to disable)
+auto_cleanup="true" # Enable automatic cleanup on each run (empty to disable)
 max_trash_size=1024 # Maximum trash size in MB (0 for unlimited)
 
 ## trashbin definitions
@@ -71,7 +61,7 @@ cleanup_only="" # Normal operation mode by default
 
 ## possible flags (recursive, verbose, force, unsafe)
 # don't touch this unless you want to create/destroy flags
-flaglist="r v f u q n c"
+flaglist="r v f u q n c a"
 
 # Colors
 blue='\e[1;34m'
@@ -116,7 +106,7 @@ usagemessage() {
 }
 
 trashinfo() {
-	bname=$(basename -- "$2")
+	bname="${3:-$(basename -- "$2")}"
 	fname="${trash_dir}/logs/${bname}.trashinfo"
 	cat <<EOF >"${fname}"
 [Trash Info]
@@ -165,16 +155,9 @@ performdelete() {
 		if [ -n "$verbose" ]; then echo -e "Moving $blue$1$norm to $red${trash}$norm"; fi
 		# Check if target file exists
 		filename=$(basename -- "$1")
-		if [ -e "${trash}/${filename}" ]; then
-			# If exists, rename target file to filename_timestamp
-			timestamp=$(date +%Y%m%d_%H%M%S)
-			# Also update original file's trashinfo
-			if [ -f "${trash_dir}/logs/${filename}.trashinfo" ]; then
-				mv "${trash_dir}/logs/${filename}.trashinfo" "${trash_dir}/logs/${filename}_${timestamp}.trashinfo"
-			fi
-			mv "${trash}/${filename}" "${trash}/${filename}_${timestamp}"
-		fi
-		mv -- "$1" "${trash}" # Move new file to trash
+		timestamp=$(date +%Y%m%d_%H%M%S)
+		dest_name="${filename}_${timestamp}_$$"
+		mv -- "$1" "${trash}/${dest_name}" # Move new file to trash with unique name
 	fi
 }
 
@@ -259,6 +242,7 @@ deletefiles() {
 				askfs "${k}"
 			fi
 			do_unsafe=""
+			dest_name=""
 			[ -n "$unsafe" ] && do_unsafe=1
 			performdelete "${k}"
 			ret=$?
@@ -270,7 +254,7 @@ deletefiles() {
 				asknobackup "${k}"
 			fi
 			if [ -z "$no_log" ] && [ "$ret" -eq 0 ] && [ -z "$do_unsafe" ]; then
-				trashinfo "${orig_path}" "${k}"
+				trashinfo "${orig_path}" "${k}" "${dest_name:-$(basename -- "$k")}"
 			fi
 		fi
 	done
@@ -297,7 +281,7 @@ cleanup_trash() {
 		current_time=$(date +%s)
 		expire_time=$((current_time - cleanup_days * 86400))
 
-		find "${trash}" -type f -print0 | while IFS= read -r -d '' file; do
+		find "${trash}" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' file; do
 			filename=$(basename "$file")
 			trashinfo_file="${trash_dir}/logs/${filename}.trashinfo"
 
@@ -307,7 +291,7 @@ cleanup_trash() {
 				if [ -n "$verbose" ]; then
 					echo -e "Deleting expired file: ${blue}${filename}${norm}"
 				fi
-				rm -f "$file"
+				rm -rf "$file"
 				[ -f "$trashinfo_file" ] && rm -f "$trashinfo_file"
 			fi
 		done
@@ -323,7 +307,7 @@ cleanup_trash() {
 			fi
 
 			# Get all files sorted by time (oldest first)
-			find "${trash}" -type f -printf '%T@ %p\n' | sort -n | while read -r timestamp filepath; do
+			find "${trash}" -mindepth 1 -maxdepth 1 -printf '%T@ %p\n' | sort -n | while read -r timestamp filepath; do
 				filename=$(basename "$filepath")
 				trashinfo_file="${trash_dir}/logs/${filename}.trashinfo"
 
@@ -331,7 +315,7 @@ cleanup_trash() {
 					echo -e "Deleting old file: ${blue}${filename}${norm}"
 				fi
 
-				rm -f "$filepath"
+				rm -rf "$filepath"
 				[ -f "$trashinfo_file" ] && rm -f "$trashinfo_file"
 
 				# Recheck size
@@ -385,8 +369,8 @@ SAFEEOF
   mkdir -p /var/trash/files /var/trash/logs
   chmod 1777 /var/trash /var/trash/files /var/trash/logs
   _install_saferm_rm_alias
-  _saferm_apply_to_current_shell
-  ok "已写入 /usr/local/bin/saferm，已创建 /var/trash，并已配置 alias rm -> saferm（本会话已 source）"
+  _saferm_drop_current_shell_alias
+  ok "已写入 /usr/local/bin/saferm，已创建 /var/trash。请显式调用 saferm，系统 rm 保持不变"
 }
 
 uninstall_saferm() {

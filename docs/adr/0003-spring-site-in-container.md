@@ -2,9 +2,9 @@
 
 状态：取代 [0001](0001-spring-site-on-host-jvm.md)。
 
-Spring 站点是通用站点类型 `--type=spring`。Java 运行时是 `init.sh install java` 拉下来的容器镜像。每个站点是一个容器，和 `lnmp-caddy` 在同一个 Docker 网络上。Caddy 反代到容器名和容器内端口。
+Spring 站点是通用站点类型 `--type=spring`。Java 运行时是 `init.sh install java` 拉下来的容器镜像。每个站点是一个容器，加入当前正在提供 Web 入口的容器所在的 Docker 网络：无 PHP 时是 `lnmp-caddy`，装了 FrankenPHP 时是 `lnmp-php`。Caddy 反代到容器名和容器内端口。
 
-宿主机 JVM 进不了 `lnmp-net`。改成容器之后，不再需要宿主机 JDK、宿主机 Maven/Gradle，也不再需要 systemd 单元。
+宿主机 JVM 进不了该 Docker 网络。改成容器之后，不再需要宿主机 JDK、宿主机 Maven/Gradle，也不再需要 systemd 单元。
 
 ## Considered Options
 

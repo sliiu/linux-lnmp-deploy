@@ -1,0 +1,373 @@
+#!/bin/bash
+set -euo pipefail
+
+_check_only=0
+if [[ "${1:-}" = "--check" ]]; then
+  _check_only=1
+  shift
+fi
+if [[ "$_check_only" -eq 0 ]]; then
+  [[ "$(id -u)" -eq 0 ]] || { echo "lnmp-docker must run as root" >&2; exit 1; }
+fi
+
+_docker_bin="$(command -v docker || true)"
+if [[ "$_check_only" -eq 0 ]]; then
+  [[ -n "$_docker_bin" ]] || { echo "docker not found" >&2; exit 1; }
+fi
+
+_data_dir="/data/docker-lnmp"
+if [[ -r /etc/lnmp-env.conf ]]; then
+  _cfg_dir="$(awk -F= '/^LNMP_DATA_DIR=/{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'")"
+  [[ -n "$_cfg_dir" ]] && _data_dir="$_cfg_dir"
+fi
+
+_devops_user="devops"
+if [[ -r /etc/lnmp-env.conf ]]; then
+  _cfg_user="$(awk -F= '/^DEVOPS_USER=/{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'")"
+  [[ -n "$_cfg_user" ]] && _devops_user="$_cfg_user"
+fi
+_devops_uid="$(id -u "$_devops_user" 2>/dev/null || echo "")"
+_devops_gid="$(id -g "$_devops_user" 2>/dev/null || echo "")"
+
+_realpath() {
+  local p="$1"
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -e "$p" 2>/dev/null || realpath "$p" 2>/dev/null || return 1
+  else
+    python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$p"
+  fi
+}
+
+_data_real="$(_realpath "$_data_dir" || printf '%s' "$_data_dir")"
+
+_allowed_name() {
+  local n="$1"
+  [[ "$n" =~ ^lnmp-[A-Za-z0-9._-]+$ ]]
+}
+
+_conf_val() {
+  local key="$1"
+  [[ -r /etc/lnmp-env.conf ]] || return 0
+  awk -F= -v k="$key" '$1==k{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'"
+}
+
+_allowed_image() {
+  local img="$1" key val
+  [[ "$img" =~ ^(eclipse-temurin|maven|gradle):[A-Za-z0-9._-]+$ ]] && return 0
+  for key in JAVA_IMAGE JAVA_JDK_IMAGE MAVEN_IMAGE GRADLE_IMAGE; do
+    val="$(_conf_val "$key")"
+    [[ -n "$val" && "$img" = "$val" ]] && return 0
+  done
+  return 1
+}
+
+_allowed_user() {
+  local u="$1"
+  case "$u" in
+    root|0|33|33:33) return 0 ;;
+  esac
+  [[ -n "$_devops_uid" && "$u" = "$_devops_uid" ]] && return 0
+  [[ -n "$_devops_uid" && -n "$_devops_gid" && "$u" = "${_devops_uid}:${_devops_gid}" ]] && return 0
+  return 1
+}
+
+_under_data() {
+  local p="$1"
+  case "$p" in
+    "${_data_real}"|"${_data_real}"/*) return 0 ;;
+  esac
+  return 1
+}
+
+_allowed_mount() {
+  local spec="$1" src real
+  src="${spec%%:*}"
+  [[ "$src" = /* ]] || return 1
+  [[ "$src" != *"/../"* && "$src" != *"/.." ]] || return 1
+  real="$(_realpath "$src")" || return 1
+  [[ "$real" != *"docker.sock"* ]] || return 1
+  _under_data "$real"
+}
+
+_allowed_env_file() {
+  local f="$1" real
+  [[ "$f" = /* ]] || return 1
+  [[ "$f" != *"/../"* && "$f" != *"/.." ]] || return 1
+  real="$(_realpath "$f")" || return 1
+  [[ "$real" != *"docker.sock"* ]] || return 1
+  case "$real" in
+    "${_data_real}"/*|/tmp/lnmp-acme-dns.*) return 0 ;;
+  esac
+  return 1
+}
+
+_reject_hostns() {
+  local flag="$1" val="$2"
+  case "$flag" in
+    --network|--net|--pid|--ipc|--uts|--userns)
+      [[ "$val" != host ]] || { echo "拒绝危险 docker 参数: $flag $val" >&2; exit 1; }
+      ;;
+  esac
+}
+
+_short_value_letter() {
+  case "$1" in
+    v|u|w|e|p|m) return 0 ;;
+  esac
+  return 1
+}
+
+_consume_short_cluster() {
+  local cluster="$1" next="${2:-}" i c rest
+  for ((i = 0; i < ${#cluster}; i++)); do
+    c="${cluster:$i:1}"
+    if _short_value_letter "$c"; then
+      rest="${cluster:$((i + 1))}"
+      if [[ -z "$rest" ]]; then
+        rest="$next"
+        _SHORT_CONSUMED_NEXT=1
+      else
+        _SHORT_CONSUMED_NEXT=0
+      fi
+      case "$c" in
+        v) _allowed_mount "$rest" || { echo "拒绝 docker 挂载: $rest" >&2; exit 1; } ;;
+        u) _allowed_user "$rest" || { echo "拒绝 docker 用户: $rest" >&2; exit 1; } ;;
+      esac
+      return 0
+    fi
+  done
+  _SHORT_CONSUMED_NEXT=0
+}
+
+_flag_takes_value() {
+  local flag="$1" sub="${2:-${cmd:-}}"
+  case "$sub" in
+    inspect)
+      case "$flag" in -f|--format) return 0 ;; esac
+      ;;
+    logs)
+      case "$flag" in --tail|--since|--until|-n) return 0 ;; esac
+      ;;
+    exec)
+      case "$flag" in -u|--user|-w|--workdir|-e|--env|--env-file) return 0 ;; esac
+      ;;
+    run)
+      case "$flag" in
+        -u|--user|-w|--workdir|-e|--env|--name|--network|--net|--restart|--label|--env-file|--entrypoint|--memory|--cpus|-v|--volume|--pid|--ipc|--uts|--userns|--device|--cap-add|--security-opt|--cgroupns|--volumes-from)
+          return 0
+          ;;
+      esac
+      ;;
+    network|image)
+      case "$flag" in -f|--format) return 0 ;; esac
+      ;;
+  esac
+  return 1
+}
+
+_operand_index() {
+  local i=0 argc=$# a
+  local -a args=("$@")
+  while [[ "$i" -lt "$argc" ]]; do
+    a="${args[$i]}"
+    if _flag_takes_value "$a"; then
+      i=$((i + 2))
+      continue
+    fi
+    if [[ "$a" == -* && "$a" != --* ]] && _cluster_needs_next "${a#-}"; then
+      i=$((i + 2))
+      continue
+    fi
+    case "$a" in
+      -*) i=$((i + 1)) ;;
+      *) printf '%s' "$i"; return 0 ;;
+    esac
+  done
+  printf '%s' "$argc"
+}
+
+_reject_dangerous() {
+  local a prev="" spec i=0 argc=$# limit
+  local -a args=("$@")
+  case "${cmd:-}" in
+    inspect|exec|logs|restart|stop|rm|run)
+      limit="$(_operand_index "$@")"
+      ;;
+    *)
+      limit="$argc"
+      ;;
+  esac
+  while [[ "$i" -lt "$limit" ]]; do
+    a="${args[$i]}"
+    case "$a" in
+      --privileged|--privileged=*|--pid=host|--network=host|--net=host|--userns=host|--ipc=host|--uts=host|--mount|--mount=*|--device|--device=*|--cap-add|--cap-add=*|--security-opt|--security-opt=*|--cgroupns=host|--volumes-from|--volumes-from=*|--use-api-socket|--use-api-socket=*)
+        echo "拒绝危险 docker 参数: $a" >&2
+        exit 1
+        ;;
+    esac
+    _reject_hostns "$prev" "$a"
+    case "$prev" in
+      -v|--volume)
+        _allowed_mount "$a" || { echo "拒绝 docker 挂载: $a" >&2; exit 1; }
+        ;;
+      --env-file)
+        _allowed_env_file "$a" || { echo "拒绝 docker env 文件: $a" >&2; exit 1; }
+        ;;
+      -u|--user)
+        _allowed_user "$a" || { echo "拒绝 docker 用户: $a" >&2; exit 1; }
+        ;;
+      --device|--cap-add|--security-opt|--cgroupns|--volumes-from|--use-api-socket)
+        echo "拒绝危险 docker 参数: $prev $a" >&2
+        exit 1
+        ;;
+    esac
+    case "$a" in
+      -v=*|--volume=*)
+        _allowed_mount "${a#*=}" || { echo "拒绝 docker 挂载: $a" >&2; exit 1; }
+        ;;
+      --env-file=*)
+        _allowed_env_file "${a#*=}" || { echo "拒绝 docker env 文件: $a" >&2; exit 1; }
+        ;;
+      -u=*|--user=*)
+        _allowed_user "${a#*=}" || { echo "拒绝 docker 用户: $a" >&2; exit 1; }
+        ;;
+      --net=*|--network=*|--pid=*|--ipc=*|--uts=*|--userns=*)
+        [[ "${a#*=}" = host ]] && { echo "拒绝危险 docker 参数: $a" >&2; exit 1; }
+        ;;
+      /:*|/:/*|*:/:* )
+        echo "拒绝危险 docker 挂载: $a" >&2
+        exit 1
+        ;;
+      --*| -v|-u)
+        ;;
+      -?*)
+        _SHORT_CONSUMED_NEXT=0
+        _consume_short_cluster "${a#-}" "${args[$((i + 1))]:-}"
+        if [[ "${_SHORT_CONSUMED_NEXT}" -eq 1 ]]; then
+          i=$((i + 1))
+        fi
+        ;;
+    esac
+    prev="$a"
+    i=$((i + 1))
+  done
+}
+
+_first_name() {
+  local a skip=0
+  for a in "$@"; do
+    if [[ "$skip" -eq 1 ]]; then
+      skip=0
+      continue
+    fi
+    if _flag_takes_value "$a"; then
+      skip=1
+      continue
+    fi
+    if [[ "$a" == -* && "$a" != --* ]] && _cluster_needs_next "${a#-}"; then
+      skip=1
+      continue
+    fi
+    case "$a" in
+      -*) continue ;;
+      *) printf '%s' "$a"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+_cluster_needs_next() {
+  local cluster="$1" i c
+  for ((i = 0; i < ${#cluster}; i++)); do
+    c="${cluster:$i:1}"
+    if _short_value_letter "$c"; then
+      [[ "$i" -eq $((${#cluster} - 1)) ]] && return 0
+      return 1
+    fi
+  done
+  return 1
+}
+
+_run_image() {
+  local a skip=0
+  for a in "$@"; do
+    if [[ "$skip" -eq 1 ]]; then
+      skip=0
+      continue
+    fi
+    if _flag_takes_value "$a"; then
+      skip=1
+      continue
+    fi
+    if [[ "$a" == -* && "$a" != --* ]] && _cluster_needs_next "${a#-}"; then
+      skip=1
+      continue
+    fi
+    case "$a" in
+      --rm|-d|-i|-t|--detach|--interactive|--tty) continue ;;
+      -*) continue ;;
+      *) printf '%s' "$a"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+cmd="${1:-}"
+[[ -n "$cmd" ]] || { echo "缺少 docker 子命令" >&2; exit 1; }
+shift
+_reject_dangerous "$@"
+
+case "$cmd" in
+  info)
+    [[ "$_check_only" -eq 1 ]] && exit 0
+    exec "$_docker_bin" info "$@"
+    ;;
+  ps)
+    [[ "$_check_only" -eq 1 ]] && exit 0
+    exec "$_docker_bin" ps "$@"
+    ;;
+  image)
+    sub="${1:-}"
+    [[ "$sub" = "inspect" ]] || { echo "拒绝 docker image ${sub}" >&2; exit 1; }
+    [[ "$_check_only" -eq 1 ]] && exit 0
+    exec "$_docker_bin" image "$@"
+    ;;
+  network)
+    sub="${1:-}"
+    [[ "$sub" = "inspect" ]] || { echo "拒绝 docker network ${sub}" >&2; exit 1; }
+    name="$(_first_name "${@:2}")" || { echo "缺少网络名" >&2; exit 1; }
+    [[ "$name" = "bridge" || "$name" =~ ^lnmp[-_][A-Za-z0-9._-]+$ ]] || { echo "拒绝网络: $name" >&2; exit 1; }
+    [[ "$_check_only" -eq 1 ]] && exit 0
+    exec "$_docker_bin" network "$@"
+    ;;
+  inspect|exec|logs|restart|stop|rm)
+    name="$(_first_name "$@")" || { echo "缺少容器名" >&2; exit 1; }
+    _allowed_name "$name" || { echo "拒绝容器: $name" >&2; exit 1; }
+    [[ "$_check_only" -eq 1 ]] && exit 0
+    exec "$_docker_bin" "$cmd" "$@"
+    ;;
+  run)
+    name=""
+    prev=""
+    for a in "$@"; do
+      if [[ "$prev" = "--name" ]]; then
+        name="$a"
+        break
+      fi
+      case "$a" in
+        --name=*) name="${a#--name=}"; break ;;
+      esac
+      prev="$a"
+    done
+    [[ -n "$name" ]] || { echo "docker run 必须带 --name" >&2; exit 1; }
+    _allowed_name "$name" || { echo "拒绝容器: $name" >&2; exit 1; }
+    image="$(_run_image "$@")" || { echo "缺少镜像" >&2; exit 1; }
+    _allowed_image "$image" || { echo "拒绝镜像: $image" >&2; exit 1; }
+    [[ "$_check_only" -eq 1 ]] && exit 0
+    exec "$_docker_bin" run "$@"
+    ;;
+  *)
+    echo "拒绝 docker $cmd" >&2
+    exit 1
+    ;;
+esac

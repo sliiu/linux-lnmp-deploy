@@ -1,10 +1,8 @@
 # shellcheck shell=bash
 
-# Spring 站点：构建和运行都在容器里，加入 lnmp-caddy 所在的 Docker 网络。
-
 JAVA_MARKER="${JAVA_MARKER:-/etc/java-init.done}"
-JAVA_IMAGE_DEFAULT="${JAVA_IMAGE_DEFAULT:-eclipse-temurin:21-jre}"
-JAVA_JDK_IMAGE_DEFAULT="${JAVA_JDK_IMAGE_DEFAULT:-eclipse-temurin:21-jdk}"
+JAVA_IMAGE_DEFAULT="${JAVA_IMAGE_DEFAULT:-eclipse-temurin:21.0.6_7-jre}"
+JAVA_JDK_IMAGE_DEFAULT="${JAVA_JDK_IMAGE_DEFAULT:-eclipse-temurin:21.0.6_7-jdk}"
 MAVEN_IMAGE_DEFAULT="${MAVEN_IMAGE_DEFAULT:-maven:3.9.11-eclipse-temurin-21}"
 GRADLE_IMAGE_DEFAULT="${GRADLE_IMAGE_DEFAULT:-gradle:8.14.3-jdk21}"
 
@@ -15,8 +13,33 @@ site_spring_profiles_file() { printf '%s/%s.spring-profiles' "$NGINX_CONF" "$1";
 site_spring_java_opts_file() { printf '%s/%s.spring-java-opts' "$NGINX_CONF" "$1"; }
 site_spring_env_file() { printf '%s/%s.spring-env' "$NGINX_CONF" "$1"; }
 
+# 点号编码为 _dot_，避免 a.b.example.com 与 a-b.example.com 撞名。
 spring_container_name() {
+  printf 'lnmp-spring-%s' "${1//./_dot_}"
+}
+
+_spring_legacy_container_name() {
   printf 'lnmp-spring-%s' "${1//./-}"
+}
+
+_spring_container_site_label() {
+  docker inspect -f '{{index .Config.Labels "lnmp.site"}}' "$1" 2>/dev/null || true
+}
+
+_spring_refuse_foreign_container() {
+  local cname="$1" domain="$2" label
+  docker inspect "$cname" >/dev/null 2>&1 || return 0
+  label="$(_spring_container_site_label "$cname")"
+  if [[ -n "$label" && "$label" != "$domain" ]]; then
+    die "容器 ${cname} 属于站点 ${label}，拒绝操作（当前域名 ${domain}）"
+  fi
+}
+
+_spring_rm_owned_container() {
+  local cname="$1" domain="$2"
+  docker inspect "$cname" >/dev/null 2>&1 || return 0
+  _spring_refuse_foreign_container "$cname" "$domain"
+  docker rm -f "$cname" >/dev/null
 }
 
 _spring_image_or_default() {
@@ -291,40 +314,62 @@ _spring_select_build_tool() {
   fi
 }
 
+# docker --env-file 按行读取 KEY=VALUE，值不能加引号（引号会进入容器环境）。
 _spring_env_quote() {
   local v="$1"
-  v="${v//$'\n'/}"
-  v="${v//$'\r'/}"
-  if [[ "$v" =~ ^[A-Za-z0-9_./:@+-]*$ ]]; then
-    printf '%s' "$v"
-    return 0
+  [[ "$v" != *$'\n'* && "$v" != *$'\r'* ]] || die "环境变量值不能含换行"
+  printf '%s' "$v"
+}
+
+_spring_env_unquote_stored() {
+  local v="$1"
+  if [[ "$v" == \"*\" && ${#v} -ge 2 ]]; then
+    v="${v#\"}"
+    v="${v%\"}"
+    v="${v//\\\"/\"}"
+    v="${v//\\\\/\\}"
   fi
-  v="${v//\\/\\\\}"
-  v="${v//\"/\\\"}"
-  printf '"%s"' "$v"
+  printf '%s' "$v"
+}
+
+_spring_extras_load_file() {
+  local src="$1" dest="$2" line k v
+  : > "$dest"
+  [[ -f "$src" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+    k="${line%%=*}"
+    case "$k" in
+      SERVER_PORT|SERVER_ADDRESS|SPRING_PROFILES_ACTIVE) continue ;;
+    esac
+    v="$(_spring_env_unquote_stored "${line#*=}")"
+    printf '%s=%s\n' "$k" "$(_spring_env_quote "$v")" >> "$dest"
+  done < "$src"
+}
+
+_spring_extras_set() {
+  local file="$1" key="$2" val="$3" tmp
+  tmp="$(mktemp)"
+  if [[ -f "$file" ]]; then
+    grep -vE "^${key}=" "$file" > "$tmp" || true
+  fi
+  printf '%s=%s\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$file"
 }
 
 _spring_write_env_file() {
   local domain="$1" port="$2" profiles="$3"
-  local file tmp line k
-  local -a extras=()
+  local file tmp extras_file kv k v extra
   file="$(site_spring_env_file "$domain")"
   mkdir -p "${NGINX_CONF}"
-  if [[ ${#CUSTOM_ENV[@]} -eq 0 && -f "$file" ]]; then
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
-      k="${line%%=*}"
-      case "$k" in
-        SERVER_PORT|SERVER_ADDRESS|SPRING_PROFILES_ACTIVE) continue ;;
-      esac
-      extras+=("$line")
-    done < "$file"
-  else
-    local kv v
+  extras_file="$(mktemp)"
+  _spring_extras_load_file "$file" "$extras_file"
+  if [[ ${#CUSTOM_ENV[@]} -gt 0 ]]; then
     for kv in "${CUSTOM_ENV[@]}"; do
       k="${kv%%=*}"
       v="${kv#*=}"
-      [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "无效 --env: ${kv}"
+      [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "无效 --env 键名"
+      [[ "$v" != *$'\n'* && "$v" != *$'\r'* ]] || die "--env=${k} 值不能含换行"
       case "$k" in
         SERVER_PORT|SERVER_ADDRESS)
           warn "忽略 --env=${k}（由站点端口与 SERVER_ADDRESS=0.0.0.0 写入）"
@@ -334,23 +379,21 @@ _spring_write_env_file() {
           [[ -n "$profiles" ]] && continue
           ;;
       esac
-      extras+=("${k}=$(_spring_env_quote "$v")")
+      _spring_extras_set "$extras_file" "$k" "$(_spring_env_quote "$v")"
     done
   fi
   tmp="$(mktemp)"
   {
-    if [[ ${#extras[@]} -gt 0 ]]; then
-      local extra
-      for extra in "${extras[@]}"; do
-        printf '%s\n' "$extra"
-      done
-    fi
+    while IFS= read -r extra || [[ -n "$extra" ]]; do
+      [[ -n "$extra" ]] && printf '%s\n' "$extra"
+    done < "$extras_file"
     if [[ -n "$profiles" ]]; then
       printf 'SPRING_PROFILES_ACTIVE=%s\n' "$(_spring_env_quote "$profiles")"
     fi
     printf 'SERVER_PORT=%s\n' "$port"
     printf 'SERVER_ADDRESS=0.0.0.0\n'
   } > "$tmp"
+  rm -f "$extras_file"
   mv "$tmp" "$file"
   if ! chown root:root "$file" 2>/dev/null; then
     chown root "$file" 2>/dev/null || true
@@ -359,15 +402,13 @@ _spring_write_env_file() {
 }
 
 # 从正在提供 Caddy 的容器上读网络名，不写死 docker-lnmp_lnmp-net。
+# 必须看当前在跑的 Web 容器：停掉的 lnmp-caddy 残留不能当网络来源。
 # 无 PHP 时是 lnmp-caddy；FrankenPHP 时 Caddy 在 lnmp-php 里。多网卡时优先名称里带 lnmp-net 的那个。
 _spring_docker_network() {
   local src="" line="" name=""
-  if docker inspect lnmp-caddy >/dev/null 2>&1; then
-    src="lnmp-caddy"
-  elif docker inspect lnmp-php >/dev/null 2>&1; then
-    src="lnmp-php"
-  else
-    die "未找到 lnmp-caddy 或 lnmp-php，无法确定 Spring 容器要加入的 Docker 网络"
+  src="$(_web_container)"
+  if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^${src}$"; then
+    die "未找到正在运行的 lnmp-caddy 或 lnmp-php，无法确定 Spring 容器要加入的 Docker 网络"
   fi
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
@@ -435,6 +476,7 @@ _spring_docker_build() {
   docker image inspect "$image" >/dev/null 2>&1 || die "缺少镜像 ${image}；请先执行 init.sh install java"
   info "构建容器 ${image}：${shell_cmd}"
   docker run --rm \
+    --name "lnmp-spring-build-$(basename "$site_dir" | tr '.' '_')" \
     --user "${uid}:${gid}" \
     --entrypoint /bin/sh \
     -e HOME=/cache/home \
@@ -485,11 +527,63 @@ _spring_build_site() {
   [[ "$tool" = "none" ]] || ok "构建完成"
 }
 
+_spring_prepare_data_dirs() {
+  local domain="$1" uid gid base
+  uid="$(id -u "${DEVOPS_USER}")"
+  gid="$(id -g "${DEVOPS_USER}")"
+  base="${WWW_ROOT}/${domain}/.lnmp-spring-data"
+  mkdir -p "${base}/logs" "${base}/storage" "${base}/uploads" "${base}/data"
+  chown -R "${uid}:${gid}" "$base"
+  printf '%s' "$base"
+}
+
+_spring_port_open() {
+  local cname="$1" port="$2" ip
+  [[ -n "$port" ]] || return 1
+  ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cname" 2>/dev/null || true)"
+  [[ -n "$ip" ]] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 1 bash -c "echo >/dev/tcp/${ip}/${port}" 2>/dev/null
+  else
+    bash -c "echo >/dev/tcp/${ip}/${port}" 2>/dev/null
+  fi
+}
+
+_spring_wait_ready() {
+  local cname="$1" max="${2:-45}" port="${3:-}" i st health running
+  for ((i = 0; i < max; i++)); do
+    st="$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo missing)"
+    running="$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || echo false)"
+    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cname" 2>/dev/null || true)"
+    if [[ "$st" = "exited" || "$st" = "dead" || "$st" = "missing" ]]; then
+      docker logs "$cname" 2>&1 | tail -n 40 || true
+      die "Spring 容器 ${cname} 未保持运行（状态: ${st}）。查看: docker logs ${cname}"
+    fi
+    if [[ "$running" = "true" ]]; then
+      if [[ -n "$health" ]]; then
+        case "$health" in
+          healthy) return 0 ;;
+          unhealthy)
+            docker logs "$cname" 2>&1 | tail -n 40 || true
+            die "Spring 容器 ${cname} 健康检查失败。查看: docker logs ${cname}"
+            ;;
+        esac
+      elif [[ -n "$port" ]] && _spring_port_open "$cname" "$port"; then
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  docker logs "$cname" 2>&1 | tail -n 40 || true
+  die "Spring 容器 ${cname} 在 ${max}s 内未就绪（状态: ${st:-unknown}${health:+, health: ${health}}）。查看: docker logs ${cname}"
+}
+
 _spring_start_container() {
   local domain="$1" jar_rel="$2" opts="$3"
-  local cname site_dir image net uid gid envfile running tok
+  local cname legacy site_dir image net uid gid envfile data_dir tok
   local -a args=()
   cname="$(spring_container_name "$domain")"
+  legacy="$(_spring_legacy_container_name "$domain")"
   site_dir="${WWW_ROOT}/${domain}"
   image="$(spring_run_image)"
   net="$(_spring_docker_network)"
@@ -498,6 +592,7 @@ _spring_start_container() {
   envfile="$(site_spring_env_file "$domain")"
   docker image inspect "$image" >/dev/null 2>&1 || die "缺少镜像 ${image}；请先执行 init.sh install java"
   [[ -f "$envfile" ]] || die "缺少环境文件 ${envfile}"
+  data_dir="$(_spring_prepare_data_dirs "$domain")"
 
   if [[ -n "$opts" ]]; then
     # shellcheck disable=SC2086
@@ -509,7 +604,13 @@ _spring_start_container() {
 
   if docker inspect "$cname" >/dev/null 2>&1; then
     info "重建容器 ${cname}"
-    docker rm -f "$cname" >/dev/null
+    _spring_rm_owned_container "$cname" "$domain"
+  fi
+  if [[ "$legacy" != "$cname" ]] && docker inspect "$legacy" >/dev/null 2>&1; then
+    if [[ "$(_spring_container_site_label "$legacy")" = "$domain" ]]; then
+      info "删除旧命名容器 ${legacy}"
+      docker rm -f "$legacy" >/dev/null
+    fi
   fi
   info "启动 ${cname}（网络 ${net}，不映射端口）"
   docker run -d \
@@ -521,16 +622,16 @@ _spring_start_container() {
     --env-file "$envfile" \
     --user "${uid}:${gid}" \
     --entrypoint java \
-    -v "${site_dir}:/app:ro" \
+    -v "${site_dir}:/app" \
+    -v "${data_dir}/logs:/app/logs" \
+    -v "${data_dir}/storage:/app/storage" \
+    -v "${data_dir}/uploads:/app/uploads" \
+    -v "${data_dir}/data:/data" \
+    -w /app \
     "$image" \
     "${args[@]}" \
     >/dev/null || die "启动 Spring 容器失败: ${cname}。查看: docker logs ${cname}"
-  sleep 1
-  running="$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || echo false)"
-  if [[ "$running" != "true" ]]; then
-    docker logs "$cname" 2>&1 | tail -n 40 || true
-    die "Spring 容器 ${cname} 未在运行。查看: docker logs ${cname}"
-  fi
+  _spring_wait_ready "$cname" 45 "$(_spring_effective_port "$domain")"
   ok "Spring 容器已启动: ${cname}"
 }
 
@@ -569,6 +670,7 @@ setup_spring() {
   _spring_write_meta_line "$(site_spring_jar_file "$domain")" "$jar_rel"
 
   profiles="$(_spring_effective_profiles "$domain")"
+  [[ "$profiles" != *$'\n'* && "$profiles" != *$'\r'* ]] || die "Spring profile 不能含换行"
   opts="$(_spring_effective_java_opts "$domain")"
   _spring_validate_java_opts "$opts"
   if [[ -z "$profiles" ]]; then
@@ -590,11 +692,18 @@ reload_spring_site() {
 }
 
 stop_spring_site() {
-  local domain="$1" cname
+  local domain="$1" cname legacy
   cname="$(spring_container_name "$domain")"
+  legacy="$(_spring_legacy_container_name "$domain")"
   if docker inspect "$cname" >/dev/null 2>&1; then
-    docker rm -f "$cname" >/dev/null 2>&1 || true
+    _spring_rm_owned_container "$cname" "$domain"
     ok "已删除容器 ${cname}"
+  fi
+  if [[ "$legacy" != "$cname" ]] && docker inspect "$legacy" >/dev/null 2>&1; then
+    if [[ "$(_spring_container_site_label "$legacy")" = "$domain" ]]; then
+      docker rm -f "$legacy" >/dev/null 2>&1 || true
+      ok "已删除容器 ${legacy}"
+    fi
   fi
   _spring_remove_legacy_unit "$domain"
 }

@@ -82,6 +82,10 @@ collect_alpine_mirror() {
       prompt "镜像主机名（如 mirrors.aliyun.com；- 用官方）" "${ALPINE_MIRROR:-mirrors.cloud.aliyuncs.com}"
       ALPINE_MIRROR=$PROMPT_RESULT
       [[ "$ALPINE_MIRROR" = "-" ]] && ALPINE_MIRROR=""
+      [[ -z "$ALPINE_MIRROR" || "$ALPINE_MIRROR" =~ ^[A-Za-z0-9.-]+$ ]] || {
+        warn "无效镜像主机名"
+        ALPINE_MIRROR="mirrors.cloud.aliyuncs.com"
+      }
       ;;
   esac
 }
@@ -230,6 +234,10 @@ collect_postgres_password() {
   prompt_secret_confirm_into "PostgreSQL 超级用户密码" POSTGRES_PWD
 }
 
+collect_redis_password() {
+  prompt_secret_confirm_into "Redis 密码" REDIS_PASSWORD
+}
+
 collect_acme_email() {
   while true; do
     prompt "ACME 证书邮箱（用于 Let's Encrypt 注册）" "${ACME_EMAIL:-}"
@@ -264,11 +272,11 @@ collect_acme_ssl_dns_default() {
 
 collect_ssh_config() {
   local idx
-  menu_select "SSH root 登录策略" "禁止 root 登录（推荐）" "root 仅密钥登录"
+  menu_select "SSH root 登录策略" "root 仅密钥登录" "禁止 root 登录"
   idx=$MENU_SELECT_RESULT
   case "$idx" in
-    0) ROOT_LOGIN="no" ;;
-    1) ROOT_LOGIN="prohibit-password" ;;
+    0) ROOT_LOGIN="prohibit-password" ;;
+    1) ROOT_LOGIN="no" ;;
   esac
 
   menu_select "SSH 端口" "默认 22" "自定义"
@@ -338,34 +346,33 @@ _collect_image() {
 }
 
 collect_caddy_image() {
-  _collect_image CADDY_IMAGE "Caddy 镜像（无 PHP 时使用）" "${CADDY_IMAGE:-caddy:2-alpine}" \
-    "caddy:2-alpine (推荐)" "caddy:2" "caddy:alpine"
+  _collect_image CADDY_IMAGE "Caddy 镜像（无 PHP 时使用）" "${CADDY_IMAGE:-caddy:2.9.1-alpine}" \
+    "caddy:2.9.1-alpine (推荐)"
 }
 
 collect_mysql_image() {
-  _collect_image MYSQL_IMAGE "MySQL / MariaDB 镜像" "${MYSQL_IMAGE:-mysql:8.0}" \
-    "mysql:8.0 (推荐)" "mysql:8.4" "mysql:lts" "mysql:9" "mysql:9.0" "mariadb:11.4"
+  _collect_image MYSQL_IMAGE "MySQL / MariaDB 镜像" "${MYSQL_IMAGE:-mysql:8.0.40}" \
+    "mysql:8.0.40 (推荐)"
 }
 
 collect_postgres_image() {
-  _collect_image POSTGRES_IMAGE "PostgreSQL 镜像" "${POSTGRES_IMAGE:-postgres:16-alpine}" \
-    "postgres:16-alpine (推荐)" "postgres:16" "postgres:15-alpine" "postgres:15" \
-    "postgres:14-alpine" "postgres:14" "postgres:17-alpine" "postgres:17"
+  _collect_image POSTGRES_IMAGE "PostgreSQL 镜像" "${POSTGRES_IMAGE:-postgres:16.6-alpine}" \
+    "postgres:16.6-alpine (推荐)"
 }
 
 collect_redis_image() {
-  _collect_image REDIS_IMAGE "Redis 镜像" "${REDIS_IMAGE:-redis:alpine}" \
-    "redis:alpine (推荐)" "redis:7-alpine" "redis:7.4-alpine" "redis:8-alpine" "redis:8.2-alpine"
+  _collect_image REDIS_IMAGE "Redis 镜像" "${REDIS_IMAGE:-redis:7.4.2-alpine}" \
+    "redis:7.4.2-alpine (推荐)"
 }
 
 collect_acme_image() {
-  _collect_image ACME_IMAGE "acme.sh 镜像" "${ACME_IMAGE:-neilpang/acme.sh:latest}" \
-    "neilpang/acme.sh:latest (推荐)" "neilpang/acme.sh:3.0.6" "neilpang/acme.sh:3.0.7"
+  _collect_image ACME_IMAGE "acme.sh 镜像" "${ACME_IMAGE:-neilpang/acme.sh:3.1.1}" \
+    "neilpang/acme.sh:3.1.1 (推荐)" "neilpang/acme.sh:3.0.7" "neilpang/acme.sh:3.0.6"
 }
 
 collect_phpmyadmin_image() {
-  _collect_image PHPMYADMIN_IMAGE "phpMyAdmin 镜像" "${PHPMYADMIN_IMAGE:-phpmyadmin:latest}" \
-    "phpmyadmin:latest (推荐)" "phpmyadmin:apache" "phpmyadmin:fpm-alpine" "phpmyadmin:5.2" "phpmyadmin:5"
+  _collect_image PHPMYADMIN_IMAGE "phpMyAdmin 镜像" "${PHPMYADMIN_IMAGE:-phpmyadmin:5.2.2}" \
+    "phpmyadmin:5.2.2 (推荐)"
 }
 
 collect_phpmyadmin_listen() {
@@ -422,7 +429,7 @@ collect_lnmp_services_pm2_gateway() {
 
 _apply_quiet_network_defaults() {
   [[ -n "${GH_PROXY:-}" ]] || GH_PROXY="https://ghfast.top"
-  [[ -n "${DOCKER_MIRRORS_STR:-}" ]] || DOCKER_MIRRORS_STR="https://1hdd0hae.mirror.aliyuncs.com,https://docker.xuanyuan.me"
+  [[ -n "${DOCKER_MIRRORS_STR:-}" ]] || DOCKER_MIRRORS_STR="https://1hdd0hae.mirror.aliyuncs.com"
 }
 
 _interactive_pm2_gateway_install() {
@@ -447,6 +454,7 @@ _interactive_pm2_gateway_install() {
   collect_lnmp_services_pm2_gateway
   collect_lnmp_stack_images
   has_service "postgres" && collect_postgres_password
+  has_service "redis" && collect_redis_password
   collect_acme_email
 
   echo ""
@@ -605,9 +613,6 @@ _interactive_full_install() {
   PHP_VERSION="${PHP_VERSION:-8.3}"
   NODE_VERSION="${NODE_VERSION:-22}"
 
-  # 0) 等保加固前置（cyber 内部含交互+创建账号；ordinary 可作为 devops 默认值）
-  if [[ $sel_cyber -eq 1 ]]; then setup_cyber_users skip-devops; fi
-
   if [[ $sel_cyber -eq 0 ]]; then
     prompt "devops 用户名" "${DEVOPS_USER:-devops}"
     DEVOPS_USER=$PROMPT_RESULT
@@ -630,9 +635,7 @@ _interactive_full_install() {
     else
       collect_user_ssh_access_into "$WHEEL_USER" WHEEL_SSH_MODE WHEEL_SSH_LINE
     fi
-    setup_wheel_user
     WHEEL_SKIP_PASSWD_PROMPT=1
-    WHEEL_PWD=""
   fi
 
   local _asked_proxy=0
@@ -663,6 +666,7 @@ _interactive_full_install() {
     collect_lnmp_stack_images
     if has_service "mysql"; then collect_mysql_password; fi
     if has_service "postgres"; then collect_postgres_password; fi
+    if has_service "redis"; then collect_redis_password; fi
     if has_service "php" || has_service "caddy" || has_service "acme"; then
       collect_acme_email
     fi
@@ -726,6 +730,7 @@ _interactive_full_install() {
   if [[ $sel_bbr -eq 1 ]]; then install_bbr; fi
   if [[ $sel_fire -eq 1 ]]; then install_firewall; fi
 
+  if [[ $sel_cyber -eq 1 ]]; then setup_cyber_users skip-devops; fi
   setup_devops_user
   if [[ $sel_wheel -eq 1 ]]; then setup_wheel_user; fi
 
@@ -786,6 +791,7 @@ _interactive_install_one() {
         collect_lnmp_stack_images
         if has_service "mysql"; then collect_mysql_password; fi
         if has_service "postgres"; then collect_postgres_password; fi
+        if has_service "redis"; then collect_redis_password; fi
         if has_service "php" || has_service "caddy" || has_service "acme"; then
           collect_acme_email
         fi
@@ -803,7 +809,7 @@ _interactive_install_one() {
           LNMP_SERVICES="${LNMP_SERVICES},php"; install_lnmp "php" ;;
       2)  collect_mysql_image; collect_mysql_password; LNMP_SERVICES="${LNMP_SERVICES},mysql"; install_lnmp "mysql" ;;
       3)  collect_postgres_image; collect_postgres_password; LNMP_SERVICES="${LNMP_SERVICES},postgres"; install_lnmp "postgres" ;;
-      4)  collect_redis_image; LNMP_SERVICES="${LNMP_SERVICES},redis"; install_lnmp "redis" ;;
+      4)  collect_redis_image; collect_redis_password; LNMP_SERVICES="${LNMP_SERVICES},redis"; install_lnmp "redis" ;;
       5)  collect_caddy_image; collect_acme_email; LNMP_SERVICES="${LNMP_SERVICES},caddy"; install_lnmp "caddy" ;;
       6)  collect_acme_image; collect_acme_email; collect_acme_ssl_dns_default; LNMP_SERVICES="${LNMP_SERVICES},acme"; install_lnmp "acme" ;;
       7)  collect_phpmyadmin_image; collect_phpmyadmin_listen
@@ -872,7 +878,7 @@ _interactive_uninstall_one() {
       pm2)        _danger_msg="将卸载 PM2（保留 Node.js / fnm）" ;;
       node)       _danger_msg="将卸载 Node.js / fnm（若已装 PM2 会一并卸载）" ;;
       java)       _danger_msg="将删除 Spring 容器，并清掉宿主机上残留的 /opt/java、/opt/maven、/opt/gradle（不删除镜像，不删除站点代码）" ;;
-      ssh)        _danger_msg="将恢复 sshd 默认（root/22 端口）" ;;
+      ssh)        _danger_msg="将恢复首次加固前保存的 sshd 配置" ;;
       firewall)   _danger_msg="将停止并禁用 firewalld" ;;
       bbr)        _danger_msg="将关闭 BBR" ;;
       zsh)        _danger_msg="将卸载 Oh-My-Zsh" ;;

@@ -30,7 +30,13 @@ show_status() {
   _s=$(is_bbr_on && echo "已启用" || echo "未启用")
   printf "  %-20s %s\n" "BBR" "$_s"
 
-  _s=$(is_firewall_on && echo "运行中" || echo "未安装")
+  if is_firewall_on; then
+    _s="运行中"
+  elif command -v firewall-cmd &>/dev/null || systemctl list-unit-files firewalld.service &>/dev/null; then
+    _s="已安装但未运行"
+  else
+    _s="未安装"
+  fi
   printf "  %-20s %s\n" "Firewalld" "$_s"
 
   if is_docker_ok; then
@@ -47,11 +53,21 @@ show_status() {
       _s="已安装"
     fi
   else
-    _s="未安装"
+    if command -v docker &>/dev/null; then
+      _s="已安装但引擎未运行"
+    else
+      _s="未安装"
+    fi
   fi
   printf "  %-20s %s\n" "Docker" "$_s"
 
-  _s=$(is_zsh_ok && echo "已安装" || echo "未安装")
+  if is_zsh_ok; then
+    _s="已安装"
+  elif command -v zsh &>/dev/null; then
+    _s="zsh 已安装，Oh-My-Zsh 未安装"
+  else
+    _s="未安装"
+  fi
   printf "  %-20s %s\n" "Oh-My-Zsh" "$_s"
 
   _s=$(is_saferm_ok && echo "已安装" || echo "未安装")
@@ -81,8 +97,11 @@ show_status() {
   _s=$(is_cybersec_ok && echo "已加固" || echo "未配置")
   printf "  %-20s %s\n" "等保" "$_s"
 
-  printf "  %-20s %s\n" "SSH 端口" "${SSH_PORT:-22}"
-  printf "  %-20s %s\n" "SSH Root" "${ROOT_LOGIN:-未配置}"
+  local _ssh_port _ssh_root
+  _ssh_port="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}')"
+  _ssh_root="$(sshd -T 2>/dev/null | awk '/^permitrootlogin / {print $2; exit}')"
+  printf "  %-20s %s\n" "SSH 端口" "${_ssh_port:-${SSH_PORT:-22}}"
+  printf "  %-20s %s\n" "SSH Root" "${_ssh_root:-${ROOT_LOGIN:-未配置}}"
   printf "  %-20s %s\n" "Devops 用户" "${DEVOPS_USER:-未配置}"
   if [[ -n "${WHEEL_USER:-}" ]]; then printf "  %-20s %s\n" "Wheel 管理员" "$WHEEL_USER"; fi
 

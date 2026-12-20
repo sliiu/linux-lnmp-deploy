@@ -3,16 +3,20 @@
     "commitizen": "4.3.1",
     "cz-git": "1.11.0",
     "@commitlint/config-conventional": "20.5.0",
-    "@commitlint/cli": "19.8.0",
+    "@commitlint/cli": "20.5.0",
     "husky": "9.1.7"
   },
   "scripts": {
     "commit": "git cz",
-    "prepare": "husky .config/husky"
+    "prepare": "husky .config/husky",
+    "check:docs": "bash scripts/check-docs-consistency.sh",
+    "check:shell": "bash scripts/check-shell.sh",
+    "check:helpers": "bash tests/test-helpers.sh && bash tests/test-webhook-match.sh"
   },
   "config": {
     "commitizen": {
-      "path": "node_modules/cz-git"
+      "path": "node_modules/cz-git",
+      "czConfig": ".config/.czrc"
     }
   }
 }

@@ -1,5 +1,28 @@
 # shellcheck shell=bash
 
+_install_lnmp_docker_helper() {
+  local sudo_tmp
+  if [[ "$(id -u)" -eq 0 ]]; then
+    mkdir -p /usr/local/libexec
+    if [[ -f "${SCRIPT_DIR}/scripts/lnmp-docker" ]]; then
+      install -m 755 "${SCRIPT_DIR}/scripts/lnmp-docker" /usr/local/libexec/lnmp-docker
+    elif [[ ! -x /usr/local/libexec/lnmp-docker ]]; then
+      die "缺少 ${SCRIPT_DIR}/scripts/lnmp-docker"
+    fi
+    sudo_tmp="$(mktemp)"
+    printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER}" > "$sudo_tmp"
+    chmod 440 "$sudo_tmp"
+    command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; die "缺少 visudo，拒绝写入 docker 助手 sudoers"; }
+    if ! visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
+      rm -f "$sudo_tmp"
+      die "写入 docker 助手 sudoers 失败"
+    fi
+    mv "$sudo_tmp" /etc/sudoers.d/lnmp-docker
+    chmod 440 /etc/sudoers.d/lnmp-docker
+  fi
+  [[ -x /usr/local/libexec/lnmp-docker ]] || die "缺少 /usr/local/libexec/lnmp-docker"
+}
+
 # printf -v 写入命名变量，避免 stdout 被 tee 记入日志（兼容 bash 3.2）
 prompt_secret_into() {
   local msg="$1" _var="$2" val=""
@@ -14,15 +37,16 @@ env_set() {
   [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "env_set: 非法 key: ${key}"
   # val 含换行 dotenv 解析不一致；显式拒绝
   [[ "$val" == *$'\n'* ]] && die "env_set: ${key} 值含换行符，不支持"
-  local escaped_val
-  escaped_val=$(printf '%s' "$val" | sed 's/[\\&|]/\\&/g')
+  local quoted escaped_val
+  quoted="\"$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+  escaped_val=$(printf '%s' "$quoted" | sed 's/[\\&|]/\\&/g')
   # 支持 KEY=value、KEY = value、# KEY=value；漏改会导致旧行仍被 dotenv 读入（如 DB_DATABASE = mysql）
   if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$envfile" 2>/dev/null; then
     sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${escaped_val}|" "$envfile"
   elif grep -qE "^[[:space:]]*#+[[:space:]]*${key}[[:space:]]*=" "$envfile" 2>/dev/null; then
     sed -i -E "s|^[[:space:]]*#+[[:space:]]*${key}[[:space:]]*=.*|${key}=${escaped_val}|" "$envfile"
   else
-    echo "${key}=${val}" >> "$envfile"
+    printf '%s=%s\n' "$key" "$quoted" >> "$envfile"
   fi
 }
 
@@ -107,8 +131,9 @@ _laravel_min_for_site() {
 _php_ver_resolved_for_site() {
   local v; v="$(_php_ver_for_site "$1")"
   if [[ -z "$v" ]]; then
-    [[ -f "$CONF_FILE" ]] && source "$CONF_FILE" 2>/dev/null || true
-    v="${PHP_VERSION:-8.3}"
+    v="${PHP_VERSION:-}"
+    [[ -n "$v" ]] || v="$(_conf_get "${CONF_FILE:-/etc/lnmp-env.conf}" PHP_VERSION 2>/dev/null || true)"
+    v="${v:-8.3}"
   fi
   printf '%s' "$v"
 }
@@ -193,15 +218,24 @@ horizon_supervisor_conf_path() {
   return 1
 }
 
-horizon_supervisor_conf_write_path() {
-  local domain="$1"
-  if [[ -d /etc/supervisord.d ]]; then
-    echo "/etc/supervisord.d/${domain}-horizon.ini"
-  elif [[ -d /etc/supervisor/conf.d ]]; then
-    echo "/etc/supervisor/conf.d/${domain}-horizon.conf"
+_horizon_supervisor_conf_dir() {
+  if [[ -f /etc/supervisor/supervisord.conf || -d /etc/supervisor/conf.d ]] && [[ ! -f /etc/supervisord.conf ]]; then
+    printf '%s' /etc/supervisor/conf.d
+  elif [[ -f /etc/supervisord.conf || -d /etc/supervisord.d ]]; then
+    printf '%s' /etc/supervisord.d
   else
-    mkdir -p /etc/supervisor/conf.d
-    echo "/etc/supervisor/conf.d/${domain}-horizon.conf"
+    printf '%s' /etc/supervisor/conf.d
+  fi
+}
+
+horizon_supervisor_conf_write_path() {
+  local domain="$1" dir
+  dir="$(_horizon_supervisor_conf_dir)"
+  mkdir -p "$dir"
+  if [[ "$dir" = /etc/supervisord.d ]]; then
+    echo "${dir}/${domain}-horizon.ini"
+  else
+    echo "${dir}/${domain}-horizon.conf"
   fi
 }
 
@@ -211,7 +245,7 @@ docker_php_artisan() {
   shift
   local cname; cname="$(_php_container_for_site "$domain")"
   docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${domain}" "$cname" \
-    php artisan "$@"
+    /bin/sh -c 'umask 0002; exec php artisan "$@"' artisan "$@"
 }
 
 ensure_composer_in_lnmp_php() {
@@ -242,6 +276,9 @@ ensure_composer_in_lnmp_php() {
       echo "容器内没有 curl 或 wget，无法下载 Composer 安装器" >&2
       exit 1
     fi
+    expected="$(php -r "echo hash_file('sha384', '$inst');")"
+    actual="$(curl -fsSL https://getcomposer.org/installer.sig 2>/dev/null || wget -qO- https://getcomposer.org/installer.sig)"
+    [ -n "$actual" ] && [ "$expected" = "$actual" ] || { echo "Composer 安装器签名校验失败" >&2; exit 1; }
     php "$inst" --install-dir=/usr/local/bin --filename=composer --"${_COMPOSER_MAJOR}"
     rm -f "$inst"
   ' || die "${cname} 内安装 Composer 失败"
@@ -259,21 +296,52 @@ ensure_lnmp_php_laravel_extensions() {
   local _req='foreach (["bcmath","pcntl","gd","zip","pdo_mysql","redis"] as $e) { if (!extension_loaded($e)) exit(1); } exit(0);'
   [[ $need_pgsql -eq 1 ]] && _req='foreach (["bcmath","pcntl","gd","zip","pdo_pgsql","redis"] as $e) { if (!extension_loaded($e)) exit(1); } exit(0);'
   if docker exec "$cname" php -r "$_req" 2>/dev/null; then
+    if _php_ext_restart_satisfied "$cname"; then
+      return 0
+    fi
+    local _other_pending=0 _d_pending
+    if declare -F _list_deployed_domains >/dev/null 2>&1; then
+      while IFS= read -r _d_pending; do
+        [[ -n "$_d_pending" && "$_d_pending" != "${DOMAIN:-}" ]] && _other_pending=1 && break
+      done < <(_list_deployed_domains)
+    fi
+    if [[ $_other_pending -eq 1 ]]; then
+      die "PHP 扩展已安装但 ${cname} 尚未重启，Web 进程仍未加载。请在维护窗口执行: docker restart ${cname}"
+    fi
+    docker restart "$cname"
+    wait_container_running "$cname" 45
+    _php_ext_clear_restart_needed "$cname"
+    docker exec "$cname" php -r "$_req" 2>/dev/null \
+      || die "Laravel 所需扩展仍未齐全，请检查 ${cname}"
     return 0
   fi
   local _ipe="bcmath pcntl gd zip redis"
   [[ $need_pgsql -eq 1 ]] && _ipe+=" pdo_pgsql" || _ipe+=" pdo_mysql"
   info "安装 Laravel 所需 PHP 扩展（${cname}）..."
   _php_container_os_mirror "$cname"
-  _php_apt_clear "$cname"
-  local _e
+  _php_apt_clear "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
+  local _e _installed=0
   for _e in ${_ipe}; do
     _php_ext_loaded "$cname" "$_e" && continue
-    _php_apt_wait "$cname"
+    _php_apt_wait "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
     docker exec -u root -e IPE_PROCESSOR_COUNT=1 -e MAKEFLAGS=-j1 "$cname" install-php-extensions "${_e}" \
       || die "PHP 扩展安装失败（${_e} / ${cname}）"
+    _installed=1
   done
-  docker restart "$cname"
+  if [[ $_installed -eq 1 ]]; then
+    local _other=0 _d
+    if declare -F _list_deployed_domains >/dev/null 2>&1; then
+      while IFS= read -r _d; do
+        [[ -n "$_d" && "$_d" != "${DOMAIN:-}" ]] && _other=1 && break
+      done < <(_list_deployed_domains)
+    fi
+    if [[ $_other -eq 1 ]]; then
+      _php_ext_mark_restart_needed "$cname"
+      die "共享 PHP 容器 ${cname} 已安装缺失扩展，但未重启以免中断其他站点。请在维护窗口执行: docker restart ${cname}"
+    fi
+    docker restart "$cname"
+    _php_ext_clear_restart_needed "$cname"
+  fi
   wait_container_running "$cname" 45
   docker exec "$cname" php -r "$_req" 2>/dev/null \
     || die "Laravel 所需扩展仍未齐全，请检查 ${cname}"
@@ -369,6 +437,28 @@ normalize_nginx_cache_dir() {
   chmod -R 755 "${DATA_DIR}/nginx/cache" 2>/dev/null || true
 }
 
+_laravel_ensure_shared_php_group() {
+  local gid="${PHP_C_GID:-33}" gname
+  if ! getent group "$gid" >/dev/null 2>&1; then
+    groupadd -g "$gid" lnmp-php 2>/dev/null || true
+  fi
+  gname="$(getent group "$gid" | cut -d: -f1 || true)"
+  [[ -n "$gname" ]] || return 0
+  if id "${DEVOPS_USER}" >/dev/null 2>&1; then
+    usermod -aG "$gname" "${DEVOPS_USER}" 2>/dev/null || true
+  fi
+}
+
+# 无 setfacl：storage 由 devops 拥有，组为 PHP gid，目录 setgid，避免 777
+_laravel_storage_group_write() {
+  local base="$1"
+  _laravel_ensure_shared_php_group
+  mkdir -p "${base}/storage" "${base}/bootstrap/cache"
+  chown -R "${DEVOPS_USER}:${PHP_C_GID}" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+  find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2775 {} + 2>/dev/null || true
+  find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 664 {} + 2>/dev/null || true
+}
+
 # FrankenPHP/Caddy 为 PHP_C_UID:PHP_C_GID（33:33）；storage/bootstrap/cache 需可写
 fix_laravel_readable_for_web() {
   local base="$1"
@@ -384,20 +474,51 @@ fix_laravel_readable_for_web() {
     setfacl -dR -m "u:${PHP_C_UID}:rX"   "${base}" 2>/dev/null || true
     setfacl -R  -m "u:${NGINX_C_UID}:rX" "${base}" 2>/dev/null || true
     setfacl -dR -m "u:${NGINX_C_UID}:rX" "${base}" 2>/dev/null || true
-    [[ -f "$envf" ]] && { setfacl -b "$envf" 2>/dev/null || true; chmod 640 "$envf" 2>/dev/null || true; }
+    if [[ -f "$envf" ]]; then
+      setfacl -b "$envf" 2>/dev/null || true
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "$envf" 2>/dev/null || true
+      chmod 640 "$envf" 2>/dev/null || true
+      setfacl -m "u:${PHP_C_UID}:r" "$envf" 2>/dev/null || true
+    fi
+    if [[ -f "${base}/bootstrap/cache/config.php" ]]; then
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+      chmod 640 "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+      setfacl -m "u:${PHP_C_UID}:r" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+    fi
     if [[ -d "${base}/storage" ]]; then
-      chmod -R 775 "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
       chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+      find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
+      find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
       setfacl -R  -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
       setfacl -dR -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
     fi
+    if [[ -f "${base}/bootstrap/cache/config.php" ]]; then
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+      chmod 640 "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+      setfacl -m "u:${PHP_C_UID}:r" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+    fi
   else
-    # 无 setfacl：让 PHP-FPM(82) 直接以属主身份读写，避免使用 chmod 777
-    chmod -R a+rX "${base}" 2>/dev/null || true
-    [[ -f "$envf" ]] && chmod 640 "$envf" 2>/dev/null || true
+    # 无 setfacl：代码对 web uid 可读，密钥文件保持 640，storage 组为 PHP gid
+    find "$base" \( -path "${base}/.git" -o -path "${base}/storage" -o -path "${base}/bootstrap/cache" \) -prune -o -type d -exec chmod 755 {} + 2>/dev/null || true
+    find "$base" \( -path "${base}/.git" -o -path "${base}/storage" -o -path "${base}/bootstrap/cache" -o -name .env \) -prune -o -type f -exec chmod 644 {} + 2>/dev/null || true
+    if [[ -f "$envf" ]]; then
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "$envf" 2>/dev/null || true
+      chmod 640 "$envf" 2>/dev/null || true
+    fi
+    if [[ -d "${base}/bootstrap/cache/config.php" || -f "${base}/bootstrap/cache/config.php" ]]; then
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+      chmod 640 "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+    fi
     if [[ -d "${base}/storage" ]]; then
-      chown -R "${PHP_C_UID}:${PHP_C_GID}" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
-      chmod -R 775 "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+      _laravel_storage_group_write "$base"
+    fi
+    if [[ -f "${base}/bootstrap/cache/config.php" ]]; then
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+      chmod 640 "${base}/bootstrap/cache/config.php" 2>/dev/null || true
+    fi
+    if [[ -f "${base}/.env" ]]; then
+      chown "${DEVOPS_USER}:${PHP_C_GID}" "${base}/.env" 2>/dev/null || true
+      chmod 640 "${base}/.env" 2>/dev/null || true
     fi
   fi
   ok "  fix_laravel_readable_for_web 已执行"
@@ -426,6 +547,7 @@ fix_site_readable_for_nginx() {
 
   local docroot="$base"
   if [[ -n "$fe_sub" ]]; then
+    _validate_rel_subdir "$fe_sub" || die "无效前端子目录: ${fe_sub}"
     docroot="${base}/${fe_sub}"
   fi
   [[ -d "$docroot" ]] || { info "  [跳过] 前端文档根不存在: ${docroot}"; return 0; }

@@ -3,16 +3,19 @@
 cmd_remove() {
   prompt_pick_domain "选择要移除的站点"
   [[ -n "$DOMAIN" ]] || { menu_fail "域名不能为空" || return 0; }
+  require_domain "$DOMAIN"
 
   echo ""
   hr; info "移除站点: ${DOMAIN}"; echo ""
 
-  [[ "${YES:-0}" -eq 0 ]] && ! confirm "确认删除 ${DOMAIN}？所有配置和数据将被移除" "n" && { info "已取消"; return; }
+  [[ "${YES:-0}" -eq 0 ]] && ! confirm "确认移除 ${DOMAIN} 的站点配置？数据库和代码目录会另行确认" "n" && { info "已取消"; return; }
 
   stop_spring_site "$DOMAIN"
+  stop_pm2_site "$DOMAIN"
   rm -f "${NGINX_CONF}/${DOMAIN}.sse-prefixes" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.php-version" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.site-type" 2>/dev/null || true
+  rm -f "${NGINX_CONF}/${DOMAIN}.git-branch" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.pm2-port" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.pm2-cmd" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.spring-port" 2>/dev/null || true
@@ -23,7 +26,6 @@ cmd_remove() {
   rm -f "${NGINX_CONF}/${DOMAIN}.spring-env" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.proxy-pass" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.webhook" 2>/dev/null || true
-  stop_pm2_site "$DOMAIN"
   rm -f "$(site_caddy_file "$DOMAIN")" "$(site_security_file "$DOMAIN")" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.conf" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.tls-mode" 2>/dev/null || true
@@ -36,13 +38,12 @@ cmd_remove() {
   fi
 
   local existing _cron_log _art filtered
-  existing=$(crontab -u "${DEVOPS_USER}" -l 2>/dev/null || true)
+  existing=$(_devops_crontab -l 2>/dev/null || true)
   _cron_log="${WWW_ROOT}/${DOMAIN}/storage/logs/cron.log"
   _art="${CONTAINER_WWW}/${DOMAIN}/artisan"
-  if echo "$existing" | grep -qF "${_cron_log}" || echo "$existing" | grep -qF "${_art}"; then
-    filtered=$(printf '%s\n' "$existing" | grep -vF "${_cron_log}" || true)
-    filtered=$(printf '%s\n' "$filtered" | grep -vF "${_art}" || true)
-    { printf '%s\n' "$filtered" | grep -v '^$' || true; } | crontab -u "${DEVOPS_USER}" -
+  if _cron_text_has_site "$existing" "$DOMAIN" "$_cron_log" "$_art"; then
+    filtered="$(_cron_text_without_site "$existing" "$DOMAIN" "$_cron_log" "$_art")"
+    { printf '%s\n' "$filtered" | grep -v '^$' || true; } | _devops_crontab -
     ok "Crontab 已清理"
   fi
 
@@ -63,6 +64,10 @@ cmd_remove() {
     ok "Horizon 配置已删除"
   fi
 
+  if [[ "${DROP_DB:-0}" = "1" || "${YES:-0}" -eq 1 ]] || confirm "同时删除该站点数据库？" "n"; then
+    drop_site_database "$DOMAIN"
+  fi
+
   if [[ -d "${WWW_ROOT}/${DOMAIN}" ]]; then
     if [[ "${YES:-0}" -eq 1 ]] || confirm "删除代码目录 ${WWW_ROOT}/${DOMAIN}？" "n"; then
       rm -rf "${WWW_ROOT}/${DOMAIN}"
@@ -70,6 +75,23 @@ cmd_remove() {
     else
       info "保留代码目录"
     fi
+  fi
+
+  if [[ -d "${DATA_DIR}/webhook/${DOMAIN}" ]]; then
+    rm -rf "${DATA_DIR}/webhook/${DOMAIN}"
+    ok "Webhook 目录已删除"
+  fi
+  if [[ -d "${DATA_DIR}/deploy-history/${DOMAIN}" ]]; then
+    rm -rf "${DATA_DIR}/deploy-history/${DOMAIN}"
+    ok "Webhook 历史已删除"
+  fi
+  if [[ -d "${DATA_DIR}/logs/${DOMAIN}" ]]; then
+    rm -rf "${DATA_DIR}/logs/${DOMAIN}"
+    ok "部署日志已删除"
+  fi
+  if [[ -d "${DATA_DIR}/backups/${DOMAIN}" ]]; then
+    rm -rf "${DATA_DIR}/backups/${DOMAIN}"
+    ok "站点备份已删除"
   fi
 
   echo ""

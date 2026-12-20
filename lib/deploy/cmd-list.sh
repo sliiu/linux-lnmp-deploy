@@ -17,19 +17,18 @@ _status_http_code() {
     path="/"; [[ "$site_type" = "laravel" ]] && path="/up"
   fi
   if [[ "$use_https" = 1 ]]; then
-    raw=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 25 \
+    raw=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time "${_STATUS_HTTP_MAX:-25}" \
       --resolve "${host}:443:127.0.0.1" \
       "https://${host}${path}" 2>/dev/null) || raw=""
     _status_http_code_normalize "${raw:-000}"
   else
-    raw=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 25 \
+    raw=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time "${_STATUS_HTTP_MAX:-25}" \
       --resolve "${host}:80:127.0.0.1" \
       "http://${host}${path}" 2>/dev/null) || raw=""
     _status_http_code_normalize "${raw:-000}"
   fi
 }
 
-# Laravel 且 HTTPS 异常时：本站 Nginx error + 宿主机 fpm-slow.log 尾部
 _status_laravel_fpm_tail_hints() {
   local dom="$1" c
   echo ""
@@ -83,7 +82,7 @@ _status_tls_mode() {
   fi
 }
 
-_status_presented_notafter() {
+_status_presented_pem() {
   local dom="$1" pem
   if command -v timeout &>/dev/null; then
     pem="$(timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$dom" </dev/null 2>/dev/null \
@@ -93,7 +92,38 @@ _status_presented_notafter() {
       | awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}')"
   fi
   [[ -n "$pem" ]] || return 1
+  printf '%s\n' "$pem"
+}
+
+_status_presented_notafter() {
+  local pem
+  pem="$(_status_presented_pem "$1")" || return 1
   printf '%s\n' "$pem" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//'
+}
+
+_list_ssl_label() {
+  local name="$1" mode cert pem subj
+  mode="$(_status_tls_mode "$name")"
+  if [[ "$mode" = "auto" ]] && command -v openssl >/dev/null 2>&1; then
+    pem="$(_status_presented_pem "$name" || true)"
+    if [[ -n "$pem" ]]; then
+      subj="$(printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null || true)"
+      if [[ -n "$subj" && "$subj" != *[Pp]laceholder* ]]; then
+        printf '有'
+        return 0
+      fi
+    fi
+  fi
+  cert="${SSL_DIR}/${name}/fullchain.cer"
+  if [[ -f "$cert" ]]; then
+    if openssl x509 -in "$cert" -noout -subject 2>/dev/null | grep -q 'CN *= *placeholder'; then
+      printf '占位'
+    else
+      printf '有'
+    fi
+    return 0
+  fi
+  printf '无'
 }
 
 _status_report_notafter() {
@@ -138,6 +168,12 @@ cmd_status() {
     fi
   fi
   [[ "${STATUS_ALL:-0}" -ne 1 && -z "$DOMAIN" ]] && STATUS_ALL=1
+  [[ "${STATUS_ALL:-0}" -eq 1 || -z "${DOMAIN:-}" ]] || require_domain "$DOMAIN"
+  if [[ "${STATUS_ALL:-0}" -eq 1 ]]; then
+    _STATUS_HTTP_MAX=8
+  else
+    _STATUS_HTTP_MAX=25
+  fi
 
   echo ""
   hr; info "运行环境（Docker）"; echo ""
@@ -175,6 +211,21 @@ cmd_status() {
     [[ ${#_domains[@]} -eq 0 ]] && { menu_fail "未发现站点配置" || return 0; }
   else
     _domains=("$DOMAIN")
+  fi
+
+  local _status_probe_dir=""
+  if [[ "${STATUS_ALL:-0}" -eq 1 ]]; then
+    local _pd _pp _st
+    _status_probe_dir="$(mktemp -d)"
+    for _pd in "${_domains[@]}"; do
+      _st="$(_site_type_for_domain "$_pd")"
+      _pp="$(_status_probe_path_for_site "$_pd" "$_st")"
+      (
+        printf '%s' "$(_status_http_code "$_pd" 0 "$_st" "$_pp")" > "${_status_probe_dir}/${_pd}.http"
+        printf '%s' "$(_status_http_code "$_pd" 1 "$_st" "$_pp")" > "${_status_probe_dir}/${_pd}.https"
+      ) &
+    done
+    wait
   fi
 
   local dom
@@ -276,11 +327,21 @@ cmd_status() {
 
     local _probe_path
     _probe_path="$(_status_probe_path_for_site "$dom" "$site_type")"
-    code_http=$(_status_http_code "$dom" 0 "$site_type" "$_probe_path")
-    code_https=$(_status_http_code "$dom" 1 "$site_type" "$_probe_path")
+    if [[ "${STATUS_ALL:-0}" -eq 1 && -n "${_status_probe_dir}" && -f "${_status_probe_dir}/${dom}.http" ]]; then
+      code_http="$(cat "${_status_probe_dir}/${dom}.http")"
+      code_https="$(cat "${_status_probe_dir}/${dom}.https")"
+    else
+      code_http=$(_status_http_code "$dom" 0 "$site_type" "$_probe_path")
+      code_https=$(_status_http_code "$dom" 1 "$site_type" "$_probe_path")
+    fi
     info "本机探测（127.0.0.1 + --resolve，路径: ${_probe_path}） HTTP=${code_http}  HTTPS=${code_https}"
     [[ "$code_http" =~ ^(301|302|307|308|200)$ ]] || [[ "$code_http" = "000" ]] || warn "HTTP 状态非预期（常见为 301 跳转 HTTPS）"
-    [[ "$code_https" =~ ^(200|301|302|304|403|404|500|502|503)$ ]] || warn "HTTPS 状态: ${code_https}"
+    if [[ "$code_https" =~ ^(200|301|302|304)$ ]]; then
+      :
+    else
+      warn "HTTPS 状态异常: ${code_https}"
+      status_exit_code=1
+    fi
 
     if [[ "${STATUS_ALL:-0}" -ne 1 ]] && [[ "$site_type" = "laravel" ]] \
       && { [[ "$code_https" = "000" ]] || [[ "$code_https" = "502" ]] || [[ "$code_https" = "504" ]]; }; then
@@ -314,14 +375,17 @@ cmd_status() {
       fi
     fi
 
-    echo ""
-    info "$(_web_container) 最近日志:"
-    docker logs --tail 25 "$(_web_container)" 2>&1 | sed 's/^/  /' || warn "无法读取容器日志"
+    if [[ "${STATUS_ALL:-0}" -ne 1 ]]; then
+      echo ""
+      info "$(_web_container) 最近日志:"
+      docker logs --tail 25 "$(_web_container)" 2>&1 | sed 's/^/  /' || warn "无法读取容器日志"
+    fi
 
     if [[ "${STATUS_ALL:-0}" -ne 1 ]]; then
       _status_print_hints "$dom" "$code_http" "$code_https" "$site_type" "$fe_sub"
     fi
   done
+  [[ -n "${_status_probe_dir}" ]] && rm -rf "$_status_probe_dir"
 
   if [[ "${STATUS_ALL:-0}" -eq 1 ]]; then
     echo ""
@@ -347,6 +411,8 @@ cmd_list() {
   hr; info "已部署站点"; hr; echo ""
 
   local found=0 name
+  local _cr_all
+  _cr_all=$(_devops_crontab -l 2>/dev/null || true)
   while IFS= read -r name; do
     [[ -z "$name" ]] && continue
     found=1
@@ -363,13 +429,11 @@ cmd_list() {
       status="已部署"
     fi
 
-    local ssl="无"
-    [[ -f "${SSL_DIR}/${name}/fullchain.cer" ]] && ssl="有"
+    local ssl
+    ssl="$(_list_ssl_label "$name")"
 
-    local cron="无" _cr_out
-    _cr_out=$(crontab -u "${DEVOPS_USER}" -l 2>/dev/null || true)
-    if echo "$_cr_out" | grep -qF "${WWW_ROOT}/${name}/storage/logs/cron.log" \
-      || echo "$_cr_out" | grep -qF "${CONTAINER_WWW}/${name}/artisan"; then
+    local cron="无"
+    if _cron_text_has_site "$_cr_all" "$name" "${WWW_ROOT}/${name}/storage/logs/cron.log" "${CONTAINER_WWW}/${name}/artisan"; then
       cron="有"
     fi
 

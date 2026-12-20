@@ -3,6 +3,7 @@
 cmd_ssl() {
   prompt_pick_domain "选择要签发/续期的站点"
   [[ -n "$DOMAIN" ]] || { menu_fail "域名不能为空" || return 0; }
+  require_domain "$DOMAIN"
 
   local site_dir="${WWW_ROOT}/${DOMAIN}"
   [[ -d "$site_dir" ]] || { menu_fail "站点 ${DOMAIN} 不存在" || return 0; }
@@ -49,20 +50,20 @@ usage() {
 
 选项:
   --domain=域名         站点域名
-  --sse-prefixes=列表   Laravel SSE：写入 ${NGINX_CONF}/<域名>.sse-prefixes（update 只展示当前规则，改用本参数）。路径可含 {id} 自动生成正则；或 wave、~^/… 等。留空=删站点文件用全局
+  --sse-prefixes=列表   Laravel SSE：写入 ${NGINX_CONF}/<域名>.sse-prefixes，生成 Caddy 时对匹配路径关闭压缩并立即 flush（update 只展示当前规则，改用本参数）。路径可含 {id} 自动生成正则；或 wave、~^/… 等。留空=删站点文件用全局
   环境变量 LARAVEL_SSE_PREFIXES  无 per-site 文件时的默认（空格/逗号分隔，规则同上）[默认: wave]
   --git=地址            Git 仓库地址（留空或省略=跳过 clone/pull）
   --git-branch=名称     clone/pull 使用的分支或标签（留空=默认分支；无 --git 时忽略）
   --git-ref=名称        update 时 checkout 指定 tag/commit（不 pull）
   --webhook=release|tag  add/update 启用或恢复 webhook（静态=release，Laravel=tag）
   --webhook-only        与 update --webhook 联用：仅写 webhook 配置，不 pull/composer
-  --webhook-bind=地址   setup：bind 模式监听地址 [0.0.0.0]
+  --webhook-bind=地址   setup：bind 模式监听地址 [127.0.0.1]
   --webhook-port=端口     setup：监听端口 [9080]
   --webhook-path=路径     setup：路径 [/hooks]
-  --webhook-proxy-domain= setup：Nginx 反代域名（mode=nginx，本机仍 127.0.0.1）
-  --webhook-public-mode=  setup：nginx | bind | local
+  --webhook-proxy-domain= setup：Caddy 反代域名（mode=nginx，本机仍走网关地址）
+  --webhook-public-mode=  setup：nginx | bind | local（nginx 表示 Caddy 反代）
   --webhook-notify-url=   setup：异常通知 URL（企业微信/钉钉机器人，- 清除）
-  --webhook-release-name=  release 模式：匹配的 Release 名称或 tag
+  --webhook-release-name=  release 模式：匹配 CI 的 release / app / tag
   --webhook-secret=     webhook 密钥（留空则交互输入，更新时保留原值）
   --webhook-github-token=  release 模式：站点 GitHub Token（私有仓下载）
   --webhook-gitee-token=   release 模式：站点 Gitee Token（私有仓下载）
@@ -91,7 +92,7 @@ usage() {
   --db-connection=      DB_CONNECTION：mysql | pgsql [自动检测 lnmp-mysql / lnmp-postgres]
   --db-host=            DB_HOST [mysql 或 postgres]
   --db-port=            DB_PORT [3306 / 5432]
-  --db-user=            DB_USERNAME [root / postgres]
+  --db-user=            DB_USERNAME [默认按库名生成站点用户，不能是 root/postgres]
   --db-name=            DB_DATABASE
   --db-password=        DB_PASSWORD
   --create-db=y|n       自动建库 [y]
@@ -111,7 +112,7 @@ usage() {
   --force-ssl           强制重新签发证书
   --ssl-staging         使用 LE 测试 CA（规避正式限流/调试，浏览器不信任）
   --yes                 跳过确认（remove 时）
-  --all                 status：检查 conf.d 中全部站点（简略；详单用 --domain）
+  --all                 status：检查 caddy/sites 中全部站点（简略；详单用 --domain）
 
 示例:
   $0 add --domain=api.example.com --git=git@gitee.com:user/repo.git --git-branch=develop --need-db=y --db-name=app --db-password=secret
@@ -131,7 +132,7 @@ usage() {
   $0 add --domain=test.example.com --git=... --ssl-staging   # 测试证书
   $0 add --domain=x.com --git=... --dns=dns_ali --ali-key=AK --ali-secret=SK
   $0 add --domain=x.com --git=   # 或省略 --git，配合事先放入 ${DATA_DIR:-/data/docker-lnmp}/www/x.com
-  $0 add --domain=legacy.com --git=... --php-version=7.4   # 该站使用 lnmp-php74
+  $0 add --domain=legacy.com --git=... --php-version=8.3   # 该站使用 lnmp-php83
   $0 add --domain=api.example.com --type=pm2 --git=git@github.com:org/node-api.git --pm2-port=3000
   $0 add --domain=api.example.com --type=spring --git=git@github.com:org/demo.git --spring-port=8080
   $0 add --domain=api.example.com --type=spring --git=... --spring-build=n --spring-jar=app.jar --spring-profiles=prod

@@ -81,6 +81,29 @@ _pm2_ecosystem_app_name() {
   return 1
 }
 
+# 无 ecosystem 名字时的回退名：点号编码为 _dot_，保证按域名唯一。
+_pm2_fallback_app_name() {
+  printf 'lnmp-%s' "${1//./_dot_}"
+}
+
+_pm2_legacy_fallback_app_name() {
+  printf 'lnmp-%s' "${1//./-}"
+}
+
+_pm2_drop_legacy_fallback() {
+  local domain="$1" app="$2" legacy cwd site_dir
+  legacy="$(_pm2_legacy_fallback_app_name "$domain")"
+  [[ "$legacy" != "$app" ]] || return 0
+  site_dir="${WWW_ROOT}/${domain}"
+  devops_bash_c "pm2 describe '${legacy}' &>/dev/null" || return 0
+  cwd="$(_pm2_process_cwd "$legacy" 2>/dev/null || true)"
+  cwd="${cwd%/}"
+  if [[ "$cwd" = "$site_dir" ]]; then
+    info "删除旧 PM2 回退进程名 ${legacy}"
+    devops_bash_c "pm2 delete '${legacy}'" 2>/dev/null || true
+  fi
+}
+
 pm2_app_name() {
   local domain="$1" eco
   eco="$(_pm2_ecosystem_app_name "$domain" 2>/dev/null || true)"
@@ -88,7 +111,59 @@ pm2_app_name() {
     printf '%s' "$eco"
     return 0
   fi
-  printf 'lnmp-%s' "${domain//./-}"
+  _pm2_fallback_app_name "$domain"
+}
+
+_pm2_jlist() {
+  devops_bash_c "pm2 jlist 2>/dev/null" || echo "[]"
+}
+
+_pm2_process_cwd() {
+  local app_name="$1" jlist_output cwd=""
+  jlist_output="$(_pm2_jlist)"
+  [[ -z "$jlist_output" || "$jlist_output" = "[]" ]] && return 1
+  if command -v jq &>/dev/null; then
+    cwd="$(echo "$jlist_output" | jq -r --arg n "$app_name" '.[] | select(.name==$n) | .pm2_env.pm_cwd // .pm2_env.PWD // empty' 2>/dev/null | head -n1 || true)"
+  elif command -v python3 &>/dev/null; then
+    cwd="$(PM2_JLIST="$jlist_output" PM2_APP="$app_name" python3 -c '
+import json, os, sys
+try:
+    apps = json.loads(os.environ.get("PM2_JLIST") or "[]")
+    name = os.environ.get("PM2_APP") or ""
+    for app in apps:
+        if app.get("name") == name:
+            env = app.get("pm2_env") or {}
+            print(env.get("pm_cwd") or env.get("PWD") or "")
+            sys.exit(0)
+except Exception:
+    pass
+' 2>/dev/null || true)"
+  fi
+  [[ -n "$cwd" ]] || return 1
+  printf '%s' "$cwd"
+}
+
+_pm2_assert_name_available() {
+  local domain="$1" name="$2" f d other cwd site_dir
+  site_dir="${WWW_ROOT}/${domain}"
+  shopt -s nullglob
+  for f in "${NGINX_CONF}"/*.site-type; do
+    d="$(basename "$f" .site-type)"
+    [[ "$d" = "$domain" ]] && continue
+    [[ "$(_site_type_for_domain "$d")" = "pm2" ]] || continue
+    other="$(pm2_app_name "$d")"
+    if [[ "$other" = "$name" ]]; then
+      shopt -u nullglob
+      die "PM2 进程名 ${name} 已被站点 ${d} 使用，拒绝部署 ${domain}"
+    fi
+  done
+  shopt -u nullglob
+  if cwd="$(_pm2_process_cwd "$name")"; then
+    cwd="${cwd%/}"
+    if [[ "$cwd" != "$site_dir" && "$cwd" != "${site_dir}/" ]]; then
+      die "PM2 进程名 ${name} 已被其他目录占用（${cwd}），拒绝部署 ${domain}"
+    fi
+  fi
 }
 
 _ipv4_is_local() {
@@ -97,7 +172,7 @@ _ipv4_is_local() {
   ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$ip"
 }
 
-# Nginx 容器访问宿主机 PM2 进程用的网关 IP（必须是宿主机本地地址）
+# Web 容器访问宿主机 PM2 进程用的网关 IP（必须是宿主机本地地址）
 _docker_host_gateway() {
   local gw="" c
   c="$(_web_container)"
@@ -159,19 +234,30 @@ pm2_port_for_site() {
   printf '%s' "$p"
 }
 
+_pm2_cmd_ok() {
+  local c="${1:-}"
+  [[ -n "$c" ]] || return 1
+  [[ "$c" != *$'\n'* && "$c" != *$'\r'* ]] || return 1
+  [[ "$c" =~ ^[A-Za-z0-9._/@:+%=,\ -]+$ ]]
+}
+
 pm2_start_cmd_for_site() {
   local domain="$1"
   local site_dir="${WWW_ROOT}/${domain}" f cmd
   f="$(site_pm2_cmd_file "$domain")"
   if [[ -f "$f" ]]; then
     cmd="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    [[ -n "$cmd" ]] && { printf '%s' "$cmd"; return 0; }
+    if [[ -n "$cmd" ]]; then
+      _pm2_cmd_ok "$cmd" || die "无效 PM2 启动命令"
+      printf '%s' "$cmd"
+      return 0
+    fi
   fi
   if [[ -f "${site_dir}/ecosystem.config.cjs" ]]; then
     if _pm2_ecosystem_app_name "$domain" >/dev/null; then
       printf 'pm2 start ecosystem.config.cjs --env production'
     else
-      printf 'pm2 start ecosystem.config.cjs --env production --name %s' "$(pm2_app_name "$domain")"
+      printf 'pm2 start ecosystem.config.cjs --env production --name %s' "$(_pm2_fallback_app_name "$domain")"
     fi
     return 0
   fi
@@ -179,12 +265,12 @@ pm2_start_cmd_for_site() {
     if _pm2_ecosystem_app_name "$domain" >/dev/null; then
       printf 'pm2 start ecosystem.config.js --env production'
     else
-      printf 'pm2 start ecosystem.config.js --env production --name %s' "$(pm2_app_name "$domain")"
+      printf 'pm2 start ecosystem.config.js --env production --name %s' "$(_pm2_fallback_app_name "$domain")"
     fi
     return 0
   fi
   if [[ -f "${site_dir}/package.json" ]] && grep -q '"start"' "${site_dir}/package.json" 2>/dev/null; then
-    printf 'pm2 start npm --name %s -- start' "$(pm2_app_name "$domain")"
+    printf 'pm2 start npm --name %s -- start' "$(_pm2_fallback_app_name "$domain")"
     return 0
   fi
   return 1
@@ -215,6 +301,7 @@ apply_site_pm2_cmd_cli() {
     info "站点 ${domain} PM2 启动命令：清除 → 自动检测"
     return 0
   fi
+  _pm2_cmd_ok "$SITE_PM2_CMD" || die "无效 --pm2-cmd"
   printf '%s\n' "$SITE_PM2_CMD" > "$(site_pm2_cmd_file "$domain")"
   chmod 644 "$(site_pm2_cmd_file "$domain")" 2>/dev/null || true
   info "站点 ${domain} PM2 启动命令：${SITE_PM2_CMD}"
@@ -232,20 +319,52 @@ _pm2_run_as_devops() {
   rm -f "$tmp_out"
 }
 
+_pm2_systemd_enabled() {
+  local st
+  st="$(systemctl is-enabled "pm2-${DEVOPS_USER}.service" 2>/dev/null || true)"
+  [[ "$st" = "enabled" || "$st" = "enabled-runtime" ]]
+}
+
+_pm2_enable_systemd() {
+  local home line out unit="pm2-${DEVOPS_USER}.service"
+  _pm2_systemd_enabled && return 0
+  systemctl enable "$unit" 2>/dev/null || true
+  _pm2_systemd_enabled && return 0
+  home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
+  [[ -n "$home" ]] || return 1
+  out="$(devops_bash_c "pm2 startup systemd -u ${DEVOPS_USER} --hp ${home}" 2>&1 || true)"
+  line="$(printf '%s\n' "$out" | awk '/sudo env PATH=.*pm2 startup/ {sub(/^sudo /,""); print; exit}')"
+  if [[ -n "$line" ]]; then
+    eval "$line" >/dev/null 2>&1 || true
+  fi
+  systemctl enable "$unit" 2>/dev/null || true
+  _pm2_systemd_enabled
+}
+
 ensure_pm2_runtime() {
   [[ "${_PM2_RUNTIME_OK:-0}" = "1" ]] && return 0
-  local out node_v pm2_v systemd_status
+  local out node_v pm2_v
   out="$(devops_bash_c 'node -v && pm2 -v' 2>/dev/null || true)"
   node_v="$(printf '%s\n' "$out" | sed -n '1p')"
   pm2_v="$(printf '%s\n' "$out" | sed -n '2p')"
   [[ -n "$node_v" ]] || die "未找到 node（用户 ${DEVOPS_USER}）；请先执行 init.sh install node"
   [[ -n "$pm2_v" ]] || die "未找到 pm2（用户 ${DEVOPS_USER}）；请先执行 init.sh install pm2"
   ok "Node: ${node_v}  PM2: ${pm2_v}"
-  systemd_status="$(systemctl is-enabled "pm2-${DEVOPS_USER}.service" 2>/dev/null || echo "disabled")"
-  if [[ "$systemd_status" != "enabled" ]]; then
-    warn "PM2 systemd 开机自启未启用。重新配置: su - ${DEVOPS_USER} -c 'pm2 startup' && su - ${DEVOPS_USER} -c 'pm2 save'"
+  if ! _pm2_enable_systemd; then
+    die "PM2 systemd 单元 pm2-${DEVOPS_USER} 未启用。请执行: su - ${DEVOPS_USER} -c 'pm2 startup' && systemctl enable pm2-${DEVOPS_USER}"
   fi
+  ok "PM2 systemd 已启用: pm2-${DEVOPS_USER}"
   _PM2_RUNTIME_OK=1
+}
+
+_pm2_bind_host() {
+  _docker_host_gateway
+}
+
+_pm2_env_prefix() {
+  local port="$1" host
+  host="$(_pm2_bind_host)"
+  printf 'PORT=%s HOST=%s NODE_ENV=production' "$port" "$host"
 }
 
 _pm2_get_app_status() {
@@ -340,21 +459,24 @@ setup_pm2() {
 
   cmd="$(pm2_start_cmd_for_site "$domain")" || die "无法推断 PM2 启动命令；请提供 ecosystem.config.js 或 package.json scripts.start，或使用 --pm2-cmd"
   app="$(pm2_app_name "$domain")"
-  env_prefix="PORT=${port} HOST=0.0.0.0 NODE_ENV=production"
+  _pm2_assert_name_available "$domain" "$app"
+  env_prefix="$(_pm2_env_prefix "$port")"
 
   _pm2_install_deps "$domain"
   _pm2_run_build "$domain"
+  _pm2_drop_legacy_fallback "$domain" "$app"
 
   info "PM2 启动（端口 ${port}）..."
   if devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
     devops_bash_c "cd '${site_dir}' && ${env_prefix} pm2 reload '${app}' --update-env" \
       || devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}"
+    devops_bash_c "pm2 save" || die "PM2 save 失败"
     ok "PM2 已 reload: ${app}"
   else
     devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}" \
       || die "PM2 启动失败"
-    devops_bash_c "pm2 save" 2>/dev/null || true
-    ok "PM2 已启动: ${app}（监听 0.0.0.0:${port}）"
+    devops_bash_c "pm2 save" || die "PM2 save 失败"
+    ok "PM2 已启动: ${app}（监听 $(_pm2_bind_host):${port}）"
   fi
 }
 
@@ -366,16 +488,18 @@ reload_pm2_site() {
   port="$(pm2_port_for_site "$domain")"
   [[ -n "$port" ]] || die "缺少 ${NGINX_CONF}/${domain}.pm2-port"
   app="$(pm2_app_name "$domain")"
-  env_prefix="PORT=${port} HOST=0.0.0.0 NODE_ENV=production"
+  _pm2_assert_name_available "$domain" "$app"
+  env_prefix="$(_pm2_env_prefix "$port")"
 
   _pm2_install_deps "$domain"
   _pm2_run_build "$domain"
+  _pm2_drop_legacy_fallback "$domain" "$app"
 
   if devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
     info "PM2 reload ${app}..."
     devops_bash_c "cd '${site_dir}' && ${env_prefix} pm2 reload '${app}' --update-env" \
       || devops_bash_c "cd '${site_dir}' && ${env_prefix} $(pm2_start_cmd_for_site "$domain")"
-    devops_bash_c "pm2 save" 2>/dev/null || true
+    devops_bash_c "pm2 save" || die "PM2 save 失败"
     ok "PM2 已 reload"
   else
     warn "PM2 进程 ${app} 不存在，重新 setup..."
