@@ -352,6 +352,7 @@ reset_menu_deploy_state() {
 
 _parse_flag_needs_value() {
   case "$1" in
+    --*=*) return 1 ;;
     --yes|--all|--force-ssl|--ssl-staging|--webhook-no-incremental|--webhook-only) return 1 ;;
     --sse-prefixes|--php-version|--redis-password|--db-password|--pm2-port|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts) return 1 ;;
     --*) return 0 ;;

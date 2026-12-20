@@ -98,6 +98,15 @@ assert_fail "docker helper rejects volumes-from" \
 assert_fail "docker helper rejects api socket" \
   bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --use-api-socket eclipse-temurin:21.0.6_7-jre
 
+# shellcheck disable=SC1091
+. "${ROOT}/lib/deploy/cmd-add.sh"
+assert_fail "equals form already has a value" _parse_flag_needs_value "--webhook-public-mode=nginx"
+assert_fail "equals form domain already has a value" _parse_flag_needs_value "--domain=example.com"
+assert_fail "equals form proxy domain already has a value" _parse_flag_needs_value "--webhook-proxy-domain=hook.example.com"
+assert_ok "space form still needs a value" _parse_flag_needs_value "--webhook-public-mode"
+assert_ok "space form domain still needs a value" _parse_flag_needs_value "--domain"
+assert_fail "boolean flag needs no value" _parse_flag_needs_value "--yes"
+
 assert_ok "secret eq same" _secret_eq "abc" "abc"
 assert_fail "secret eq diff" _secret_eq "abc" "abd"
 assert_fail "secret eq length" _secret_eq "abc" "ab"
