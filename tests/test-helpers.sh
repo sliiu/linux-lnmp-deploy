@@ -107,6 +107,28 @@ assert_ok "space form still needs a value" _parse_flag_needs_value "--webhook-pu
 assert_ok "space form domain still needs a value" _parse_flag_needs_value "--domain"
 assert_fail "boolean flag needs no value" _parse_flag_needs_value "--yes"
 
+# webhook serve 以 devops 启动时，root 仓库会触发 git dubious ownership。
+# 旧实现最后一行 `[[ -n "$_lib_branch" ]] && ...` 在 set -e 下让函数返回 1，进程无日志退出。
+_lib_checkout_probe() {
+  local fakebin checkout rc=0
+  fakebin="$(mktemp -d)"
+  checkout="$(mktemp -d)"
+  mkdir -p "${checkout}/.git"
+  cat > "${fakebin}/git" <<'EOF'
+#!/bin/sh
+exit 128
+EOF
+  chmod +x "${fakebin}/git"
+  PATH="${fakebin}:${PATH}" SCRIPT_DIR="$checkout" bash -c '
+    set -euo pipefail
+    . "$1"
+    _lib_raw_base_from_checkout
+  ' bash "${ROOT}/lib/load.sh" || rc=$?
+  rm -rf "$fakebin" "$checkout"
+  return "$rc"
+}
+assert_ok "git failure does not abort lib raw base probe" _lib_checkout_probe
+
 assert_ok "secret eq same" _secret_eq "abc" "abc"
 assert_fail "secret eq diff" _secret_eq "abc" "abd"
 assert_fail "secret eq length" _secret_eq "abc" "ab"

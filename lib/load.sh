@@ -41,8 +41,15 @@ _lib_raw_base_from_checkout() {
   _LIB_RAW_BASE="${_LIB_RAW_BASE:-}"
   if [[ -z "$_LIB_RAW_BASE" && -d "${SCRIPT_DIR}/.git" ]]; then
     local _lib_branch
-    _lib_branch="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
-    [[ "$_lib_branch" = "HEAD" ]] && _lib_branch="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)"
-    [[ -n "$_lib_branch" ]] && _LIB_RAW_BASE="https://gitee.com/sliiu/alibaba-cloud-ecs-deployment/raw/${_lib_branch}"
+    # devops 读取 root 仓库前需要 safe.directory，否则 git 会因 dubious ownership 失败。
+    _lib_branch="$(git -c "safe.directory=${SCRIPT_DIR}" -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    if [[ "$_lib_branch" = "HEAD" ]]; then
+      _lib_branch="$(git -c "safe.directory=${SCRIPT_DIR}" -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)"
+    fi
+    if [[ -n "$_lib_branch" ]]; then
+      _LIB_RAW_BASE="https://gitee.com/sliiu/alibaba-cloud-ecs-deployment/raw/${_lib_branch}"
+    fi
   fi
+  # git 失败时上面的探测必须保持成功，否则 set -e 会让 webhook serve 静默退出。
+  return 0
 }
