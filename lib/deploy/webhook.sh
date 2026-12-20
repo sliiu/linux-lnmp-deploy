@@ -1175,12 +1175,31 @@ _webhook_flatten_frontend_root() {
   done
 }
 
-_webhook_archive_members_safe() {
+_webhook_archive_kind() {
   local archive="$1"
   command -v python3 &>/dev/null || return 1
   python3 - "$archive" <<'PY'
-import os, sys, tarfile, zipfile
-archive = sys.argv[1]
+import sys
+with open(sys.argv[1], "rb") as f:
+    head = f.read(512)
+if head.startswith(b"PK"):
+    print("zip", end="")
+elif head.startswith(b"\x1f\x8b"):
+    print("tar.gz", end="")
+elif len(head) >= 262 and head[257:262] == b"ustar":
+    print("tar", end="")
+else:
+    raise SystemExit(1)
+PY
+}
+
+_webhook_archive_members_safe() {
+  local archive="$1" kind
+  command -v python3 &>/dev/null || return 1
+  kind="$(_webhook_archive_kind "$archive")" || return 1
+  python3 - "$archive" "$kind" <<'PY'
+import sys, tarfile, zipfile
+archive, kind = sys.argv[1], sys.argv[2]
 def bad(name):
     if not name:
         return False
@@ -1189,13 +1208,14 @@ def bad(name):
         return True
     parts = [p for p in n.split("/") if p not in ("", ".")]
     return ".." in parts
-names = []
-if archive.endswith(".zip"):
+if kind == "zip":
     with zipfile.ZipFile(archive) as z:
         names = z.namelist()
-elif archive.endswith(".tar.gz") or archive.endswith(".tgz") or archive.endswith(".tar"):
-    mode = "r:gz" if archive.endswith(".gz") or archive.endswith(".tgz") else "r:"
-    with tarfile.open(archive, mode) as t:
+elif kind == "tar.gz":
+    with tarfile.open(archive, "r:gz") as t:
+        names = t.getnames()
+elif kind == "tar":
+    with tarfile.open(archive, "r:") as t:
         names = t.getnames()
 else:
     raise SystemExit(1)
@@ -1230,21 +1250,22 @@ _webhook_make_tmp() {
 }
 
 _webhook_extract_archive() {
-  local archive="$1" dest="$2"
+  local archive="$1" dest="$2" kind
   mkdir -p "$dest"
   chown "${DEVOPS_USER}:${DEVOPS_USER}" "$dest" 2>/dev/null || true
+  kind="$(_webhook_archive_kind "$archive")" || die "无法识别压缩包类型"
   _webhook_archive_members_safe "$archive" || die "压缩包包含绝对路径或 .. 成员，已拒绝解压"
-  case "$archive" in
-    *.zip)
+  case "$kind" in
+    zip)
       command -v unzip &>/dev/null || die "缺少 unzip"
       _webhook_run_as_devops_cmd unzip -oq "$archive" -d "$dest" \
         || die "以 ${DEVOPS_USER} 解压 zip 失败"
       ;;
-    *.tar.gz|*.tgz)
+    tar.gz)
       _webhook_run_as_devops_cmd tar -xzf "$archive" -C "$dest" \
         || die "以 ${DEVOPS_USER} 解压 tar.gz 失败"
       ;;
-    *.tar)
+    tar)
       _webhook_run_as_devops_cmd tar -xf "$archive" -C "$dest" \
         || die "以 ${DEVOPS_USER} 解压 tar 失败"
       ;;

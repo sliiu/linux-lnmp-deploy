@@ -98,6 +98,40 @@ assert_fail "alias does not match gitee payload" \
 assert_fail "github and gitee stay distinct" \
   _webhook_normalized_repo_matches "gitee:sliiu/sliiupay-backend" "github:sliiu/sliiupay-backend"
 
+DEVOPS_USER="${DEVOPS_USER:-$(id -un)}"
+arch_dir="${DATA_DIR}/archives"
+mkdir -p "${arch_dir}/zip-src" "${arch_dir}/tar-src"
+printf 'zip-ok\n' > "${arch_dir}/zip-src/index.html"
+printf 'tar-ok\n' > "${arch_dir}/tar-src/index.html"
+python3 - "${arch_dir}/zip-src/index.html" "${arch_dir}/pkg.tar.gz" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[2], "w") as z:
+    z.write(sys.argv[1], "index.html")
+PY
+tar -czf "${arch_dir}/pkg.zip" -C "${arch_dir}/tar-src" index.html
+printf 'not-an-archive\n' > "${arch_dir}/plain.txt"
+python3 - "${arch_dir}/evil.tar.gz" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("../escape.txt", "nope")
+PY
+
+kind="$(_webhook_archive_kind "${arch_dir}/pkg.tar.gz")"
+[[ "$kind" == "zip" ]] || { echo "FAIL: zip magic named .tar.gz should be zip (got '${kind}')" >&2; fail=1; }
+kind="$(_webhook_archive_kind "${arch_dir}/pkg.zip")"
+[[ "$kind" == "tar.gz" ]] || { echo "FAIL: gzip magic named .zip should be tar.gz (got '${kind}')" >&2; fail=1; }
+assert_fail "plain file is not an archive" _webhook_archive_kind "${arch_dir}/plain.txt"
+assert_ok "zip named .tar.gz is safe" _webhook_archive_members_safe "${arch_dir}/pkg.tar.gz"
+assert_ok "tar.gz named .zip is safe" _webhook_archive_members_safe "${arch_dir}/pkg.zip"
+assert_fail "zip path traversal rejected" _webhook_archive_members_safe "${arch_dir}/evil.tar.gz"
+
+_webhook_extract_archive "${arch_dir}/pkg.tar.gz" "${arch_dir}/zip-out"
+[[ "$(cat "${arch_dir}/zip-out/index.html")" == "zip-ok" ]] \
+  || { echo "FAIL: zip content named .tar.gz was not extracted as zip" >&2; fail=1; }
+_webhook_extract_archive "${arch_dir}/pkg.zip" "${arch_dir}/tar-out"
+[[ "$(cat "${arch_dir}/tar-out/index.html")" == "tar-ok" ]] \
+  || { echo "FAIL: tar.gz content named .zip was not extracted as tar.gz" >&2; fail=1; }
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
