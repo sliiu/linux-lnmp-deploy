@@ -1,8 +1,5 @@
 #!/bin/bash
-# 一键引导：克隆/更新仓库后执行 init.sh 或 deploy-site.sh
 # 推荐：先 clone 仓库再执行，不要把远程脚本直接 pipe 进 bash。
-#   git clone --depth 1 https://gitee.com/sliiu/alibaba-cloud-ecs-deployment.git /opt/alibaba-cloud-ecs-deployment
-#   sudo bash /opt/alibaba-cloud-ecs-deployment/bootstrap.sh init.sh
 # 若下载单个 bootstrap.sh，请设置 BOOTSTRAP_SHA256 核对后再运行。
 set -euo pipefail
 
@@ -65,6 +62,93 @@ if ! command -v git >/dev/null 2>&1; then
   fi
 fi
 
+_boot_norm_url() {
+  local u="$1"
+  u="${u%/}"
+  u="${u%.git}"
+  printf '%s' "$u"
+}
+
+_boot_origin_allowed() {
+  local got want
+  got="$(_boot_norm_url "$1")"
+  want="$(_boot_norm_url "$REPO_URL")"
+  [[ "$got" = "$want" ]] && return 0
+  case "$got" in
+    https://gitee.com/sliiu/alibaba-cloud-ecs-deployment|git@gitee.com:sliiu/alibaba-cloud-ecs-deployment|ssh://git@gitee.com/sliiu/alibaba-cloud-ecs-deployment) return 0 ;;
+    https://github.com/sliiu/linux-lnmp-deploy|git@github.com:sliiu/linux-lnmp-deploy|ssh://git@github.com/sliiu/linux-lnmp-deploy) return 0 ;;
+  esac
+  return 1
+}
+
+_boot_mode_only_change() {
+  local dir="$1" f="$2" added deleted name
+  git -C "$dir" diff --cached --quiet -- "$f" || return 1
+  [[ -n "$(git -C "$dir" status --porcelain -- "$f" 2>/dev/null)" ]] || return 1
+  while IFS=$'\t' read -r added deleted name; do
+    [[ -n "${added:-}" ]] || continue
+    [[ "$added" = "0" && "$deleted" = "0" ]] || return 1
+  done < <(git -C "$dir" diff --numstat -- "$f")
+  return 0
+}
+
+_boot_restore_mode_only() {
+  local dir="$1" f
+  for f in bootstrap.sh init.sh deploy-site.sh; do
+    [[ -f "${dir}/${f}" ]] || continue
+    if _boot_mode_only_change "$dir" "$f"; then
+      git -C "$dir" checkout -- "$f"
+    fi
+  done
+}
+
+_boot_require_clean() {
+  local dir="$1"
+  _boot_restore_mode_only "$dir"
+  if [[ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]]; then
+    echo "✗ ${dir} 有未提交改动，拒绝更新" >&2
+    exit 1
+  fi
+}
+
+_boot_require_origin() {
+  local dir="$1" current_url
+  current_url="$(git -C "$dir" remote get-url origin 2>/dev/null || true)"
+  if [[ -z "$current_url" ]]; then
+    echo "✗ ${dir} 缺少 origin，拒绝更新" >&2
+    exit 1
+  fi
+  if ! _boot_origin_allowed "$current_url"; then
+    echo "✗ ${dir} 的 origin (${current_url}) 不是允许的仓库地址" >&2
+    exit 1
+  fi
+}
+
+_boot_fetch_branch() {
+  local dir="$1"
+  if [[ "$(git -C "$dir" rev-parse --is-shallow-repository 2>/dev/null || true)" = "true" ]]; then
+    git -C "$dir" fetch --unshallow origin || git -C "$dir" fetch origin
+  fi
+  git -C "$dir" fetch origin "$REPO_BRANCH"
+}
+
+# 仓库内运行：只做快进更新，不 reset --hard，也不切换到其他分支
+_boot_ff_update() {
+  local dir="$1" head
+  _boot_require_origin "$dir"
+  _boot_require_clean "$dir"
+  head="$(git -C "$dir" rev-parse --abbrev-ref HEAD)"
+  if [[ "$head" != "HEAD" && "$head" != "$REPO_BRANCH" ]]; then
+    echo "✗ ${dir} 当前分支是 ${head}，拒绝自动更新到 ${REPO_BRANCH}" >&2
+    exit 1
+  fi
+  _boot_fetch_branch "$dir"
+  git -C "$dir" merge --ff-only "origin/${REPO_BRANCH}" || {
+    echo "✗ ${dir} 无法快进到 origin/${REPO_BRANCH}" >&2
+    exit 1
+  }
+}
+
 _boot_require_commit() {
   [[ "$REPO_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]] || {
     echo "✗ 从远程 clone/更新必须设置 REPO_COMMIT 为 40 位提交 SHA" >&2
@@ -84,24 +168,16 @@ _boot_checkout_commit() {
   }
 }
 
-# 推荐路径：已在安装目录的 git 工作树中运行时，直接执行本地脚本，不再拉取未固定分支
-if [[ "$_boot_dir" = "$INSTALL_DIR" ]] && git -C "$_boot_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  chmod +x "${INSTALL_DIR}/${TARGET}" 2>/dev/null || true
-  exec bash "${INSTALL_DIR}/${TARGET}" "$@"
+if git -C "$_boot_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  _boot_ff_update "$_boot_dir"
+  exec bash "${_boot_dir}/${TARGET}" "$@"
 fi
 
 _boot_require_commit
 
 if [[ -d "$INSTALL_DIR/.git" ]]; then
-  current_url="$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)"
-  if [[ -n "$current_url" && "$current_url" != "$REPO_URL" ]]; then
-    echo "✗ ${INSTALL_DIR} 的 origin (${current_url}) 与 REPO_URL (${REPO_URL}) 不一致" >&2
-    exit 1
-  fi
-  if [[ -n "$(git -C "$INSTALL_DIR" status --porcelain 2>/dev/null)" ]]; then
-    echo "✗ ${INSTALL_DIR} 有未提交改动，拒绝 reset --hard" >&2
-    exit 1
-  fi
+  _boot_require_origin "$INSTALL_DIR"
+  _boot_require_clean "$INSTALL_DIR"
   _boot_checkout_commit "$INSTALL_DIR"
 elif [[ -e "$INSTALL_DIR" ]]; then
   echo "✗ ${INSTALL_DIR} 已存在但不是 git 仓库，拒绝删除" >&2
@@ -111,5 +187,4 @@ else
   _boot_checkout_commit "$INSTALL_DIR"
 fi
 
-chmod +x "$INSTALL_DIR/${TARGET}" 2>/dev/null || true
 exec bash "$INSTALL_DIR/${TARGET}" "$@"

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,6 +41,7 @@ need README.md 'Docker \+ FrankenPHP' 'default full install Enter'
 need README.md 'git clone --depth 1' 'clone-first install path'
 need README.md 'BOOTSTRAP_SHA256' 'bootstrap checksum option'
 need README.md 'REPO_COMMIT' 'bootstrap pinned commit'
+need README.md 'merge --ff-only' 'bootstrap fast-forward update'
 need README.md '_dot_' 'Spring/PM2 unique name encoding'
 need README.md '按站点创建的数据库用户' 'per-site Laravel DB users'
 

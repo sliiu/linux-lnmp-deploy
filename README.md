@@ -44,7 +44,7 @@ sha256sum /tmp/lnmp-bootstrap.sh
 sudo BOOTSTRAP_SHA256='<发布的sha256>' REPO_COMMIT='<40位提交SHA>' bash /tmp/lnmp-bootstrap.sh init.sh
 ```
 
-若 `bootstrap.sh` 已在安装目录的 git 工作树中运行，它直接执行本地 `init.sh` / `deploy-site.sh`，不再拉取未固定分支。若需要由 bootstrap 从远程 clone 或更新 `/opt/alibaba-cloud-ecs-deployment`，必须设置 `REPO_COMMIT` 为 40 位提交 SHA，clone 后再 checkout 该提交。站点部署参数原样透传给 `deploy-site.sh`。
+若 `bootstrap.sh` 已在 git 工作树中运行，它会先对该仓库执行快进更新（`fetch` + `merge --ff-only`），再执行本地 `init.sh` / `deploy-site.sh`。工作树有未提交改动、当前分支不是 `REPO_BRANCH`、或无法快进时，更新会失败并退出。若需要由仓库外的 bootstrap 从远程 clone 或更新 `/opt/alibaba-cloud-ecs-deployment`，必须设置 `REPO_COMMIT` 为 40 位提交 SHA，clone 后再 checkout 该提交。站点部署参数原样透传给 `deploy-site.sh`。
 
 可通过环境变量覆盖：
 
@@ -70,14 +70,16 @@ sudo bash deploy-site.sh add --domain=example.com ...
 ### 升级到最新版
 
 ```bash
-# 方式 1 用户：再次运行 bootstrap.sh 即可，内部 fetch + reset 到最新
+# 方式 1 用户：再次运行仓库内的 bootstrap.sh，内部 fetch 后快进到 origin/main
+sudo bash /opt/alibaba-cloud-ecs-deployment/bootstrap.sh init.sh
+
 # 方式 2 用户：
 sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
 ```
 
 ## 脚本一览
 
-- `**bootstrap.sh**`：克隆/更新仓库到 `**INSTALL_DIR**` 后 `**exec**` 运行 `**init.sh**` 或 `**deploy-site.sh**`（参数透传）。
+- `**bootstrap.sh**`：在仓库内运行时快进更新当前仓库；从仓库外运行时按 `**REPO_COMMIT**` 克隆/更新 `**INSTALL_DIR**`。随后 `**exec**` 运行 `**init.sh**` 或 `**deploy-site.sh**`（参数透传）。拒绝 `curl | bash`，也不做 `reset --hard`。
 - `**init.sh**`：以 **root** 安装/配置 BBR、防火墙、Docker、LNMP 容器、SSH、用户与可选等保加固；
 写入 `/etc/lnmp-env.conf`；可选安装 **PM2 环境**（fnm + Node.js + pm2，见下文「PM2 环境」）、**Java 运行时**（Spring 用的容器镜像，见下文「Java 运行时」）、**saferm**（见下文「saferm」）。实现按领域拆在 `**lib/init/*.sh`**（如 `**config**`、`**lnmp**`、`**docker**`、`**pm2**`、`**java**`、`**saferm**` 等），由 `**init.sh**` 统一加载。
 - `**deploy-site.sh**`：以 **root** 在已有 LNMP 栈上 **新增/更新/删除/列举/状态/SSL** 站点：Caddy 站点配置、可选 Git、SSL
