@@ -957,8 +957,18 @@ _doctor_laravel_dir_web_writable() {
   local dir="$1" mode acl=""
   [[ -d "$dir" ]] || return 1
   if command -v getfacl >/dev/null 2>&1; then
-    acl="$(getfacl -p "$dir" 2>/dev/null || getfacl "$dir" 2>/dev/null || true)"
-    if [[ "$acl" == *"user:${PHP_C_UID}:rwx"* ]]; then
+    acl="$(getfacl -np "$dir" 2>/dev/null || getfacl -n "$dir" 2>/dev/null || true)"
+    if [[ -n "$acl" ]] && awk -v uid="${PHP_C_UID}" '
+      $0 ~ ("^user:" uid ":rwx") {
+        if ($0 ~ /#effective:/) {
+          sub(/^.*#effective:/, "", $0)
+          if ($0 ~ /w/) { ok = 1; exit }
+        } else {
+          ok = 1; exit
+        }
+      }
+      END { exit(ok ? 0 : 1) }
+    ' <<< "$acl"; then
       return 0
     fi
   fi
@@ -1055,6 +1065,8 @@ _doctor_check_site_runtime() {
       local scname sstate
       scname="$(spring_container_name "$dom")"
       sstate="$(spring_container_state "$dom")"
+      sstate="${sstate//[[:space:]]/}"
+      [[ -n "$sstate" ]] || sstate="missing"
       if [[ "$sstate" = "running" ]]; then
         doctor_record ok "spring_runtime:${dom}" "Spring 容器状态 (${dom})" "${scname} 运行中 (running)"
       elif [[ "$docker_up" -eq 1 ]]; then

@@ -23,7 +23,11 @@ _spring_legacy_container_name() {
 }
 
 _spring_container_site_label() {
-  docker inspect -f '{{index .Config.Labels "lnmp.site"}}' "$1" 2>/dev/null || true
+  local out=""
+  out="$(docker inspect -f '{{index .Config.Labels "lnmp.site"}}' "$1" 2>/dev/null)" || return 0
+  out="${out#"${out%%[![:space:]]*}"}"
+  out="${out%"${out##*[![:space:]]}"}"
+  printf '%s' "$out"
 }
 
 _spring_refuse_foreign_container() {
@@ -79,9 +83,14 @@ spring_jar_for_site() {
 }
 
 spring_container_state() {
-  local name
+  local name st=""
   name="$(spring_container_name "$1")"
-  docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || printf 'missing'
+  if st="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)"; then
+    st="${st//[[:space:]]/}"
+  else
+    st=""
+  fi
+  printf '%s' "${st:-missing}"
 }
 
 _spring_has_build_file() {
@@ -607,9 +616,23 @@ _spring_port_open() {
 _spring_wait_ready() {
   local cname="$1" max="${2:-45}" port="${3:-}" i st health running
   for ((i = 0; i < max; i++)); do
-    st="$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null || echo missing)"
-    running="$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null || echo false)"
-    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cname" 2>/dev/null || true)"
+    if st="$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null)"; then
+      st="${st//[[:space:]]/}"
+    else
+      st=""
+    fi
+    [[ -n "$st" ]] || st="missing"
+    if running="$(docker inspect -f '{{.State.Running}}' "$cname" 2>/dev/null)"; then
+      running="${running//[[:space:]]/}"
+    else
+      running=""
+    fi
+    [[ -n "$running" ]] || running="false"
+    if health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cname" 2>/dev/null)"; then
+      health="${health//[[:space:]]/}"
+    else
+      health=""
+    fi
     if [[ "$st" = "exited" || "$st" = "dead" || "$st" = "missing" ]]; then
       docker logs "$cname" 2>&1 | tail -n 40 || true
       die "Spring 容器 ${cname} 未保持运行（状态: ${st}）。查看: docker logs ${cname}"

@@ -330,6 +330,8 @@ cmd_webhook() {
     handle)  parse_args "$@"; cmd_webhook_handle ;;
     list)    parse_args "$@"; cmd_webhook_list ;;
     "")
+      # shellcheck disable=SC2034
+      local DEPLOY_IN_MENU=1
       while true; do
         hr
         info "Webhook 管理"

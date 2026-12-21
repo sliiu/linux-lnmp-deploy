@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 VERSION="2.0.0"
 CONF_FILE="${LNMP_CONF_FILE:-/etc/lnmp-env.conf}"
@@ -197,6 +197,8 @@ main() {
     status)      shift; parse_args "$@"; cmd_status ;;
     ssl)         shift; parse_args "$@"; cmd_ssl ;;
     "")
+      # shellcheck disable=SC2034
+      local DEPLOY_IN_MENU=1
       while true; do
         clear 2>/dev/null || true
         hr

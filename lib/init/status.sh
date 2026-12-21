@@ -71,9 +71,14 @@ _status_ssh_root_str() {
 }
 
 _status_container_health() {
-  local cname="$1" raw
+  local cname="$1" raw=""
   [[ "$cname" = lnmp-* ]] || cname="lnmp-${cname}"
-  raw="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo "missing|none")"
+  if raw="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null)"; then
+    raw="${raw//[[:space:]]/}"
+  else
+    raw=""
+  fi
+  [[ -n "$raw" && "$raw" == *"|"* ]] || raw="missing|none"
   printf '%s' "$raw"
 }
 

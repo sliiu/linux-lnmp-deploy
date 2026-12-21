@@ -21,7 +21,20 @@ jobs:
 
       - name: full test suite
         run: |
+          failed=0
+          results=()
           for t in tests/test-*.sh; do
             echo "==> ${t}"
-            bash "$t"
+            if bash "$t"; then
+              echo "[PASS] ${t}"
+              results+=("PASS ${t}")
+            else
+              echo "[FAIL] ${t}" >&2
+              results+=("FAIL ${t}")
+              failed=1
+            fi
           done
+          echo ""
+          echo "=== Test Suite Summary ==="
+          printf '  %s\n' "${results[@]}"
+          exit "$failed"

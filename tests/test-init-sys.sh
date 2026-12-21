@@ -61,10 +61,18 @@ PY
   mkdir -p "$fakebin" "${TMP_ROOT}/nopty_data"
   cat > "${fakebin}/id" <<'EOF'
 #!/bin/sh
-if [ "${1:-}" = "-u" ]; then echo 0; exit 0; fi
+if [ "$#" -eq 1 ] && [ "${1:-}" = "-u" ]; then echo 0; exit 0; fi
 exec /usr/bin/id "$@"
 EOF
-  chmod +x "${fakebin}/id"
+  cat > "${fakebin}/docker" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  cat > "${fakebin}/systemctl" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  chmod +x "${fakebin}/id" "${fakebin}/docker" "${fakebin}/systemctl"
 
   rc_status="$(python3 - "$BASH_BIN" "${ROOT}/init.sh" "$fakebin" "${TMP_ROOT}/nopty_data" "${TMP_ROOT}/nopty.conf" "${TMP_ROOT}/nopty.secrets" <<'PY'
 import os, subprocess, sys
@@ -495,7 +503,9 @@ cat > "${DOC_BOX}/etc/docker/daemon.json" <<'EOF'
   "registry-mirrors": ["https://docker.m.daocloud.io", "-"]
 }
 EOF
-# 6) 全局软链与特权包装器缺失
+# 6) 全局软链与特权包装器缺失，且沙箱 /etc/group 中 DEVOPS_USER 误处于高危 docker 组（隔离宿主机真实组状态）
+printf '%s:x:1001:1001::/home/%s:/bin/bash\n' "$CUR_USER" "$CUR_USER" > "${DOC_BOX}/etc/passwd"
+printf 'docker:x:999:%s\n' "$CUR_USER" > "${DOC_BOX}/etc/group"
 
 doc_first_rc=0
 doc_first_json="$(
@@ -516,6 +526,7 @@ assert d["fail"] >= 3, d
 assert by_id.get("conf_secrets") == "fail", by_id
 assert by_id.get("node_fnm_perms") == "fail", by_id
 assert by_id.get("docker_daemon_json") == "fail", by_id
+assert by_id.get("devops_groups") == "fail", by_id
 assert by_id.get("cli_links") == "warn", by_id
 assert by_id.get("priv_wrappers") == "warn", by_id
 assert by_id.get("pm2_systemd_override") == "warn", by_id

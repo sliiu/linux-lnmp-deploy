@@ -101,6 +101,7 @@ setup_laravel() {
 
   chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${site_dir}/storage" "${site_dir}/bootstrap/cache"
   find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
+  find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type d ! -perm -020 -exec chmod 770 {} + 2>/dev/null || true
   find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
   if command -v setfacl &>/dev/null; then
     setfacl -R  -m "u:${PHP_C_UID}:rwX" "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true
@@ -1893,6 +1894,7 @@ cmd_update() {
 
     chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true
     find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
+    find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type d ! -perm -020 -exec chmod 770 {} + 2>/dev/null || true
     find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
     if command -v setfacl &>/dev/null; then
       setfacl -R  -m "u:${PHP_C_UID}:rwX" "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true

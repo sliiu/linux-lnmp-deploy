@@ -2754,14 +2754,14 @@ _webhook_run_python_server() {
     nginx)
       if [[ "${WEBHOOK_BIND:-}" = "0.0.0.0" || "${WEBHOOK_BIND:-}" = "::" || -z "${WEBHOOK_BIND:-}" ]]; then
         WEBHOOK_BIND="$(_webhook_nginx_bind_addr)"
-      elif ! _ipv4_is_local "${WEBHOOK_BIND}" && [[ "${WEBHOOK_BIND}" != "127.0.0.1" && "${WEBHOOK_BIND}" != "::1" ]]; then
+      elif { ! declare -F _ipv4_is_local >/dev/null 2>&1 || ! _ipv4_is_local "${WEBHOOK_BIND}"; } && [[ "${WEBHOOK_BIND}" != "127.0.0.1" && "${WEBHOOK_BIND}" != "::1" ]]; then
         WEBHOOK_BIND="$(_webhook_nginx_bind_addr)"
       fi
       ;;
     *)
       if [[ "${WEBHOOK_BIND:-}" = "0.0.0.0" || "${WEBHOOK_BIND:-}" = "::" || -z "${WEBHOOK_BIND:-}" ]]; then
         WEBHOOK_BIND=127.0.0.1
-      elif [[ "${WEBHOOK_BIND}" != "127.0.0.1" && "${WEBHOOK_BIND}" != "::1" ]] && ! _ipv4_is_local "${WEBHOOK_BIND}"; then
+      elif [[ "${WEBHOOK_BIND}" != "127.0.0.1" && "${WEBHOOK_BIND}" != "::1" ]] && { ! declare -F _ipv4_is_local >/dev/null 2>&1 || ! _ipv4_is_local "${WEBHOOK_BIND}"; }; then
         WEBHOOK_BIND=127.0.0.1
       fi
       ;;

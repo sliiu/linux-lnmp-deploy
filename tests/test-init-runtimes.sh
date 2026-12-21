@@ -345,11 +345,11 @@ assert_fail "redis quote rejects newline injection" \
 assert_fail "compose env quote rejects newline injection" \
   bash -c '. "$1"; . "$2"; _compose_env_quote "$3"' bash "${ROOT}/lib/common.sh" "${ROOT}/lib/init/lnmp.sh" $'bad\rpass'
 
-# P1-17: Postgres Debian vs Alpine UID 推断
+# P1-17: Postgres Debian vs Alpine UID 推断（隔离宿主 docker，验证离线 tag 启发式推断）
 assert_eq "Alpine postgres expected UID:GID" \
-  "$(POSTGRES_IMAGE=postgres:16.6-alpine _postgres_expected_uid_gid)" "70:70"
+  "$(docker() { return 1; }; POSTGRES_IMAGE=postgres:16.6-alpine _postgres_expected_uid_gid)" "70:70"
 assert_eq "Debian postgres expected UID:GID" \
-  "$(POSTGRES_IMAGE=postgres:16.6 _postgres_expected_uid_gid)" "999:999"
+  "$(docker() { return 1; }; POSTGRES_IMAGE=postgres:16.6 _postgres_expected_uid_gid)" "999:999"
 
 # ═══════════════════════════════════════════════
 # 4. docker.sh daemon.json 保留已有 registry-mirrors 与非法 URL 拦截测试

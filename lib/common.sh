@@ -676,9 +676,9 @@ prompt() {
   PROMPT_RESULT="${var:-$default}"
 }
 
-# 交互：warn 并 return 1（回到菜单）；非 TTY：die
+# 交互菜单循环内：warn 并 return 1（回到菜单）；CLI 子命令或非 TTY：die
 menu_fail() {
-  if interactive_tty_ok; then
+  if [[ "${DEPLOY_IN_MENU:-0}" = "1" ]] && interactive_tty_ok; then
     warn "$1"
     return 1
   fi
@@ -798,7 +798,7 @@ export FNM_NODE_DIST_MIRROR=$(_shell_quote "${_mirror}")
 export PATH=$(_shell_quote "${_fnm}"):\"\$HOME/.local/share/fnm/aliases/default/bin:\$PATH\"
 mkdir -p \"\$HOME/.local/share/fnm\" \"\$HOME/.local/state/fnm_multishells\" 2>/dev/null || true
 if command -v fnm >/dev/null 2>&1; then
-  eval \"\$(fnm env --shell bash)\"
+  eval \"\$(fnm env --shell bash 2>/dev/null || true)\"
   fnm use default >/dev/null 2>&1 || fnm use $(_shell_quote "${NODE_VERSION:-22}") >/dev/null 2>&1 || true
 fi
 $1

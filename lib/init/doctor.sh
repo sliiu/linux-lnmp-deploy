@@ -306,9 +306,11 @@ _doctor_read_chage_max_days() {
     printf '%s' "$LNMP_DOCTOR_FAKE_CHAGE_MAX"
     return 0
   fi
-  if [[ "$etc_dir" != "/etc" && -r "${etc_dir}/shadow" ]]; then
-    max_days="$(awk -F: -v usr="$u" '$1 == usr {print $5; exit}' "${etc_dir}/shadow" 2>/dev/null || true)"
-    printf '%s' "$max_days"
+  if [[ "$etc_dir" != "/etc" ]]; then
+    if [[ -r "${etc_dir}/shadow" ]]; then
+      max_days="$(awk -F: -v usr="$u" '$1 == usr {print $5; exit}' "${etc_dir}/shadow" 2>/dev/null || true)"
+      printf '%s' "$max_days"
+    fi
     return 0
   fi
   if [[ "$(id -u)" -ne 0 && "${LNMP_DOCTOR_TEST_DAEMONS:-0}" != "1" ]]; then
@@ -341,7 +343,7 @@ _doctor_reset_chage_account() {
     rm -f "$tmp_sh"
     [[ -n "$smode" ]] && chmod "0${smode}" "${etc_dir}/shadow" 2>/dev/null || true
   fi
-  if [[ "$is_sandbox" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]]; then
+  if [[ "$is_sandbox" -eq 0 || "$(type -t chage 2>/dev/null || true)" = "function" ]]; then
     chage -m 0 -M 99999 -E -1 -d "$(date +%F)" "$u" >/dev/null 2>&1 \
       || chage -m 0 -M 99999 -E -1 "$u" >/dev/null 2>&1 || true
   fi
@@ -407,35 +409,83 @@ _doctor_check_accounts_and_wrappers() {
       "执行 lnmp-init doctor --fix 或 chage -m 0 -M 99999 -E -1 <user>"
   fi
 
-  if id "$du" &>/dev/null; then
+  if id "$du" &>/dev/null || { [[ "$is_sandbox" -eq 1 && -r "${etc_dir}/group" ]] && _doctor_acct_exists "$du" "$etc_dir"; }; then
     # 3c. docker 组隔离 & GID 33 共享组
-    local gnames gids in_docker=0 in_gid33=0 need_gid33=0
-    gnames=" $(id -nG "$du" 2>/dev/null || true) "
-    gids=" $(id -G "$du" 2>/dev/null || true) "
-    [[ "$gnames" == *" docker "* ]] && in_docker=1
-    [[ "$gids" == *" 33 "* ]] && in_gid33=1
-    if [[ "$is_sandbox" -eq 0 && "$is_root" -eq 1 ]]; then
-      if has_service "php" || getent group 33 >/dev/null 2>&1; then
+    local gnames="" gids="" in_docker=0 in_gid33=0 need_gid33=0
+    if [[ "$is_sandbox" -eq 1 ]]; then
+      if [[ -r "${etc_dir}/group" ]]; then
+        in_docker="$(awk -F: -v u="$du" '$1 == "docker" && ("," $4 ",") ~ ("," u ",") { found = 1 } END { print (found ? 1 : 0) }' "${etc_dir}/group" 2>/dev/null || echo 0)"
+        in_gid33="$(awk -F: -v u="$du" '$3 == "33" && ("," $4 ",") ~ ("," u ",") { found = 1 } END { print (found ? 1 : 0) }' "${etc_dir}/group" 2>/dev/null || echo 0)"
+      fi
+      if [[ "${LNMP_DOCTOR_CHECK_GID33:-0}" = "1" ]]; then
+        need_gid33=1
+        if [[ ! -r "${etc_dir}/group" ]]; then
+          gids=" $(id -G "$du" 2>/dev/null || true) "
+          [[ "$gids" == *" 33 "* ]] && in_gid33=1
+        fi
+      fi
+    else
+      gnames=" $(id -nG "$du" 2>/dev/null || true) "
+      gids=" $(id -G "$du" 2>/dev/null || true) "
+      [[ "$gnames" == *" docker "* ]] && in_docker=1
+      [[ "$gids" == *" 33 "* ]] && in_gid33=1
+      if [[ "$is_root" -eq 1 ]]; then
+        if has_service "php" || getent group 33 >/dev/null 2>&1; then
+          need_gid33=1
+        fi
+      elif [[ "${LNMP_DOCTOR_CHECK_GID33:-0}" = "1" ]]; then
         need_gid33=1
       fi
-    elif [[ "${LNMP_DOCTOR_CHECK_GID33:-0}" = "1" ]]; then
-      need_gid33=1
     fi
 
     if [[ "$in_docker" -eq 1 ]]; then
       if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
-        if declare -F _drop_devops_docker_group >/dev/null 2>&1; then
-          _drop_devops_docker_group >/dev/null 2>&1 || true
+        local still_in_docker=0
+        if [[ "$is_sandbox" -eq 1 ]]; then
+          if [[ -w "${etc_dir}/group" ]]; then
+            local tmp_grp
+            tmp_grp="$(mktemp)"
+            awk -F: -v OFS=: -v u="$du" '
+              $1 == "docker" {
+                n = split($4, arr, ",")
+                out = ""
+                for (i = 1; i <= n; i++) {
+                  if (arr[i] != "" && arr[i] != u) {
+                    out = (out == "" ? arr[i] : out "," arr[i])
+                  }
+                }
+                $4 = out
+              }
+              { print }
+            ' "${etc_dir}/group" > "$tmp_grp"
+            cat "$tmp_grp" > "${etc_dir}/group"
+            rm -f "$tmp_grp"
+          fi
+          if [[ -r "${etc_dir}/group" ]]; then
+            still_in_docker="$(awk -F: -v u="$du" '$1 == "docker" && ("," $4 ",") ~ ("," u ",") { found = 1 } END { print (found ? 1 : 0) }' "${etc_dir}/group" 2>/dev/null || echo 0)"
+          fi
         else
-          gpasswd -d "$du" docker >/dev/null 2>&1 || true
+          if declare -F _drop_devops_docker_group >/dev/null 2>&1; then
+            _drop_devops_docker_group >/dev/null 2>&1 || true
+          else
+            gpasswd -d "$du" docker >/dev/null 2>&1 || true
+          fi
+          if [[ "$need_gid33" -eq 1 && "$in_gid33" -eq 0 ]]; then
+            getent group 33 >/dev/null 2>&1 || groupadd -g 33 lnmp-php >/dev/null 2>&1 || true
+            local php_g
+            php_g="$(getent group 33 2>/dev/null | cut -d: -f1 || true)"
+            [[ -n "$php_g" ]] && usermod -aG "$php_g" "$du" >/dev/null 2>&1 || true
+          fi
+          gnames=" $(id -nG "$du" 2>/dev/null || true) "
+          [[ "$gnames" == *" docker "* ]] && still_in_docker=1
         fi
-        if [[ "$need_gid33" -eq 1 && "$in_gid33" -eq 0 ]]; then
-          getent group 33 >/dev/null 2>&1 || groupadd -g 33 lnmp-php >/dev/null 2>&1 || true
-          local php_g
-          php_g="$(getent group 33 2>/dev/null | cut -d: -f1 || true)"
-          [[ -n "$php_g" ]] && usermod -aG "$php_g" "$du" >/dev/null 2>&1 || true
+        if [[ "$still_in_docker" -eq 0 ]]; then
+          doctor_record fixed "devops_groups" "部署账号组权限隔离" "已将 ${du} 移出高危 docker 组（改走特权包装器）"
+        else
+          doctor_record fail "devops_groups" "部署账号组权限隔离" \
+            "未能移除用户 ${du} 的 docker 组关系（需 root 权限）" \
+            "以 root 执行 gpasswd -d ${du} docker 或 init.sh doctor --fix"
         fi
-        doctor_record fixed "devops_groups" "部署账号组权限隔离" "已将 ${du} 移出高危 docker 组（改走特权包装器）"
       else
         doctor_record fail "devops_groups" "部署账号组权限隔离" \
           "用户 ${du} 处于 docker 组，存在容器挂载逃逸至宿主机 root 风险" \
@@ -443,10 +493,30 @@ _doctor_check_accounts_and_wrappers() {
       fi
     elif [[ "$need_gid33" -eq 1 && "$in_gid33" -eq 0 ]]; then
       if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
-        getent group 33 >/dev/null 2>&1 || groupadd -g 33 lnmp-php >/dev/null 2>&1 || true
-        local php_g
-        php_g="$(getent group 33 2>/dev/null | cut -d: -f1 || true)"
-        [[ -n "$php_g" ]] && usermod -aG "$php_g" "$du" >/dev/null 2>&1 || true
+        local php_g=""
+        if [[ "$is_sandbox" -eq 1 && -w "${etc_dir}/group" ]]; then
+          local tmp_grp33
+          tmp_grp33="$(mktemp)"
+          if grep -qE '^[^:]+:[^:]*:33:' "${etc_dir}/group"; then
+            awk -F: -v OFS=: -v u="$du" '
+              $3 == "33" {
+                $4 = ($4 == "" ? u : $4 "," u)
+              }
+              { print }
+            ' "${etc_dir}/group" > "$tmp_grp33"
+            cat "$tmp_grp33" > "${etc_dir}/group"
+          else
+            cat "${etc_dir}/group" > "$tmp_grp33"
+            printf 'lnmp-php:x:33:%s\n' "$du" >> "$tmp_grp33"
+            cat "$tmp_grp33" > "${etc_dir}/group"
+          fi
+          rm -f "$tmp_grp33"
+          php_g="$(awk -F: '$3 == "33" {print $1; exit}' "${etc_dir}/group" 2>/dev/null || true)"
+        elif [[ "$is_sandbox" -eq 0 ]]; then
+          getent group 33 >/dev/null 2>&1 || groupadd -g 33 lnmp-php >/dev/null 2>&1 || true
+          php_g="$(getent group 33 2>/dev/null | cut -d: -f1 || true)"
+          [[ -n "$php_g" ]] && usermod -aG "$php_g" "$du" >/dev/null 2>&1 || true
+        fi
         doctor_record fixed "devops_groups" "部署账号组权限隔离" "已将 ${du} 加入 GID 33 Web 共享组 (${php_g:-33}) 且不在 docker 组"
       else
         doctor_record warn "devops_groups" "部署账号组权限隔离" \
@@ -744,9 +814,11 @@ _doctor_ufw_port_open() {
 
 _doctor_read_shadow_hash() {
   local u="$1" etc_dir="${2:-/etc}" line="" h=""
-  if [[ "$etc_dir" != "/etc" && -r "${etc_dir}/shadow" ]]; then
-    h="$(awk -F: -v usr="$u" '$1 == usr {print $2; exit}' "${etc_dir}/shadow" 2>/dev/null || true)"
-    printf '%s' "$h"
+  if [[ "$etc_dir" != "/etc" ]]; then
+    if [[ -r "${etc_dir}/shadow" ]]; then
+      h="$(awk -F: -v usr="$u" '$1 == usr {print $2; exit}' "${etc_dir}/shadow" 2>/dev/null || true)"
+      printf '%s' "$h"
+    fi
     return 0
   fi
   if [[ "$(id -u)" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]]; then
@@ -1402,7 +1474,12 @@ _doctor_check_docker_and_lnmp() {
 
   local cname cstate status_part health_part
   for cname in ${cnames[@]+"${cnames[@]}"}; do
-    cstate="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo "missing|none")"
+    if cstate="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null)"; then
+      cstate="${cstate//[[:space:]]/}"
+    else
+      cstate=""
+    fi
+    [[ -n "$cstate" && "$cstate" == *"|"* ]] || cstate="missing|none"
     status_part="${cstate%%|*}"
     health_part="${cstate#*|}"
     if [[ "$status_part" = "running" && "$health_part" != "unhealthy" ]]; then
@@ -1414,7 +1491,12 @@ _doctor_check_docker_and_lnmp() {
       fi
     elif [[ "$status_part" != "missing" && "${DOCTOR_FIX:-0}" = "1" ]]; then
       docker start "$cname" >/dev/null 2>&1 || true
-      cstate="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo "missing|none")"
+      if cstate="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null)"; then
+        cstate="${cstate//[[:space:]]/}"
+      else
+        cstate=""
+      fi
+      [[ -n "$cstate" && "$cstate" == *"|"* ]] || cstate="missing|none"
       status_part="${cstate%%|*}"
       health_part="${cstate#*|}"
       if [[ "$status_part" = "running" && "$health_part" != "unhealthy" ]]; then

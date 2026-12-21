@@ -208,9 +208,11 @@ _test_nontty_eof
 
 # ─── devops_bash_c escaping & XDG environment sanitization ───────────────────
 _test_devops_bash_c() {
-  local cur_user out
+  local cur_user out fake_home
   cur_user="$(id -un)"
+  fake_home="$(mktemp -d)"
   out="$(
+    _lookup_user_home() { printf '%s' "$fake_home"; }
     DEVOPS_USER="$cur_user" \
     FNM_NODE_DIST_MIRROR="https://example.com/mirrors/node?token=abc&arch=x64" \
     XDG_RUNTIME_DIR="/run/user/0" \
@@ -221,6 +223,7 @@ _test_devops_bash_c() {
     PM2_HOME="/root/.pm2" \
     devops_bash_c 'printf "%s|%s|%s|%s" "$FNM_NODE_DIST_MIRROR" "${XDG_RUNTIME_DIR:-UNSET}" "${XDG_CACHE_HOME:-UNSET}" "${PM2_HOME:-UNSET}"'
   )"
+  rm -rf "$fake_home"
   assert_eq "devops_bash_c mirror & XDG clean" "$out" "https://example.com/mirrors/node?token=abc&arch=x64|UNSET|UNSET|UNSET"
 }
 _test_devops_bash_c
@@ -306,30 +309,36 @@ if grep -qxF '* * * * * echo example # lnmp-site:example.com' <<< "$_cron_kept";
 fi
 
 # ─── Docker helper checks ────────────────────────────────────────────────────
+_tmp_lnmp_docker_conf="$(mktemp)"
+: > "$_tmp_lnmp_docker_conf"
+_run_lnmp_docker_check() {
+  LNMP_CONF_FILE="$_tmp_lnmp_docker_conf" bash "${ROOT}/scripts/lnmp-docker" --check "$@"
+}
 assert_ok "docker helper accepts artisan exec" \
-  bash "${ROOT}/scripts/lnmp-docker" --check exec -u 33:33 -w /tmp lnmp-php php artisan --version
+  _run_lnmp_docker_check exec -u 33:33 -w /tmp lnmp-php php artisan --version
 assert_ok "docker helper accepts composer exec" \
-  bash "${ROOT}/scripts/lnmp-docker" --check exec -u 33:33 -e COMPOSER_CACHE_DIR=/tmp/composer-cache lnmp-php composer install
+  _run_lnmp_docker_check exec -u 33:33 -e COMPOSER_CACHE_DIR=/tmp/composer-cache lnmp-php composer install
 assert_ok "docker helper accepts rm -f" \
-  bash "${ROOT}/scripts/lnmp-docker" --check rm -f lnmp-spring-api_dot_example_dot_com
+  _run_lnmp_docker_check rm -f lnmp-spring-api_dot_example_dot_com
 assert_ok "docker helper accepts inspect -f" \
-  bash "${ROOT}/scripts/lnmp-docker" --check inspect -f '{{.State.Status}}' lnmp-php
+  _run_lnmp_docker_check inspect -f '{{.State.Status}}' lnmp-php
 assert_ok "docker helper ignores psql -v after container" \
-  bash "${ROOT}/scripts/lnmp-docker" --check exec -e PGPASSWORD=x lnmp-postgres psql -U postgres -v ON_ERROR_STOP=1 -c 'SELECT 1'
+  _run_lnmp_docker_check exec -e PGPASSWORD=x lnmp-postgres psql -U postgres -v ON_ERROR_STOP=1 -c 'SELECT 1'
 assert_fail "docker helper rejects host net alias" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --net=host eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x --net=host eclipse-temurin:21.0.6_7-jre
 assert_fail "docker helper rejects clustered host mount" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x -itv/:/host eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x -itv/:/host eclipse-temurin:21.0.6_7-jre
 assert_fail "docker helper rejects cap-add" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --cap-add=SYS_ADMIN eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x --cap-add=SYS_ADMIN eclipse-temurin:21.0.6_7-jre
 assert_ok "docker helper accepts space-separated network" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --network docker-lnmp_lnmp-net eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x --network docker-lnmp_lnmp-net eclipse-temurin:21.0.6_7-jre
 assert_fail "docker helper rejects privileged=true" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --privileged=true eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x --privileged=true eclipse-temurin:21.0.6_7-jre
 assert_fail "docker helper rejects volumes-from" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --volumes-from=lnmp-mysql eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x --volumes-from=lnmp-mysql eclipse-temurin:21.0.6_7-jre
 assert_fail "docker helper rejects api socket" \
-  bash "${ROOT}/scripts/lnmp-docker" --check run --name lnmp-spring-x --use-api-socket eclipse-temurin:21.0.6_7-jre
+  _run_lnmp_docker_check run --name lnmp-spring-x --use-api-socket eclipse-temurin:21.0.6_7-jre
+rm -f "$_tmp_lnmp_docker_conf"
 
 # shellcheck disable=SC1091
 . "${ROOT}/lib/deploy/cmd-add.sh"

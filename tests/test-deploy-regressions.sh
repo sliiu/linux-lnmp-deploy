@@ -7,6 +7,45 @@ rm -rf "$TEST_BASE"
 mkdir -p "$TEST_BASE"
 trap 'rm -rf "$TEST_BASE"' EXIT
 
+export LNMP_FORCE_NO_TTY=1
+export LNMP_WEBHOOK_SYSTEMD_UNIT="${TEST_BASE}/no-such-webhook.service"
+ISOLATED_BIN="${TEST_BASE}/isolated-bin"
+mkdir -p "$ISOLATED_BIN"
+ISOLATED_CRONTAB_FILE="${TEST_BASE}/isolated.crontab"
+: > "$ISOLATED_CRONTAB_FILE"
+cat > "${ISOLATED_BIN}/docker" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+cat > "${ISOLATED_BIN}/crontab" <<EOF
+#!/usr/bin/env bash
+while [[ "\$#" -gt 0 ]]; do
+  case "\$1" in
+    -u) shift 2 ;;
+    -l) cat "${ISOLATED_CRONTAB_FILE}" 2>/dev/null || true; exit 0 ;;
+    -r) : > "${ISOLATED_CRONTAB_FILE}"; exit 0 ;;
+    -)  cat > "${ISOLATED_CRONTAB_FILE}"; exit 0 ;;
+    *)  cat "\$1" > "${ISOLATED_CRONTAB_FILE}"; exit 0 ;;
+  esac
+done
+exit 0
+EOF
+cat > "${ISOLATED_BIN}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+cat > "${ISOLATED_BIN}/journalctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "${ISOLATED_BIN}/supervisorctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "${ISOLATED_BIN}/docker" "${ISOLATED_BIN}/crontab" "${ISOLATED_BIN}/systemctl" \
+         "${ISOLATED_BIN}/journalctl" "${ISOLATED_BIN}/supervisorctl"
+export PATH="${ISOLATED_BIN}:${PATH}"
+
 export DATA_DIR="${TEST_BASE}/data"
 export CONTAINER_WWW="${DATA_DIR}/www"
 export WWW_ROOT="${DATA_DIR}/www"
@@ -829,6 +868,44 @@ PY
 assert_eq "640" "$(_doctor_mode_octal "$(site_spring_env_file "sp.example.com")")" ".spring-env repaired to 0640"
 assert_eq "640" "$(_doctor_mode_octal "${SSL_DIR}/fe.example.com/fe.example.com.key")" ".key repaired to 0640"
 
+# 15b. Regression: active dockerd where `docker inspect` prints '\n' to stdout before exiting 1 on missing container
+sp_missing_state="$(
+  docker() {
+    if [[ "${1:-}" = "inspect" ]]; then
+      printf '\n'
+      printf 'Error: No such object: %s\n' "${*: -1}" >&2
+      return 1
+    fi
+    return 0
+  }
+  spring_container_state "sp.example.com"
+)"
+assert_eq "missing" "$sp_missing_state" \
+  "spring_container_state must strip empty newline from failed docker inspect and return clean 'missing'"
+
+doc_sp_missing_rc=0
+doc_sp_missing_json="$(
+  reset_menu_deploy_state
+  docker() {
+    case "${1:-}" in
+      info) return 0 ;;
+      inspect) printf '\n'; return 1 ;;
+    esac
+    return 1
+  }
+  parse_args --domain=sp.example.com --json
+  cmd_doctor
+)" || doc_sp_missing_rc=$?
+[[ "$doc_sp_missing_rc" -ne 0 ]] || fail_msg "doctor must fail when dockerd is up and spring container is missing"
+python3 - "$doc_sp_missing_json" <<'PY' || fail_msg "spring_runtime detail must report clean 'missing' without leading newline"
+import json, sys
+rep = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in rep["checks"]}
+chk = by_id["spring_runtime:sp.example.com"]
+assert chk["status"] == "fail", chk
+assert chk["detail"] == "lnmp-spring-sp_dot_example_dot_com 当前状态: missing", repr(chk["detail"])
+PY
+
 # ─── 16. backup --domain=... --note=pre-upgrade + rollback round-trip ───
 printf 'before-manual-upgrade\n' > "${WWW_ROOT}/fe.example.com/index.html"
 backup_out="$(
@@ -891,14 +968,25 @@ _caddy_backup_commit
 printf 'API_SECRET=tampered_env\n' > "${WWW_ROOT}/pm2env.example.com/.env"
 (
   reset_menu_deploy_state
+  container_ok() { return 1; }
+  ensure_pm2_runtime() { return 0; }
   _pm2_devops_bash_c() { return 0; }
   _pm2_wait_app_online() { return 0; }
-  pm2_deploy_site() { return 0; }
   parse_args --domain=pm2env.example.com --yes
   cmd_rollback >/dev/null 2>&1
 ) || fail_msg "cmd_rollback pm2env.example.com failed"
 assert_eq "API_SECRET=live_server_env_override" "$(cat "${WWW_ROOT}/pm2env.example.com/.env")" \
   "PM2 rollback must preserve snapshot .env without overwriting from .env.production"
+if (
+  reset_menu_deploy_state
+  LNMP_FORCE_NO_TTY=0
+  interactive_tty_ok() { return 0; }
+  _webhook_restore_backup() { return 1; }
+  parse_args --domain=pm2env.example.com --yes
+  cmd_rollback >/dev/null 2>&1
+); then
+  fail_msg "CLI cmd_rollback must exit non-zero on failure even when an interactive TTY is present"
+fi
 rm -f "$(site_pm2_port_file "pm2env.example.com")"
 
 # ─── 17. logs --domain=... --source=all --lines=15 & restart --domain=... ───

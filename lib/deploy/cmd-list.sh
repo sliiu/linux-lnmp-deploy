@@ -507,7 +507,12 @@ cmd_status() {
     done < <(_iter_php_containers)
     for c in "${_cstack[@]}"; do
       if container_ok "$c"; then
-        _cst="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo "running")"
+        if _cst="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)"; then
+          _cst="${_cst//[[:space:]]/}"
+        else
+          _cst=""
+        fi
+        [[ -n "$_cst" ]] || _cst="running"
       else
         _cst="stopped"
       fi
@@ -597,7 +602,12 @@ cmd_status() {
   done < <(_iter_php_containers)
   for c in "${_stack[@]}"; do
     if container_ok "$c"; then
-      _st=$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo "?")
+      if _st="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)"; then
+        _st="${_st//[[:space:]]/}"
+      else
+        _st=""
+      fi
+      [[ -n "$_st" ]] || _st="?"
       ok "${c}: ${_st}"
     else
       warn "${c}: 未运行"

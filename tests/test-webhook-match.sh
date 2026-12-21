@@ -2,10 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DATA_DIR="${DATA_DIR:-/tmp/lnmp-webhook-match-test}"
+DATA_DIR="${DATA_DIR:-${TMPDIR:-/tmp}/lnmp-webhook-match-test-$$}"
 NGINX_CONF="${NGINX_CONF:-${DATA_DIR}/nginx/conf.d}"
 rm -rf "$DATA_DIR"
 mkdir -p "$DATA_DIR"
+serve_pid=""
+trap 'if [[ -n "${serve_pid:-}" ]]; then kill "$serve_pid" 2>/dev/null || true; fi; rm -rf "$DATA_DIR"' EXIT
+export WEBHOOK_SSH_CONFIG="${DATA_DIR}/no-ssh-config"
 # shellcheck disable=SC1091
 . "${ROOT}/lib/common.sh"
 # shellcheck disable=SC1091
@@ -70,6 +73,7 @@ mkdir -p "${DATA_DIR}/outside-dir"
 printf '{}\n' > "${DATA_DIR}/outside-dir/shadow.json"
 ln -s "${DATA_DIR}/outside-dir" "$incoming"
 assert_fail "incoming dir symlink rejected" _webhook_incoming_file_ok "${incoming}/shadow.json"
+rm -f "$incoming"
 _webhook_remember_delivery "abc-123"
 assert_ok "remembered delivery is done" _webhook_delivery_done "abc-123"
 assert_fail "unknown delivery is not done" _webhook_delivery_done "no-such"
@@ -230,7 +234,7 @@ WEBHOOK_PORT="$port" WEBHOOK_BIND=127.0.0.1 WEBHOOK_PATH=/hooks WEBHOOK_PUBLIC_M
 serve_pid=$!
 ready=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -fsS "http://127.0.0.1:${port}/hooks" >/dev/null 2>&1; then
+  if curl --noproxy '*' -fsS "http://127.0.0.1:${port}/hooks" >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -243,7 +247,7 @@ if [[ "$ready" -ne 1 ]]; then
   fail=1
 else
   start_ts="$(python3 -c 'import time; print(time.time())')"
-  http_code="$(curl -sS -o "${DATA_DIR}/hook.out" -w '%{http_code}' \
+  http_code="$(curl --noproxy '*' -sS -o "${DATA_DIR}/hook.out" -w '%{http_code}' \
     -X POST -H 'Content-Type: application/json' -H 'X-GitHub-Delivery: async-test' \
     --data '{}' "http://127.0.0.1:${port}/hooks")"
   end_ts="$(python3 -c 'import time; print(time.time())')"

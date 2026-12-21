@@ -524,7 +524,12 @@ ensure_composer_cache_writable() {
 wait_container_running() {
   local name="$1" max="${2:-45}" i st shown=0
   for ((i = 0; i < max; i++)); do
-    st=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null) || st="missing"
+    if st="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null)"; then
+      st="${st//[[:space:]]/}"
+    else
+      st=""
+    fi
+    [[ -n "$st" ]] || st="missing"
     if [[ "$st" = "running" ]] && docker exec "$name" true &>/dev/null; then
       return 0
     fi
@@ -673,6 +678,7 @@ fix_laravel_readable_for_web() {
     if [[ -d "${base}/storage" ]]; then
       chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
       find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
+      find "${base}/storage" "${base}/bootstrap/cache" -type d ! -perm -020 -exec chmod 770 {} + 2>/dev/null || true
       find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
       setfacl -R  -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
       setfacl -dR -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
