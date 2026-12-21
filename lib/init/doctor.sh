@@ -1,0 +1,1215 @@
+# shellcheck shell=bash
+# ECS 基础设施与配置漂移巡检及安全自愈（init.sh doctor [--fix] [--json]）
+
+# ═══════════════════════════════════════════════
+# 跨模块公共接口轻量兜底（合并 lib/common.sh 统一实现后自动让位）
+# ═══════════════════════════════════════════════
+DOCTOR_JSON="${DOCTOR_JSON:-0}"
+DOCTOR_FIX="${DOCTOR_FIX:-0}"
+DOCTOR_OK_COUNT="${DOCTOR_OK_COUNT:-0}"
+DOCTOR_WARN_COUNT="${DOCTOR_WARN_COUNT:-0}"
+DOCTOR_FAIL_COUNT="${DOCTOR_FAIL_COUNT:-0}"
+DOCTOR_FIXED_COUNT="${DOCTOR_FIXED_COUNT:-0}"
+
+if ! declare -F _json_escape >/dev/null 2>&1; then
+  _json_escape() {
+    local s="${1:-}" out="" i ch ord
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\b'/\\b}"
+    s="${s//$'\f'/\\f}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    if [[ "$s" == *[[:cntrl:]]* ]]; then
+      local LC_ALL=C
+      for ((i = 0; i < ${#s}; i++)); do
+        ch="${s:i:1}"
+        if [[ "$ch" < $'\x20' ]]; then
+          printf -v ord '%d' "'$ch" 2>/dev/null || ord=0
+          printf -v ch '%su%04x' '\' "$ord"
+        fi
+        out+="$ch"
+      done
+      printf '%s' "$out"
+    else
+      printf '%s' "$s"
+    fi
+  }
+fi
+
+if ! declare -F _require_opt_val >/dev/null 2>&1; then
+  _require_opt_val() {
+    local flag_name="$1" argc_remaining="${2:-0}" next_val="${3:-}"
+    if (( argc_remaining < 2 )) || [[ -z "$next_val" ]]; then
+      die "${flag_name} 需要参数"
+    fi
+  }
+fi
+
+if ! declare -F doctor_reset >/dev/null 2>&1; then
+  declare -ga _DOCTOR_IDS=()
+  declare -ga _DOCTOR_STATUSES=()
+  declare -ga _DOCTOR_TITLES=()
+  declare -ga _DOCTOR_DETAILS=()
+  declare -ga _DOCTOR_HINTS=()
+
+  doctor_reset() {
+    DOCTOR_OK_COUNT=0
+    DOCTOR_WARN_COUNT=0
+    DOCTOR_FAIL_COUNT=0
+    DOCTOR_FIXED_COUNT=0
+    _DOCTOR_IDS=()
+    _DOCTOR_STATUSES=()
+    _DOCTOR_TITLES=()
+    _DOCTOR_DETAILS=()
+    _DOCTOR_HINTS=()
+  }
+
+  doctor_record() {
+    local status="$1" cid="$2" title="$3" detail="$4" hint="${5:-}" icon=""
+    case "$status" in
+      ok)
+        DOCTOR_OK_COUNT=$(( DOCTOR_OK_COUNT + 1 ))
+        icon="✓"
+        ;;
+      warn)
+        DOCTOR_WARN_COUNT=$(( DOCTOR_WARN_COUNT + 1 ))
+        icon="!"
+        ;;
+      fail)
+        DOCTOR_FAIL_COUNT=$(( DOCTOR_FAIL_COUNT + 1 ))
+        icon="✗"
+        ;;
+      fixed)
+        DOCTOR_FIXED_COUNT=$(( DOCTOR_FIXED_COUNT + 1 ))
+        icon="⚙ [已修复]"
+        ;;
+      *)
+        die "未知 doctor 状态: ${status}"
+        ;;
+    esac
+    _DOCTOR_IDS+=("$cid")
+    _DOCTOR_STATUSES+=("$status")
+    _DOCTOR_TITLES+=("$title")
+    _DOCTOR_DETAILS+=("$detail")
+    _DOCTOR_HINTS+=("$hint")
+
+    if [[ "${DOCTOR_JSON:-0}" != "1" ]]; then
+      printf '  %s [%s] %s — %s\n' "$icon" "$cid" "$title" "$detail"
+      if [[ -n "$hint" && ( "$status" = "warn" || "$status" = "fail" ) ]]; then
+        printf '      修复建议: %s\n' "$hint"
+      fi
+    fi
+  }
+
+  doctor_emit_summary() {
+    local scope="${1:-init}" i total
+    total="${#_DOCTOR_IDS[@]}"
+    if [[ "${DOCTOR_JSON:-0}" = "1" ]]; then
+      printf '{"scope":"%s","ok":%d,"warn":%d,"fail":%d,"fixed":%d,"checks":[' \
+        "$(_json_escape "$scope")" \
+        "$DOCTOR_OK_COUNT" "$DOCTOR_WARN_COUNT" "$DOCTOR_FAIL_COUNT" "$DOCTOR_FIXED_COUNT"
+      for ((i = 0; i < total; i++)); do
+        (( i > 0 )) && printf ','
+        printf '{"id":"%s","status":"%s","title":"%s","detail":"%s","fix_hint":"%s"}' \
+          "$(_json_escape "${_DOCTOR_IDS[$i]}")" \
+          "$(_json_escape "${_DOCTOR_STATUSES[$i]}")" \
+          "$(_json_escape "${_DOCTOR_TITLES[$i]}")" \
+          "$(_json_escape "${_DOCTOR_DETAILS[$i]}")" \
+          "$(_json_escape "${_DOCTOR_HINTS[$i]}")"
+      done
+      printf ']}\n'
+    else
+      echo ""
+      hr
+      printf '  巡检汇总 (%s): ✓ 通过 %d | ⚙ 已修复 %d | ! 告警 %d | ✗ 失败 %d\n' \
+        "$scope" "$DOCTOR_OK_COUNT" "$DOCTOR_FIXED_COUNT" "$DOCTOR_WARN_COUNT" "$DOCTOR_FAIL_COUNT"
+      hr
+    fi
+    (( DOCTOR_FAIL_COUNT > 0 )) && return 1
+    return 0
+  }
+fi
+
+if ! declare -F lnmp_install_cli_links >/dev/null 2>&1; then
+  lnmp_install_cli_links() {
+    local repo_dir="${1:-}" action="${2:-install}"
+    local bin_dir="${LNMP_BIN_DIR:-/usr/local/bin}"
+    [[ -n "$repo_dir" && -d "$repo_dir" ]] || { echo "✗ 无效仓库目录: ${repo_dir}" >&2; return 1; }
+    repo_dir="$(cd -P "$repo_dir" && pwd)"
+
+    case "$action" in
+      install)
+        [[ -f "${repo_dir}/init.sh" && -f "${repo_dir}/deploy-site.sh" ]] || {
+          echo "✗ 仓库缺少 init.sh 或 deploy-site.sh: ${repo_dir}" >&2
+          return 1
+        }
+        chmod 0755 "${repo_dir}/init.sh" "${repo_dir}/deploy-site.sh" 2>/dev/null || true
+        if [[ -d "${repo_dir}/scripts" ]]; then
+          chmod 0755 "${repo_dir}/scripts"/lnmp-* 2>/dev/null || true
+        fi
+        mkdir -p "$bin_dir" || return 1
+        ln -sfn "${repo_dir}/init.sh" "${bin_dir}/lnmp-init" || return 1
+        ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site.sh" || return 1
+        ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site" || return 1
+        if [[ "$bin_dir" != "$repo_dir" && -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]]; then
+          if [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
+            warn "检测到 ${bin_dir}/lib 旧版复制残留目录；软链模式会自动回溯仓库目录，建议核查后清理 ${bin_dir}/lib"
+          fi
+        fi
+        ok "已创建全局命令软链: ${bin_dir}/{lnmp-init,deploy-site,deploy-site.sh} -> ${repo_dir}"
+        ;;
+      remove)
+        local name
+        for name in lnmp-init deploy-site.sh deploy-site; do
+          if [[ -L "${bin_dir}/${name}" ]]; then
+            rm -f "${bin_dir}/${name}" || return 1
+          fi
+        done
+        ok "已清理全局命令软链 (${bin_dir})"
+        ;;
+      *)
+        echo "✗ 未知软链操作: ${action}（仅支持 install|remove）" >&2
+        return 1
+        ;;
+    esac
+    return 0
+  }
+fi
+
+# ═══════════════════════════════════════════════
+# 巡检辅助工具函数
+# ═══════════════════════════════════════════════
+_doctor_file_mode() {
+  local m
+  m="$(stat -c '%a' "$1" 2>/dev/null || stat -f '%Mp%Lp' "$1" 2>/dev/null || echo "")"
+  while [[ "${#m}" -gt 3 && "${m:0:1}" = "0" ]]; do
+    m="${m:1}"
+  done
+  printf '%s' "$m"
+}
+
+_doctor_file_uid_gid() {
+  stat -c '%u:%g' "$1" 2>/dev/null || stat -f '%u:%g' "$1" 2>/dev/null || echo ""
+}
+
+_doctor_existing_ancestor() {
+  local p="${1:-/}"
+  while [[ ! -e "$p" && "$p" != "/" && "$p" != "." ]]; do
+    p="$(dirname "$p")"
+  done
+  [[ -e "$p" ]] || p="/"
+  printf '%s' "$p"
+}
+
+_doctor_disk_free_pct() {
+  if [[ -n "${LNMP_DOCTOR_DISK_FREE_PCT:-}" ]]; then
+    printf '%s' "$LNMP_DOCTOR_DISK_FREE_PCT"
+    return 0
+  fi
+  local p
+  p="$(_doctor_existing_ancestor "${1:-/}")"
+  df -Pk "$p" 2>/dev/null | awk '
+    NR == 2 {
+      v = $5
+      gsub(/%/, "", v)
+      if (v ~ /^[0-9]+$/) print 100 - v
+    }
+  '
+}
+
+_doctor_inode_free_pct() {
+  if [[ -n "${LNMP_DOCTOR_INODE_FREE_PCT:-}" ]]; then
+    printf '%s' "$LNMP_DOCTOR_INODE_FREE_PCT"
+    return 0
+  fi
+  local p
+  p="$(_doctor_existing_ancestor "${1:-/}")"
+  df -Pi "$p" 2>/dev/null | awk '
+    NR == 1 {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "IUse%" || $i == "%iused") col = i
+      }
+      next
+    }
+    NR == 2 {
+      c = (col > 0) ? col : 5
+      v = $c
+      gsub(/%/, "", v)
+      if (v ~ /^[0-9]+$/) print 100 - v
+    }
+  '
+}
+
+_doctor_resolve_symlink_target() {
+  local link="$1" dir target
+  [[ -L "$link" ]] || return 1
+  if command -v readlink >/dev/null 2>&1 && target="$(readlink -f "$link" 2>/dev/null)" && [[ -n "$target" ]]; then
+    printf '%s' "$target"
+    return 0
+  fi
+  local cur="$link"
+  while [[ -L "$cur" ]]; do
+    dir="$(cd -P "$(dirname "$cur")" 2>/dev/null && pwd)" || return 1
+    cur="$(readlink "$cur" 2>/dev/null)" || return 1
+    [[ "$cur" == /* ]] || cur="${dir}/${cur}"
+  done
+  dir="$(cd -P "$(dirname "$cur")" 2>/dev/null && pwd)" || return 1
+  printf '%s/%s' "$dir" "$(basename "$cur")"
+}
+
+_doctor_check_capacity_metric() {
+  local cid="$1" title="$2" target="$3" free_pct="$4" unit_label="$5" hint="$6"
+  if [[ ! "$free_pct" =~ ^[0-9]+$ ]]; then
+    doctor_record ok "$cid" "$title" "${target} 当前文件系统无 ${unit_label} 百分比统计"
+    return 0
+  fi
+  if (( free_pct < 5 )); then
+    doctor_record fail "$cid" "$title" "${target} ${unit_label}仅剩余 ${free_pct}%（<5% 严重告警）" "$hint"
+  elif (( free_pct < 15 )); then
+    doctor_record warn "$cid" "$title" "${target} ${unit_label}剩余 ${free_pct}%（<15% 预警）" "$hint"
+  else
+    doctor_record ok "$cid" "$title" "${target} ${unit_label}充足（剩余 ${free_pct}%）"
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 1. 磁盘空间、inode 与数据目录属组权限
+# ═══════════════════════════════════════════════
+_doctor_check_disk_and_dirs() {
+  local root_fs="$1" data_dir="$2" is_sandbox="$3"
+  local is_root=0
+  [[ "$(id -u)" -eq 0 ]] && is_root=1
+
+  local root_free root_ifree data_free data_ifree
+  root_free="$(_doctor_disk_free_pct "$root_fs")"
+  root_ifree="$(_doctor_inode_free_pct "$root_fs")"
+  _doctor_check_capacity_metric "disk_root" "根分区磁盘空间" "$root_fs" "$root_free" "可用空间" \
+    "清理 /var/log、/var/trash（saferm -c）或 docker image prune"
+  _doctor_check_capacity_metric "inode_root" "根分区 Inode" "$root_fs" "$root_ifree" "可用 Inode" \
+    "排查小文件堆积目录（如缓存、会话或队列临时文件）"
+
+  data_free="$(_doctor_disk_free_pct "$data_dir")"
+  data_ifree="$(_doctor_inode_free_pct "$data_dir")"
+  _doctor_check_capacity_metric "disk_data" "数据目录磁盘空间" "$data_dir" "$data_free" "可用空间" \
+    "清理 ${data_dir}/backups 历史备份或扩容云盘"
+  _doctor_check_capacity_metric "inode_data" "数据目录 Inode" "$data_dir" "$data_ifree" "可用 Inode" \
+    "清理 ${data_dir}/cache 或无用构建产物"
+
+  # 数据目录与核心子目录权限（logs: 2770，caddy/sites 与 nginx/conf.d: 2775）
+  if [[ ! -d "$data_dir" && -z "${LNMP_SERVICES:-}" ]]; then
+    doctor_record ok "data_dirs" "数据目录与日志权限" "${data_dir} 尚未初始化（按需在安装 LNMP/部署站点时创建）"
+    return 0
+  fi
+
+  local du="${DEVOPS_USER:-devops}" has_du=0 dg="" gid_expect=""
+  if id "$du" &>/dev/null; then
+    has_du=1
+    dg="$(id -gn "$du" 2>/dev/null || printf '%s' "$du")"
+    gid_expect="$(id -g "$du" 2>/dev/null || echo "")"
+  fi
+
+  local -a issues=()
+  local sub
+  for sub in "$data_dir" "${data_dir}/logs" "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d"; do
+    [[ -d "$sub" ]] || issues+=("缺少目录 ${sub}")
+  done
+
+  if [[ -d "${data_dir}/logs" ]]; then
+    local lmode lowner lgid
+    lmode="$(_doctor_file_mode "${data_dir}/logs")"
+    lowner="$(_doctor_file_uid_gid "${data_dir}/logs")"
+    lgid="${lowner#*:}"
+    if [[ "$has_du" -eq 1 ]]; then
+      if [[ "$is_root" -eq 1 ]]; then
+        [[ "$lmode" = "2770" ]] || issues+=("logs 权限为 ${lmode}（应为 2770）")
+        [[ -z "$gid_expect" || "$lgid" = "$gid_expect" ]] || issues+=("logs 属组 GID 为 ${lgid}（应为 ${dg}/${gid_expect}）")
+      else
+        [[ "$lmode" = "2770" || "$lmode" = "770" ]] || issues+=("logs 权限为 ${lmode}（应为 2770/0770）")
+      fi
+    else
+      [[ "$lmode" = "700" ]] || issues+=("logs 权限为 ${lmode}（无 devops 用户时应为 0700）")
+    fi
+  fi
+
+  if [[ "$has_du" -eq 1 ]]; then
+    local sdir smode
+    for sdir in "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d"; do
+      [[ -d "$sdir" ]] || continue
+      smode="$(_doctor_file_mode "$sdir")"
+      if [[ "$is_root" -eq 1 ]]; then
+        [[ "$smode" = "2775" ]] || issues+=("$(basename "$sdir") 权限为 ${smode}（应为 2775）")
+      else
+        [[ "$smode" = "2775" || "$smode" = "775" ]] || issues+=("$(basename "$sdir") 权限为 ${smode}（应为 2775/0775）")
+      fi
+    done
+  fi
+
+  if [[ -d "${data_dir}/nginx/conf.d" ]]; then
+    local sf sm want_sm="640"
+    [[ "$has_du" -eq 0 ]] && want_sm="600"
+    shopt -s nullglob
+    for sf in "${data_dir}/nginx/conf.d"/*.spring-env "${data_dir}/nginx/conf.d"/*.webhook; do
+      [[ -f "$sf" ]] || continue
+      sm="$(_doctor_file_mode "$sf")"
+      [[ "$sm" = "$want_sm" ]] || issues+=("$(basename "$sf") 权限为 ${sm}（应为 0${want_sm}）")
+    done
+    shopt -u nullglob
+  fi
+
+  if [[ "${#issues[@]}" -eq 0 ]]; then
+    doctor_record ok "data_dirs" "数据目录与日志权限" "${data_dir} 核心子目录及 logs 权限正常"
+    return 0
+  fi
+
+  local detail
+  detail="$(IFS='；'; printf '%s' "${issues[*]}")"
+  if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    mkdir -p "${data_dir}/logs" "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" "${data_dir}/www" 2>/dev/null || true
+    if [[ "$has_du" -eq 1 ]]; then
+      chown "root:${dg}" "$data_dir" "${data_dir}/logs" "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null \
+        || chgrp "$dg" "$data_dir" "${data_dir}/logs" "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null || true
+      chmod 0771 "$data_dir" 2>/dev/null || true
+      chmod 2770 "${data_dir}/logs" 2>/dev/null || chmod 0770 "${data_dir}/logs" 2>/dev/null || true
+      chmod 2775 "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null \
+        || chmod 0775 "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null || true
+      find "${data_dir}/caddy/sites" -maxdepth 1 -type f -name '*.caddy' -exec chgrp "$dg" {} + 2>/dev/null || true
+      find "${data_dir}/caddy/sites" -maxdepth 1 -type f -name '*.caddy' -exec chmod 0664 {} + 2>/dev/null || true
+      find "${data_dir}/nginx/conf.d" -maxdepth 1 -type f \( -name '*.spring-env' -o -name '*.webhook' \) -exec chgrp "$dg" {} + 2>/dev/null || true
+      find "${data_dir}/nginx/conf.d" -maxdepth 1 -type f \( -name '*.spring-env' -o -name '*.webhook' \) -exec chmod 0640 {} + 2>/dev/null || true
+    else
+      chmod 0700 "${data_dir}/logs" 2>/dev/null || true
+      chmod 0755 "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null || true
+      find "${data_dir}/nginx/conf.d" -maxdepth 1 -type f \( -name '*.spring-env' -o -name '*.webhook' \) -exec chmod 0600 {} + 2>/dev/null || true
+    fi
+    doctor_record fixed "data_dirs" "数据目录与日志权限" "已自动修复: ${detail}"
+  else
+    doctor_record warn "data_dirs" "数据目录与日志权限" "$detail" "执行 init.sh doctor --fix 自动修复目录与属组权限"
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 2. 配置文件安全性（lnmp-env.conf 与 lnmp-secrets.conf）
+# ═══════════════════════════════════════════════
+_doctor_check_configs() {
+  local conf_file="$1" secrets_file="$2" is_sandbox="$3"
+  local is_root=0
+  [[ "$(id -u)" -eq 0 ]] && is_root=1
+  local du="${DEVOPS_USER:-devops}" dg="" has_du=0
+  if id "$du" &>/dev/null; then
+    has_du=1
+    dg="$(id -gn "$du" 2>/dev/null || printf '%s' "$du")"
+  fi
+
+  if [[ ! -f "$conf_file" ]]; then
+    doctor_record warn "conf_env" "主配置文件" "${conf_file} 尚未生成" "执行 init.sh 安装组件后自动生成"
+  elif [[ ! -r "$conf_file" ]]; then
+    doctor_record fail "conf_env" "主配置文件" "${conf_file} 当前不可读" "检查文件属主与权限（建议 root:${dg:-root} 0640）"
+  else
+    local cmode
+    cmode="$(_doctor_file_mode "$conf_file")"
+    if [[ "$cmode" =~ [2367]$ ]]; then
+      if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+        if [[ "$has_du" -eq 1 ]]; then
+          chown "root:${dg}" "$conf_file" 2>/dev/null || chgrp "$dg" "$conf_file" 2>/dev/null || true
+          chmod 0640 "$conf_file"
+        else
+          chown 0:0 "$conf_file" 2>/dev/null || true
+          chmod 0600 "$conf_file"
+        fi
+        doctor_record fixed "conf_env" "主配置文件" "已收敛 ${conf_file} 过宽权限（原 ${cmode}）"
+      else
+        doctor_record fail "conf_env" "主配置文件" "${conf_file} 权限过宽（${cmode}，含全局写位）" "执行 init.sh doctor --fix"
+      fi
+    else
+      doctor_record ok "conf_env" "主配置文件" "${conf_file} 可读且权限正常 (${cmode})"
+    fi
+  fi
+
+  if [[ ! -f "$secrets_file" ]]; then
+    if has_service "mysql" || has_service "postgres" || has_service "redis"; then
+      doctor_record fail "conf_secrets" "密钥配置文件" "已启用数据库/缓存服务但缺少 ${secrets_file}" \
+        "检查 /etc/lnmp-secrets.conf 或重新配置数据库口令"
+    else
+      doctor_record ok "conf_secrets" "密钥配置文件" "${secrets_file} 尚未创建（当前未启用本地数据库/Redis）"
+    fi
+    return 0
+  fi
+
+  local smode sowner bad_sec=0
+  smode="$(_doctor_file_mode "$secrets_file")"
+  sowner="$(_doctor_file_uid_gid "$secrets_file")"
+  [[ "$smode" = "600" ]] || bad_sec=1
+  if [[ "$is_root" -eq 1 && "$sowner" != "0:0" ]]; then
+    bad_sec=1
+  fi
+
+  if [[ "$bad_sec" -eq 0 ]]; then
+    doctor_record ok "conf_secrets" "密钥配置文件" "${secrets_file} 权限合规 (${sowner} 0${smode})"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    chown 0:0 "$secrets_file" 2>/dev/null || true
+    chmod 0600 "$secrets_file"
+    local after_mode after_owner
+    after_mode="$(_doctor_file_mode "$secrets_file")"
+    after_owner="$(_doctor_file_uid_gid "$secrets_file")"
+    if [[ "$after_mode" = "600" ]] && { [[ "$is_root" -eq 0 ]] || [[ "$after_owner" = "0:0" ]]; }; then
+      doctor_record fixed "conf_secrets" "密钥配置文件" "已修复 ${secrets_file} 为 0600（原 ${sowner} 0${smode}）"
+    else
+      doctor_record fail "conf_secrets" "密钥配置文件" "无法修复 ${secrets_file}（当前 ${after_owner} 0${after_mode}）" \
+        "使用 root 执行 chown root:root ${secrets_file} && chmod 0600 ${secrets_file}"
+    fi
+  else
+    doctor_record fail "conf_secrets" "密钥配置文件" "${secrets_file} 权限漂移为 ${sowner} 0${smode}（必须为 root:root 0600）" \
+      "执行 init.sh doctor --fix 或 chmod 0600 ${secrets_file}"
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 3. 部署账号、口令周期、组隔离、特权包装器与全局软链
+# ═══════════════════════════════════════════════
+_doctor_read_chage_max_days() {
+  local u="$1" max_days=""
+  if [[ -n "${LNMP_DOCTOR_FAKE_CHAGE_MAX:-}" ]]; then
+    printf '%s' "$LNMP_DOCTOR_FAKE_CHAGE_MAX"
+    return 0
+  fi
+  if [[ "$(id -u)" -ne 0 ]]; then
+    return 0
+  fi
+  if command -v getent >/dev/null 2>&1; then
+    max_days="$(getent shadow "$u" 2>/dev/null | cut -d: -f5 || true)"
+  fi
+  if [[ -z "$max_days" ]] && command -v chage >/dev/null 2>&1; then
+    max_days="$(LC_ALL=C chage -l "$u" 2>/dev/null | awk -F: '/Maximum number of days/ {gsub(/[[:space:]]/, "", $2); print $2}' || true)"
+  fi
+  printf '%s' "$max_days"
+}
+
+_doctor_check_accounts_and_wrappers() {
+  local libexec_dir="$1" bin_dir="$2" is_sandbox="$3"
+  local is_root=0
+  [[ "$(id -u)" -eq 0 ]] && is_root=1
+  local du="${DEVOPS_USER:-devops}"
+
+  # 3a. DEVOPS_USER 是否存在
+  if ! id "$du" &>/dev/null; then
+    doctor_record warn "devops_account" "部署账号" "用户 ${du} 尚未创建" "执行 init.sh install devops 创建部署用户"
+  else
+    doctor_record ok "devops_account" "部署账号" "用户 ${du} 已就绪 (uid=$(id -u "$du"))"
+
+    # 3b. 口令过期周期 (chage)
+    local max_days
+    max_days="$(_doctor_read_chage_max_days "$du")"
+    if [[ "$max_days" =~ ^[0-9]+$ ]] && (( max_days > 0 && max_days <= 365 )); then
+      if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+        if declare -F _account_passwd_ready >/dev/null 2>&1; then
+          _account_passwd_ready "$du" >/dev/null 2>&1 || true
+        else
+          chage -m 0 -M 99999 -E -1 -d "$(date +%F)" "$du" >/dev/null 2>&1 || true
+        fi
+        doctor_record fixed "devops_chage" "部署账号口令周期" "已解除 ${du} 的 ${max_days} 天强制过期周期（改为 99999）"
+      else
+        doctor_record warn "devops_chage" "部署账号口令周期" \
+          "用户 ${du} 设了 ${max_days} 天口令过期，过期后 PAM 将阻断定时任务与 sudo -n" \
+          "执行 init.sh doctor --fix 或 chage -m 0 -M 99999 -E -1 ${du}"
+      fi
+    else
+      doctor_record ok "devops_chage" "部署账号口令周期" "用户 ${du} 无危险短期口令过期限制"
+    fi
+
+    # 3c. docker 组隔离 & GID 33 共享组
+    local gnames gids in_docker=0 in_gid33=0 need_gid33=0
+    gnames=" $(id -nG "$du" 2>/dev/null || true) "
+    gids=" $(id -G "$du" 2>/dev/null || true) "
+    [[ "$gnames" == *" docker "* ]] && in_docker=1
+    [[ "$gids" == *" 33 "* ]] && in_gid33=1
+    if [[ "$is_sandbox" -eq 0 && "$is_root" -eq 1 ]]; then
+      if has_service "php" || getent group 33 >/dev/null 2>&1; then
+        need_gid33=1
+      fi
+    elif [[ "${LNMP_DOCTOR_CHECK_GID33:-0}" = "1" ]]; then
+      need_gid33=1
+    fi
+
+    if [[ "$in_docker" -eq 1 ]]; then
+      if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+        if declare -F _drop_devops_docker_group >/dev/null 2>&1; then
+          _drop_devops_docker_group >/dev/null 2>&1 || true
+        else
+          gpasswd -d "$du" docker >/dev/null 2>&1 || true
+        fi
+        if [[ "$need_gid33" -eq 1 && "$in_gid33" -eq 0 ]]; then
+          getent group 33 >/dev/null 2>&1 || groupadd -g 33 lnmp-php >/dev/null 2>&1 || true
+          local php_g
+          php_g="$(getent group 33 2>/dev/null | cut -d: -f1 || true)"
+          [[ -n "$php_g" ]] && usermod -aG "$php_g" "$du" >/dev/null 2>&1 || true
+        fi
+        doctor_record fixed "devops_groups" "部署账号组权限隔离" "已将 ${du} 移出高危 docker 组（改走特权包装器）"
+      else
+        doctor_record fail "devops_groups" "部署账号组权限隔离" \
+          "用户 ${du} 处于 docker 组，存在容器挂载逃逸至宿主机 root 风险" \
+          "执行 init.sh doctor --fix 移除 docker 组并启用特权包装器"
+      fi
+    elif [[ "$need_gid33" -eq 1 && "$in_gid33" -eq 0 ]]; then
+      if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+        getent group 33 >/dev/null 2>&1 || groupadd -g 33 lnmp-php >/dev/null 2>&1 || true
+        local php_g
+        php_g="$(getent group 33 2>/dev/null | cut -d: -f1 || true)"
+        [[ -n "$php_g" ]] && usermod -aG "$php_g" "$du" >/dev/null 2>&1 || true
+        doctor_record fixed "devops_groups" "部署账号组权限隔离" "已将 ${du} 加入 GID 33 Web 共享组 (${php_g:-33}) 且不在 docker 组"
+      else
+        doctor_record warn "devops_groups" "部署账号组权限隔离" \
+          "用户 ${du} 尚未加入 GID 33 (www-data/lnmp-php) 组，可能导致 Laravel storage 属组协作异常" \
+          "执行 init.sh doctor --fix 自动补齐 GID 33 组关系"
+      fi
+    else
+      doctor_record ok "devops_groups" "部署账号组权限隔离" "用户 ${du} 未加入 docker 组，组边界安全"
+    fi
+  fi
+
+  # 3d. /usr/local/libexec/{lnmp-docker,lnmp-horizon} 同步与 root:root 0755 检查
+  local -a wrap_issues=()
+  local w src dst wmode wowner
+  for w in lnmp-docker lnmp-horizon; do
+    src="${SCRIPT_DIR}/scripts/${w}"
+    dst="${libexec_dir}/${w}"
+    if [[ ! -f "$dst" || -L "$dst" ]]; then
+      wrap_issues+=("${dst} 未安装或为非常规文件")
+      continue
+    fi
+    wmode="$(_doctor_file_mode "$dst")"
+    wowner="$(_doctor_file_uid_gid "$dst")"
+    [[ "$wmode" = "755" ]] || wrap_issues+=("${w} 权限为 0${wmode}（应为 0755）")
+    if [[ "$is_root" -eq 1 && "$wowner" != "0:0" ]]; then
+      wrap_issues+=("${w} 属主为 ${wowner}（应为 root:root）")
+    fi
+    if [[ -f "$src" ]] && ! cmp -s "$src" "$dst"; then
+      wrap_issues+=("${w} 与仓库脚本版本不同步")
+    fi
+  done
+
+  if [[ "${#wrap_issues[@]}" -eq 0 ]]; then
+    doctor_record ok "priv_wrappers" "特权包装器" "lnmp-docker 与 lnmp-horizon 已同步且权限为 0755"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    mkdir -p "$libexec_dir"
+    chmod 0755 "$libexec_dir" 2>/dev/null || true
+    local fix_ok=1
+    for w in lnmp-docker lnmp-horizon; do
+      src="${SCRIPT_DIR}/scripts/${w}"
+      dst="${libexec_dir}/${w}"
+      [[ -f "$src" ]] || { fix_ok=0; continue; }
+      rm -f "$dst"
+      cp "$src" "$dst" || { fix_ok=0; continue; }
+      chown 0:0 "$dst" 2>/dev/null || true
+      chmod 0755 "$dst" || fix_ok=0
+    done
+    if [[ "$is_sandbox" -eq 0 && "$is_root" -eq 1 ]] && command -v visudo >/dev/null 2>&1; then
+      local sudo_tmp
+      sudo_tmp="$(umask 077 && mktemp)"
+      {
+        printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "$du"
+        printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "$du"
+      } > "$sudo_tmp"
+      chmod 0440 "$sudo_tmp"
+      if visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
+        mv -f "$sudo_tmp" /etc/sudoers.d/lnmp-docker
+        chmod 0440 /etc/sudoers.d/lnmp-docker
+      else
+        rm -f "$sudo_tmp"
+      fi
+    fi
+    if [[ "$fix_ok" -eq 1 ]]; then
+      doctor_record fixed "priv_wrappers" "特权包装器" "已同步安装 lnmp-docker 与 lnmp-horizon (0755)"
+    else
+      doctor_record fail "priv_wrappers" "特权包装器" "同步特权包装器失败: $(IFS='；'; printf '%s' "${wrap_issues[*]}")" \
+        "检查仓库 scripts/lnmp-* 与 ${libexec_dir} 写权限"
+    fi
+  else
+    doctor_record warn "priv_wrappers" "特权包装器" "$(IFS='；'; printf '%s' "${wrap_issues[*]}")" \
+      "执行 init.sh doctor --fix 同步特权包装器"
+  fi
+
+  # 3e. 全局软链 /usr/local/bin/{lnmp-init,deploy-site.sh,deploy-site}
+  local -a link_issues=()
+  local repo_real target_init target_deploy got_target
+  repo_real="$(cd -P "$SCRIPT_DIR" && pwd)"
+  target_init="${repo_real}/init.sh"
+  target_deploy="${repo_real}/deploy-site.sh"
+
+  if [[ -L "${bin_dir}/init" ]]; then
+    got_target="$(_doctor_resolve_symlink_target "${bin_dir}/init" || true)"
+    if [[ "$got_target" = "$target_init" ]]; then
+      link_issues+=("检测到危险软链 ${bin_dir}/init（应命名为 lnmp-init）")
+    fi
+  fi
+
+  if [[ ! -L "${bin_dir}/lnmp-init" ]] || [[ "$(_doctor_resolve_symlink_target "${bin_dir}/lnmp-init" || true)" != "$target_init" ]]; then
+    link_issues+=("缺少或未对齐 ${bin_dir}/lnmp-init")
+  fi
+  if [[ ! -L "${bin_dir}/deploy-site.sh" ]] || [[ "$(_doctor_resolve_symlink_target "${bin_dir}/deploy-site.sh" || true)" != "$target_deploy" ]]; then
+    link_issues+=("缺少或未对齐 ${bin_dir}/deploy-site.sh")
+  fi
+  if [[ ! -L "${bin_dir}/deploy-site" ]] || [[ "$(_doctor_resolve_symlink_target "${bin_dir}/deploy-site" || true)" != "$target_deploy" ]]; then
+    link_issues+=("缺少或未对齐 ${bin_dir}/deploy-site")
+  fi
+
+  if [[ "${#link_issues[@]}" -eq 0 ]]; then
+    doctor_record ok "cli_links" "全局命令软链" "${bin_dir}/{lnmp-init,deploy-site.sh,deploy-site} 已就绪"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    if [[ -L "${bin_dir}/init" && "$(_doctor_resolve_symlink_target "${bin_dir}/init" || true)" = "$target_init" ]]; then
+      rm -f "${bin_dir}/init"
+    fi
+    if LNMP_BIN_DIR="$bin_dir" lnmp_install_cli_links "$SCRIPT_DIR" install >/dev/null 2>&1; then
+      doctor_record fixed "cli_links" "全局命令软链" "已在 ${bin_dir} 注册 lnmp-init、deploy-site.sh、deploy-site"
+    else
+      doctor_record fail "cli_links" "全局命令软链" "注册全局软链失败: $(IFS='；'; printf '%s' "${link_issues[*]}")" \
+        "使用 root 执行 init.sh link"
+    fi
+  else
+    doctor_record warn "cli_links" "全局命令软链" "$(IFS='；'; printf '%s' "${link_issues[*]}")" \
+      "执行 init.sh link 或 init.sh doctor --fix"
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 4. SSH 与防火墙一致性
+# ═══════════════════════════════════════════════
+_doctor_firewalld_port_open() {
+  local zone="$1" port="$2"
+  firewall-cmd --zone="$zone" --query-port="${port}/tcp" >/dev/null 2>&1 && return 0
+  if [[ "$port" = "22" ]] && firewall-cmd --zone="$zone" --query-service=ssh >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$port" = "80" ]] && firewall-cmd --zone="$zone" --query-service=http >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$port" = "443" ]] && firewall-cmd --zone="$zone" --query-service=https >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+_doctor_ufw_port_open() {
+  local status_txt="$1" port="$2"
+  grep -qE "(^|[[:space:]])${port}(/tcp)?[[:space:]]+ALLOW" <<< "$status_txt" && return 0
+  if [[ "$port" = "22" ]] && grep -qiE '(^|[[:space:]])(OpenSSH|ssh)[[:space:]]+ALLOW' <<< "$status_txt"; then
+    return 0
+  fi
+  return 1
+}
+
+_doctor_check_ssh_and_firewall() {
+  local is_sandbox="$1"
+  if [[ "$is_sandbox" -eq 1 && "${LNMP_DOCTOR_TEST_DAEMONS:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  local is_root=0
+  [[ "$(id -u)" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]] && is_root=1
+
+  # 4a. sshd -t 语法校验
+  if command -v sshd >/dev/null 2>&1 && [[ "$is_root" -eq 1 ]]; then
+    declare -F _sshd_ensure_rundir >/dev/null 2>&1 && _sshd_ensure_rundir
+    local sshd_err=""
+    if sshd_err="$(sshd -t 2>&1)"; then
+      doctor_record ok "sshd_syntax" "SSHD 配置语法" "sshd -t 校验通过"
+    else
+      doctor_record fail "sshd_syntax" "SSHD 配置语法" "sshd -t 校验失败: ${sshd_err:-未知语法错误}" \
+        "检查 /etc/ssh/sshd_config 及 /etc/ssh/sshd_config.d/*.conf"
+    fi
+
+    # 4b. 当前 sshd 生效/监听端口与配置 SSH_PORT 一致性
+    local want_port="${SSH_PORT:-22}" eff_ports=""
+    if declare -F _sshd_effective_ports >/dev/null 2>&1; then
+      eff_ports="$(_sshd_effective_ports | paste -sd ',' - 2>/dev/null || true)"
+    fi
+    [[ -n "$eff_ports" ]] || eff_ports="$want_port"
+    local port_match=0
+    case ",${eff_ports}," in
+      *",${want_port},"*) port_match=1 ;;
+    esac
+    if [[ "$port_match" -eq 0 ]]; then
+      doctor_record warn "ssh_port_consistency" "SSH 端口一致性" \
+        "sshd 配置生效端口 (${eff_ports}) 与 lnmp-env SSH_PORT (${want_port}) 不一致" \
+        "执行 init.sh install ssh --ssh-port=${want_port} 同步"
+    elif declare -F _ssh_port_is_listening >/dev/null 2>&1 && ( command -v ss >/dev/null 2>&1 || command -v netstat >/dev/null 2>&1 || [[ -r /proc/net/tcp ]] ); then
+      if _ssh_port_is_listening "$want_port"; then
+        doctor_record ok "ssh_port_consistency" "SSH 端口一致性" "SSH 端口 ${want_port} 配置与实际监听一致"
+      else
+        doctor_record warn "ssh_port_consistency" "SSH 端口一致性" \
+          "SSH_PORT=${want_port} 已写入配置，但未检测到端口处于 LISTEN 状态（可能使用 systemd ssh.socket 按需激活）" \
+          "核查 systemctl status sshd / ssh.socket"
+      fi
+    else
+      doctor_record ok "ssh_port_consistency" "SSH 端口一致性" "SSH 生效端口 ${eff_ports} 与配置一致"
+    fi
+  fi
+
+  # 4c. 激活态 firewalld / ufw 端口放行检查
+  local need_web=0
+  if has_service "php" || has_service "caddy" || container_ok "php" || container_ok "caddy"; then
+    need_web=1
+  fi
+
+  local -a check_ports=()
+  local p
+  if declare -F _firewall_ssh_ports_to_allow >/dev/null 2>&1; then
+    while IFS= read -r p; do
+      [[ -n "$p" ]] && check_ports+=("$p")
+    done < <(_firewall_ssh_ports_to_allow)
+  else
+    check_ports+=("${SSH_PORT:-22}")
+  fi
+  if [[ "$need_web" -eq 1 ]]; then
+    check_ports+=(80 443)
+  fi
+
+  if is_firewall_on; then
+    local zone missing_fw=()
+    zone="$(_firewall_target_zones | head -n 1 || echo "public")"
+    [[ -n "$zone" ]] || zone="public"
+    for p in "${check_ports[@]}"; do
+      _doctor_firewalld_port_open "$zone" "$p" || missing_fw+=("${p}/tcp")
+    done
+    if [[ "${#missing_fw[@]}" -eq 0 ]]; then
+      doctor_record ok "firewall_ports" "防火墙端口放行" "firewalld (${zone}) 已放行必需端口: ${check_ports[*]}"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      local fw_ok=1
+      for p in "${check_ports[@]}"; do
+        _firewall_allow_port "$p" >/dev/null 2>&1 || fw_ok=0
+      done
+      firewall-cmd --reload >/dev/null 2>&1 || fw_ok=0
+      if [[ "$fw_ok" -eq 1 ]]; then
+        doctor_record fixed "firewall_ports" "防火墙端口放行" "已在 firewalld 放行缺失端口: ${missing_fw[*]}"
+      else
+        doctor_record fail "firewall_ports" "防火墙端口放行" "firewalld 自动放行失败: ${missing_fw[*]}" \
+          "手工执行 firewall-cmd --permanent --add-port=... && firewall-cmd --reload"
+      fi
+    else
+      doctor_record fail "firewall_ports" "防火墙端口放行" \
+        "firewalld (${zone}) 未放行端口: ${missing_fw[*]}（可能导致 SSH 锁死或 Web 不通）" \
+        "执行 init.sh doctor --fix 自动补齐放行规则"
+    fi
+  elif declare -F _ufw_is_active >/dev/null 2>&1 && _ufw_is_active; then
+    local ufw_txt missing_ufw=()
+    ufw_txt="$(ufw status 2>/dev/null || true)"
+    for p in "${check_ports[@]}"; do
+      _doctor_ufw_port_open "$ufw_txt" "$p" || missing_ufw+=("${p}/tcp")
+    done
+    if [[ "${#missing_ufw[@]}" -eq 0 ]]; then
+      doctor_record ok "firewall_ports" "防火墙端口放行" "ufw 已放行必需端口: ${check_ports[*]}"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      for p in "${check_ports[@]}"; do
+        _ufw_allow_port "$p" >/dev/null 2>&1 || true
+      done
+      doctor_record fixed "firewall_ports" "防火墙端口放行" "已在 ufw 放行缺失端口: ${missing_ufw[*]}"
+    else
+      doctor_record fail "firewall_ports" "防火墙端口放行" "ufw 未放行端口: ${missing_ufw[*]}" \
+        "执行 init.sh doctor --fix 或 ufw allow <port>/tcp"
+    fi
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 5. Docker、daemon.json、LNMP 容器栈、php-confd 卷与 ACME 定时任务
+# ═══════════════════════════════════════════════
+_doctor_validate_daemon_json() {
+  local file="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" <<'PY'
+import json, re, sys
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as e:
+    print(f"INVALID_JSON:{e}")
+    sys.exit(2)
+if not isinstance(data, dict):
+    print("INVALID_JSON:root must be JSON object")
+    sys.exit(2)
+re_url = re.compile(r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]*)?$")
+mirrors = data.get("registry-mirrors")
+if mirrors is not None:
+    if not isinstance(mirrors, list):
+        print("BAD_MIRRORS:registry-mirrors must be array")
+        sys.exit(3)
+    bad = [str(m) for m in mirrors if not isinstance(m, str) or m == "-" or not re_url.match(m)]
+    if bad:
+        print("BAD_MIRRORS:" + ",".join(bad))
+        sys.exit(3)
+print("OK")
+PY
+    return $?
+  fi
+  return 0
+}
+
+_doctor_sanitize_daemon_json_mirrors() {
+  local file="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$file" <<'PY'
+import json, os, re, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(1)
+re_url = re.compile(r"^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~:/?#@!$&()*+,;=%-]*)?$")
+mirrors = data.get("registry-mirrors")
+if isinstance(mirrors, list):
+    valid = [m.rstrip("/") for m in mirrors if isinstance(m, str) and m != "-" and re_url.match(m)]
+    if valid:
+        data["registry-mirrors"] = valid
+    else:
+        data.pop("registry-mirrors", None)
+else:
+    data.pop("registry-mirrors", None)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+
+_doctor_check_docker_and_lnmp() {
+  local daemon_json="$1" data_dir="$2" acme_bin="$3" is_sandbox="$4"
+  local compose_file="${data_dir}/docker-compose.yml"
+
+  # 5a. daemon.json 文件合法性与 registry-mirrors URL 格式检查（沙箱与真实环境均可测）
+  if [[ -f "$daemon_json" ]]; then
+    local dj_out="" dj_rc=0
+    dj_out="$(_doctor_validate_daemon_json "$daemon_json" 2>&1)" || dj_rc=$?
+    if [[ "$dj_rc" -eq 0 ]]; then
+      doctor_record ok "docker_daemon_json" "Docker daemon.json" "${daemon_json} JSON 语法与镜像源格式合法"
+    elif [[ "$dj_rc" -eq 3 && "${DOCTOR_FIX:-0}" = "1" ]]; then
+      if _doctor_sanitize_daemon_json_mirrors "$daemon_json" >/dev/null 2>&1; then
+        if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
+          systemctl restart docker >/dev/null 2>&1 || true
+        fi
+        doctor_record fixed "docker_daemon_json" "Docker daemon.json" "已剔除 ${daemon_json} 中非法的 registry-mirrors 条目 (${dj_out#BAD_MIRRORS:})"
+      else
+        doctor_record fail "docker_daemon_json" "Docker daemon.json" "${daemon_json} 包含非法镜像源: ${dj_out#BAD_MIRRORS:}" \
+          "修正 ${daemon_json} 中的 registry-mirrors URL"
+      fi
+    elif [[ "$dj_rc" -eq 3 ]]; then
+      doctor_record fail "docker_daemon_json" "Docker daemon.json" "${daemon_json} 包含非法镜像源: ${dj_out#BAD_MIRRORS:}" \
+        "执行 init.sh doctor --fix 自动清理非法镜像源"
+    else
+      doctor_record fail "docker_daemon_json" "Docker daemon.json" "${daemon_json} JSON 语法损坏 (${dj_out#INVALID_JSON:})" \
+        "手工修复 ${daemon_json} JSON 语法后重启 docker"
+    fi
+  fi
+
+  # 5b. PHP php-confd 编排卷检查（当配置了 php 且存在 docker-compose.yml 时）
+  if has_service "php" && [[ -f "$compose_file" ]]; then
+    if grep -q 'php-confd:/usr/local/etc/php/conf.d' "$compose_file" 2>/dev/null; then
+      doctor_record ok "php_confd_volume" "PHP 扩展配置持久化卷" "${compose_file} 已挂载 php-confd 持久化卷"
+    else
+      doctor_record warn "php_confd_volume" "PHP 扩展配置持久化卷" \
+        "${compose_file} 缺少 php-confd:/usr/local/etc/php/conf.d 卷挂载，重建容器将丢失扩展 ini" \
+        "执行 init.sh update lnmp php 重新生成编排并同步扩展卷"
+    fi
+  fi
+
+  # 5c. ACME 每日续期脚本与定时任务检查
+  if has_service "acme"; then
+    local acme_issues=()
+    if [[ ! -f "$acme_bin" ]]; then
+      acme_issues+=("缺少 ${acme_bin}")
+    elif [[ ! -x "$acme_bin" ]]; then
+      acme_issues+=("${acme_bin} 缺少可执行权限")
+    fi
+    if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] && command -v crontab >/dev/null 2>&1; then
+      local root_cron
+      root_cron="$(crontab -l 2>/dev/null || true)"
+      [[ "$root_cron" == *"acme-renew.sh"* ]] || acme_issues+=("root crontab 缺少 acme-renew.sh 每日任务")
+    fi
+
+    if [[ "${#acme_issues[@]}" -eq 0 ]]; then
+      doctor_record ok "acme_cron" "ACME 自动续期任务" "${acme_bin} 与定时续期配置完整"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] && declare -F _setup_acme_cron >/dev/null 2>&1; then
+        DATA_DIR="$data_dir" _setup_acme_cron >/dev/null 2>&1 || true
+      elif [[ -f "$acme_bin" ]]; then
+        chmod 0755 "$acme_bin" 2>/dev/null || true
+      fi
+      if [[ -x "$acme_bin" ]]; then
+        doctor_record fixed "acme_cron" "ACME 自动续期任务" "已修复 ACME 续期脚本与定时任务"
+      else
+        doctor_record warn "acme_cron" "ACME 自动续期任务" "$(IFS='；'; printf '%s' "${acme_issues[*]}")" \
+          "执行 init.sh install acme 重建续期脚本与 cron"
+      fi
+    else
+      doctor_record warn "acme_cron" "ACME 自动续期任务" "$(IFS='；'; printf '%s' "${acme_issues[*]}")" \
+        "执行 init.sh doctor --fix 或 init.sh install acme"
+    fi
+  fi
+
+  # 以下运行态容器检查仅在非沙箱或显式开启守护进程测试时执行
+  if [[ "$is_sandbox" -eq 1 && "${LNMP_DOCTOR_TEST_DAEMONS:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  local need_docker=0
+  if [[ -n "${LNMP_SERVICES:-}" || -f "$daemon_json" ]] || command -v docker >/dev/null 2>&1; then
+    need_docker=1
+  fi
+  [[ "$need_docker" -eq 1 ]] || return 0
+
+  if is_docker_ok; then
+    doctor_record ok "docker_service" "Docker 引擎状态" "Docker 守护进程运行正常"
+  elif command -v docker >/dev/null 2>&1 && [[ "${DOCTOR_FIX:-0}" = "1" && "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
+    systemctl start docker >/dev/null 2>&1 || true
+    if is_docker_ok; then
+      doctor_record fixed "docker_service" "Docker 引擎状态" "已启动停止的 Docker 守护进程"
+    else
+      doctor_record fail "docker_service" "Docker 引擎状态" "Docker 已安装但守护进程无法启动" \
+        "检查 journalctl -u docker.service"
+    fi
+  elif [[ -n "${LNMP_SERVICES:-}" ]]; then
+    doctor_record fail "docker_service" "Docker 引擎状态" "已配置 LNMP_SERVICES (${LNMP_SERVICES}) 但 Docker 未就绪" \
+      "执行 systemctl start docker 或 init.sh install docker"
+  else
+    doctor_record warn "docker_service" "Docker 引擎状态" "Docker 未运行或当前用户无权访问 docker.sock" \
+      "使用 root 执行巡检或启动 docker 服务"
+  fi
+
+  if declare -F _is_docker_compose_v2 >/dev/null 2>&1 && _is_docker_compose_v2; then
+    doctor_record ok "compose_v2" "Docker Compose v2" "Compose v2 可用"
+  elif [[ -n "${LNMP_SERVICES:-}" ]]; then
+    doctor_record fail "compose_v2" "Docker Compose v2" "未检测到可用的 Docker Compose v2" \
+      "执行 init.sh install docker 自动补装 Compose v2"
+  fi
+
+  is_docker_ok || return 0
+
+  # 检查已配置 LNMP_SERVICES 容器及额外 PHP 容器的 running/healthy 状态
+  local -a cnames=()
+  local svc _ev
+  for svc in caddy php mysql postgres redis acme phpmyadmin; do
+    has_service "$svc" && cnames+=("lnmp-${svc}")
+  done
+  if has_service "php" && declare -F _php_extra_list >/dev/null 2>&1; then
+    while IFS= read -r _ev; do
+      [[ -n "$_ev" ]] && cnames+=("$(_php_container_name "$_ev")")
+    done < <(_php_extra_list)
+  fi
+
+  local cname cstate status_part health_part
+  for cname in ${cnames[@]+"${cnames[@]}"}; do
+    cstate="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo "missing|none")"
+    status_part="${cstate%%|*}"
+    health_part="${cstate#*|}"
+    if [[ "$status_part" = "running" && "$health_part" != "unhealthy" ]]; then
+      if [[ "$health_part" = "starting" ]]; then
+        doctor_record warn "container_${cname}" "容器 ${cname}" "运行中，健康检查仍在启动 (starting)" \
+          "稍后复查 docker ps 或查看 docker logs ${cname}"
+      else
+        doctor_record ok "container_${cname}" "容器 ${cname}" "运行正常 (status=${status_part}, health=${health_part})"
+      fi
+    elif [[ "$status_part" != "missing" && "${DOCTOR_FIX:-0}" = "1" ]]; then
+      docker start "$cname" >/dev/null 2>&1 || true
+      cstate="$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cname" 2>/dev/null || echo "missing|none")"
+      status_part="${cstate%%|*}"
+      health_part="${cstate#*|}"
+      if [[ "$status_part" = "running" && "$health_part" != "unhealthy" ]]; then
+        doctor_record fixed "container_${cname}" "容器 ${cname}" "已自动恢复启动容器 ${cname}"
+      else
+        doctor_record fail "container_${cname}" "容器 ${cname}" "容器异常且自动拉起未就绪 (status=${status_part}, health=${health_part})" \
+          "检查 docker logs ${cname}"
+      fi
+    else
+      doctor_record fail "container_${cname}" "容器 ${cname}" "容器未正常运行 (status=${status_part}, health=${health_part})" \
+        "执行 init.sh doctor --fix 或 init.sh install ${cname#lnmp-}"
+    fi
+  done
+
+  if has_service "php" && declare -F _php_confd_vol_docker >/dev/null 2>&1; then
+    local confd_vol
+    confd_vol="$(DATA_DIR="$data_dir" _php_confd_vol_docker "${PHP_VERSION:-8.3}")"
+    if docker volume inspect "$confd_vol" >/dev/null 2>&1; then
+      doctor_record ok "php_confd_docker_vol" "PHP conf.d 数据卷" "Docker 数据卷 ${confd_vol} 已存在"
+    else
+      doctor_record warn "php_confd_docker_vol" "PHP conf.d 数据卷" "Docker 数据卷 ${confd_vol} 不存在" \
+        "执行 init.sh update lnmp php 初始化扩展与配置卷"
+    fi
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 6. Node / fnm / Corepack / PM2 systemd override
+# ═══════════════════════════════════════════════
+_doctor_check_node_and_pm2() {
+  local fnm_dir="$1" node_marker="$2" pm2_marker="$3" systemd_dir="$4" is_sandbox="$5"
+  local du="${DEVOPS_USER:-devops}"
+
+  # 6a. /usr/local/fnm 目录与二进制权限（防止 0700 导致 devops 无法执行）
+  if [[ -d "$fnm_dir" || -f "$node_marker" ]]; then
+    if [[ ! -d "$fnm_dir" ]]; then
+      doctor_record fail "node_fnm_perms" "fnm 目录权限" "已存在 Node 标记但缺少 ${fnm_dir}" \
+        "执行 init.sh install node 重新安装 fnm"
+    else
+      local dmode bmode="755" fnm_bad=0
+      dmode="$(_doctor_file_mode "$fnm_dir")"
+      [[ "$dmode" = "755" ]] || fnm_bad=1
+      if [[ -f "${fnm_dir}/fnm" ]]; then
+        bmode="$(_doctor_file_mode "${fnm_dir}/fnm")"
+        [[ "$bmode" = "755" ]] || fnm_bad=1
+      fi
+
+      if [[ "$fnm_bad" -eq 0 ]]; then
+        doctor_record ok "node_fnm_perms" "fnm 目录权限" "${fnm_dir} 权限合规 (0755)"
+      elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+        chmod 0755 "$fnm_dir"
+        [[ -f "${fnm_dir}/fnm" ]] && chmod 0755 "${fnm_dir}/fnm"
+        doctor_record fixed "node_fnm_perms" "fnm 目录权限" \
+          "已修复 ${fnm_dir} 权限为 0755（原目录 0${dmode}，二进制 0${bmode}）"
+      else
+        doctor_record fail "node_fnm_perms" "fnm 目录权限" \
+          "${fnm_dir} 权限漂移（目录 0${dmode}，二进制 0${bmode}；非 0755 会阻断 ${du} 调用 Node/PM2）" \
+          "执行 init.sh doctor --fix 或 chmod 0755 ${fnm_dir}"
+      fi
+    fi
+  fi
+
+  # 6b. corepack (pnpm / yarn) 可用性（真实环境已装 Node 或显式开启测试时检查）
+  if [[ "$is_sandbox" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]]; then
+    if declare -F is_node_ok >/dev/null 2>&1 && is_node_ok; then
+      if devops_bash_c 'command -v pnpm >/dev/null 2>&1 && command -v yarn >/dev/null 2>&1' >/dev/null 2>&1; then
+        doctor_record ok "node_corepack" "Node 包管理器 (pnpm/yarn)" "pnpm 与 yarn 在 ${du} 环境可用"
+      elif [[ "${DOCTOR_FIX:-0}" = "1" ]] && declare -F _node_enable_corepack >/dev/null 2>&1; then
+        if _node_enable_corepack >/dev/null 2>&1; then
+          doctor_record fixed "node_corepack" "Node 包管理器 (pnpm/yarn)" "已通过 corepack 为 ${du} 启用 pnpm 与 yarn"
+        else
+          doctor_record warn "node_corepack" "Node 包管理器 (pnpm/yarn)" "自动启用 pnpm/yarn 失败" \
+            "执行 init.sh install node 修复包管理器"
+        fi
+      else
+        doctor_record warn "node_corepack" "Node 包管理器 (pnpm/yarn)" "${du} 环境下缺少 pnpm 或 yarn" \
+          "执行 init.sh doctor --fix 或 init.sh install node"
+      fi
+    fi
+  fi
+
+  # 6c. pm2-${DEVOPS_USER}.service 是否具备 After=docker.service override 及稳定路径
+  local unit="pm2-${du}"
+  local unit_file="${systemd_dir}/${unit}.service"
+  local dropin_dir="${systemd_dir}/${unit}.service.d"
+  local override_file="${dropin_dir}/override.conf"
+  local pm2_present=0
+  if [[ -f "$pm2_marker" || -f "$unit_file" ]]; then
+    pm2_present=1
+  elif [[ "$is_sandbox" -eq 0 ]] && declare -F is_pm2_ok >/dev/null 2>&1 && is_pm2_ok; then
+    pm2_present=1
+  fi
+
+  if [[ "$pm2_present" -eq 1 ]]; then
+    local -a pm2_issues=()
+    if [[ ! -f "$override_file" ]] || ! grep -qE '^After=.*docker\.service' "$override_file" 2>/dev/null; then
+      pm2_issues+=("缺少 ${override_file} 的 After=docker.service 依赖声明")
+    fi
+    if [[ -f "$unit_file" ]] && grep -qE 'fnm_multishells|node-versions/v[0-9]+' "$unit_file" 2>/dev/null; then
+      pm2_issues+=("${unit_file} 引用了临时 fnm_multishells 或固定小版本路径")
+    fi
+
+    if [[ "${#pm2_issues[@]}" -eq 0 ]]; then
+      doctor_record ok "pm2_systemd_override" "PM2 开机自启依赖" "${unit}.service 已配置 After=docker.service 且路径稳定"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      mkdir -p "$dropin_dir"
+      chmod 0755 "$dropin_dir" 2>/dev/null || true
+      cat > "$override_file" <<'EOF'
+[Unit]
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+EOF
+      chmod 0644 "$override_file" 2>/dev/null || true
+      if [[ -f "$unit_file" ]] && declare -F _pm2_sanitize_unit_file >/dev/null 2>&1; then
+        local dhome=""
+        dhome="$(_lookup_user_home "$du" 2>/dev/null || echo "/home/${du}")"
+        _pm2_sanitize_unit_file "$unit_file" "$dhome"
+      fi
+      if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      fi
+      doctor_record fixed "pm2_systemd_override" "PM2 开机自启依赖" \
+        "已写入 ${override_file} (After=docker.service) 并净化单元路径"
+    else
+      doctor_record warn "pm2_systemd_override" "PM2 开机自启依赖" "$(IFS='；'; printf '%s' "${pm2_issues[*]}")" \
+        "执行 init.sh doctor --fix 自动写入 systemd override"
+    fi
+  fi
+}
+
+# ═══════════════════════════════════════════════
+# 巡检主入口
+# ═══════════════════════════════════════════════
+run_init_doctor() {
+  local root_prefix="${LNMP_DOCTOR_ROOT:-}"
+  root_prefix="${root_prefix%/}"
+  local is_sandbox=0
+  [[ -n "$root_prefix" ]] && is_sandbox=1
+
+  if [[ "${DOCTOR_FIX:-0}" = "1" && "$is_sandbox" -eq 0 && "$(id -u)" -ne 0 ]]; then
+    die "doctor --fix 需要 root 权限执行"
+  fi
+
+  local doc_root="${root_prefix:-/}"
+  local doc_conf doc_secrets doc_data doc_libexec doc_bin doc_fnm doc_daemon_json doc_systemd doc_node_marker doc_pm2_marker doc_acme_bin
+
+  if [[ "$is_sandbox" -eq 1 ]]; then
+    doc_conf="${LNMP_CONF_FILE:-${root_prefix}/etc/lnmp-env.conf}"
+    doc_secrets="${LNMP_SECRETS_FILE:-${root_prefix}/etc/lnmp-secrets.conf}"
+    if [[ -f "$doc_conf" && -r "$doc_conf" && -z "${LNMP_CONF_FILE:-}" ]]; then
+      # 加载沙箱内的环境配置
+      CONF_FILE="$doc_conf" LNMP_SECRETS_FILE="$doc_secrets" conf_load
+    fi
+    doc_data="${_CALLER_LNMP_DATA_DIR:-${LNMP_DATA_DIR:-${root_prefix}/data/docker-lnmp}}"
+    doc_libexec="${LNMP_LIBEXEC_DIR:-${root_prefix}/usr/local/libexec}"
+    doc_bin="${LNMP_BIN_DIR:-${root_prefix}/usr/local/bin}"
+    doc_fnm="${LNMP_FNM_DIR:-${root_prefix}/usr/local/fnm}"
+    doc_daemon_json="${LNMP_DOCKER_DAEMON_JSON:-${root_prefix}/etc/docker/daemon.json}"
+    doc_systemd="${LNMP_SYSTEMD_DIR:-${root_prefix}/etc/systemd/system}"
+    doc_node_marker="${LNMP_NODE_MARKER:-${root_prefix}/etc/node-init.done}"
+    doc_pm2_marker="${LNMP_PM2_MARKER:-${root_prefix}/etc/pm2-init.done}"
+    doc_acme_bin="${LNMP_ACME_RENEW_BIN:-${doc_bin}/acme-renew.sh}"
+  else
+    doc_conf="${CONF_FILE:-/etc/lnmp-env.conf}"
+    doc_secrets="${LNMP_SECRETS_FILE:-/etc/lnmp-secrets.conf}"
+    doc_data="${DATA_DIR:-/data/docker-lnmp}"
+    doc_libexec="${LNMP_LIBEXEC_DIR:-/usr/local/libexec}"
+    doc_bin="${LNMP_BIN_DIR:-/usr/local/bin}"
+    doc_fnm="${LNMP_FNM_DIR:-${FNM_BIN_DIR:-/usr/local/fnm}}"
+    doc_daemon_json="${LNMP_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+    doc_systemd="${LNMP_SYSTEMD_DIR:-/etc/systemd/system}"
+    doc_node_marker="${LNMP_NODE_MARKER:-${NODE_MARKER:-/etc/node-init.done}}"
+    doc_pm2_marker="${LNMP_PM2_MARKER:-${PM2_MARKER:-/etc/pm2-init.done}}"
+    doc_acme_bin="${LNMP_ACME_RENEW_BIN:-/usr/local/bin/acme-renew.sh}"
+  fi
+
+  doctor_reset
+
+  if [[ "${DOCTOR_JSON:-0}" != "1" ]]; then
+    echo ""
+    hr
+    if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      info "ECS 基础设施巡检与安全自愈 (doctor --fix)"
+    else
+      info "ECS 基础设施与配置漂移巡检 (doctor)"
+    fi
+    hr
+    echo ""
+  fi
+
+  _doctor_check_disk_and_dirs "$doc_root" "$doc_data" "$is_sandbox"
+  _doctor_check_configs "$doc_conf" "$doc_secrets" "$is_sandbox"
+  _doctor_check_accounts_and_wrappers "$doc_libexec" "$doc_bin" "$is_sandbox"
+  _doctor_check_ssh_and_firewall "$is_sandbox"
+  _doctor_check_docker_and_lnmp "$doc_daemon_json" "$doc_data" "$doc_acme_bin" "$is_sandbox"
+  _doctor_check_node_and_pm2 "$doc_fnm" "$doc_node_marker" "$doc_pm2_marker" "$doc_systemd" "$is_sandbox"
+
+  doctor_emit_summary "init"
+}

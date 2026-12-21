@@ -995,28 +995,33 @@ install_lnmp() {
   systemctl start docker 2>/dev/null || true
 
   if [[ "$component" != "all" ]]; then
-    if [[ "$component" = "nginx" ]]; then component="caddy"; fi
-    if [[ ",$LNMP_SERVICES," != *",$component,"* ]]; then
+    [[ "$component" = "nginx" ]] && component="caddy"
+    if declare -F _append_service >/dev/null 2>&1; then
+      _append_service "$component"
+    elif [[ ",${LNMP_SERVICES:-}," != *",$component,"* ]]; then
       LNMP_SERVICES="${LNMP_SERVICES:+${LNMP_SERVICES#,},}${component}"
     fi
-    if [[ "$component" = "phpmyadmin" && ",$LNMP_SERVICES," != *",mysql,"* ]]; then
+    if [[ "$component" = "phpmyadmin" ]] && ! has_service "mysql"; then
       [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "phpMyAdmin 依赖 MySQL，请先提供 --mysql-pwd="
       info "phpMyAdmin 依赖 MySQL，先加入 mysql"
-      LNMP_SERVICES="${LNMP_SERVICES},mysql"
+      if declare -F _append_service >/dev/null 2>&1; then
+        _append_service "mysql"
+      else
+        LNMP_SERVICES="${LNMP_SERVICES},mysql"
+      fi
     fi
   fi
 
   # 若安装了 php（FrankenPHP 已内置 Caddy），移除残留 caddy 服务项防止 status 误报
   if has_service "php" && has_service "caddy"; then
-    local _clean_svcs="" _s
-    local -a _svcs_arr=()
-    IFS=',' read -ra _svcs_arr <<< "$LNMP_SERVICES"
-    for _s in "${_svcs_arr[@]}"; do
-      [[ -z "$_s" || "$_s" = "caddy" ]] && continue
-      case ",${_clean_svcs}," in *",${_s},"*) continue ;; esac
-      _clean_svcs+="${_clean_svcs:+,}${_s}"
-    done
-    LNMP_SERVICES="$_clean_svcs"
+    if declare -F _lnmp_service_remove >/dev/null 2>&1; then
+      _lnmp_service_remove "caddy"
+    else
+      LNMP_SERVICES="${LNMP_SERVICES//caddy/}"
+      LNMP_SERVICES="${LNMP_SERVICES//,,/,}"
+      LNMP_SERVICES="${LNMP_SERVICES#,}"
+      LNMP_SERVICES="${LNMP_SERVICES%,}"
+    fi
   fi
 
   local _mysql_had_data=0 _pg_had_data=0 _prev_mysql_pwd="" _prev_pg_pwd=""
@@ -1555,15 +1560,18 @@ uninstall_lnmp() {
     if [[ "$component" = "acme" ]]; then
       _remove_acme_cron
     fi
-    local new_services="" s
-    local -a svcs=()
-    IFS=',' read -ra svcs <<< "$LNMP_SERVICES"
-    for s in "${svcs[@]}"; do
-      if [[ "$s" = "$component" ]]; then continue; fi
-      if [[ -n "$new_services" ]]; then new_services+=","; fi
-      new_services+="$s"
-    done
-    LNMP_SERVICES="$new_services"
+    if declare -F _lnmp_service_remove >/dev/null 2>&1; then
+      _lnmp_service_remove "$component"
+    else
+      local new_services="" s
+      local -a svcs=()
+      IFS=',' read -ra svcs <<< "$LNMP_SERVICES"
+      for s in "${svcs[@]}"; do
+        [[ -z "$s" || "$s" = "$component" ]] && continue
+        new_services+="${new_services:+,}${s}"
+      done
+      LNMP_SERVICES="$new_services"
+    fi
 
     docker stop "lnmp-${component}" 2>/dev/null || true
     docker rm "lnmp-${component}" 2>/dev/null || true
