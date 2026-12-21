@@ -531,12 +531,21 @@ grep -Fq "# deploy-site webhook-proxy BEGIN" "$maint_cf" || fail_msg "webhook-pr
 grep -Fq 'not path /hooks /hooks/*' "$maint_cf" || fail_msg "maintenance matcher must exclude @deploy_site_webhook path"
 grep -Fq '{"error":"Service Temporarily Unavailable","maintenance":true}' "$maint_cf" || fail_msg "503 JSON body missing"
 grep -Fq 'header Retry-After "60"' "$maint_cf" || fail_msg "Retry-After 60 header missing"
+grep -Fq "handle @lnmp_maint_json" "$maint_cf" || fail_msg "maintenance must use handle @lnmp_maint_json (not route)"
+grep -Fq "handle @lnmp_maintenance" "$maint_cf" || fail_msg "maintenance must use handle @lnmp_maintenance (not route)"
+if grep -Eq 'route[[:space:]]+@lnmp_maint' "$maint_cf"; then
+  fail_msg "maintenance must not use route directive (ordered after handle in Caddy v2)"
+fi
 
-# Verify webhook-proxy handle appears BEFORE maintenance handle in .caddy
+# Verify webhook-proxy handle appears BEFORE maintenance handle, and maintenance handle BEFORE app handle in .caddy
 wh_end_line="$(grep -n "# deploy-site webhook-proxy END" "$maint_cf" | head -n1 | cut -d: -f1)"
 mt_beg_line="$(grep -n "# deploy-site maintenance BEGIN" "$maint_cf" | head -n1 | cut -d: -f1)"
+mt_end_line="$(grep -n "# deploy-site maintenance END" "$maint_cf" | head -n1 | cut -d: -f1)"
+fe_hdl_line="$(grep -n $'^\thandle {' "$maint_cf" | head -n1 | cut -d: -f1)"
 [[ -n "$wh_end_line" && -n "$mt_beg_line" && "$wh_end_line" -lt "$mt_beg_line" ]] \
   || fail_msg "webhook-proxy block must precede maintenance block so @deploy_site_webhook stays reachable"
+[[ -n "$mt_end_line" && -n "$fe_hdl_line" && "$mt_end_line" -lt "$fe_hdl_line" ]] \
+  || fail_msg "maintenance handle block must precede frontend handle { file_server } block"
 
 # Regenerating .caddy (as during update/ssl) must preserve maintenance block while .maintenance exists
 gen_caddy_frontend "$maint_dom" ""
@@ -715,6 +724,18 @@ PY
 
 cmd_maintenance --domain="fe.example.com" off >/dev/null
 
+# Verify Laravel maintenance ordering: handle @lnmp_maint_* precedes handle @lnmp_sse0 and fallback handle {
+cmd_maintenance --domain="lv.example.com" on >/dev/null
+lv_cf="$(site_caddy_file "lv.example.com")"
+lv_mt_line="$(grep -n "handle @lnmp_maintenance" "$lv_cf" | head -n1 | cut -d: -f1)"
+lv_sse_line="$(grep -n "handle @lnmp_sse0" "$lv_cf" | head -n1 | cut -d: -f1)"
+lv_app_line="$(grep -n $'^\thandle {' "$lv_cf" | head -n1 | cut -d: -f1)"
+[[ -n "$lv_mt_line" && -n "$lv_sse_line" && "$lv_mt_line" -lt "$lv_sse_line" ]] \
+  || fail_msg "Laravel maintenance handle must precede handle @lnmp_sse0"
+[[ -n "$lv_mt_line" && -n "$lv_app_line" && "$lv_mt_line" -lt "$lv_app_line" ]] \
+  || fail_msg "Laravel maintenance handle must precede fallback handle {"
+cmd_maintenance --domain="lv.example.com" off >/dev/null
+
 # ─── 15. doctor --json detection (port conflict, expiring cert, .spring-env drift) & doctor --fix self-healing ───
 # Clean up earlier partial test artifacts so full-server doctor scan focuses on realistic state
 rm -f "${NGINX_CONF}/other.example.com.pm2-port" "${NGINX_CONF}/node.example.com.pm2-cmd"
@@ -827,6 +848,58 @@ printf 'corrupted-after-upgrade\n' > "${WWW_ROOT}/fe.example.com/index.html"
 ) || fail_msg "cmd_rollback to manual pre-upgrade backup failed"
 assert_eq "before-manual-upgrade" "$(cat "${WWW_ROOT}/fe.example.com/index.html")" \
   "rollback should restore manual backup snapshot"
+
+# 16b. Git-backed frontend with dist/ subdir: backup -> tamper -> rollback must NOT flatten dist/
+mkdir -p "${WWW_ROOT}/distfe.example.com/dist"
+printf 'dist-v1-ok\n' > "${WWW_ROOT}/distfe.example.com/dist/index.html"
+git -C "${WWW_ROOT}/distfe.example.com" init -q
+write_site_type_file "distfe.example.com" "frontend"
+gen_caddy_frontend "distfe.example.com" "dist"
+_caddy_backup_commit
+(
+  reset_menu_deploy_state
+  parse_args --domain=distfe.example.com --note=dist-snap --yes
+  cmd_backup >/dev/null
+) || fail_msg "cmd_backup distfe.example.com failed"
+printf 'dist-corrupted\n' > "${WWW_ROOT}/distfe.example.com/dist/index.html"
+(
+  reset_menu_deploy_state
+  parse_args --domain=distfe.example.com --yes
+  cmd_rollback >/dev/null 2>&1
+) || fail_msg "cmd_rollback distfe.example.com failed"
+[[ -f "${WWW_ROOT}/distfe.example.com/dist/index.html" && -d "${WWW_ROOT}/distfe.example.com/.git" ]] \
+  || fail_msg "rollback of git-backed frontend must preserve dist/ subdir and .git (must not flatten)"
+[[ ! -f "${WWW_ROOT}/distfe.example.com/index.html" ]] \
+  || fail_msg "rollback of git-backed frontend wrongly flattened dist/index.html into site root"
+assert_eq "dist-v1-ok" "$(cat "${WWW_ROOT}/distfe.example.com/dist/index.html")" \
+  "rollback restored dist/index.html content"
+
+# 16c. PM2 site with both .env.production and server .env: backup -> tamper -> rollback must preserve server .env
+mkdir -p "${WWW_ROOT}/pm2env.example.com"
+printf '{"name":"pm2env","scripts":{"start":"node index.js"}}\n' > "${WWW_ROOT}/pm2env.example.com/package.json"
+printf 'API_SECRET=from_repo_env_production\n' > "${WWW_ROOT}/pm2env.example.com/.env.production"
+printf 'API_SECRET=live_server_env_override\n' > "${WWW_ROOT}/pm2env.example.com/.env"
+write_site_type_file "pm2env.example.com" "pm2"
+printf '3091\n' > "$(site_pm2_port_file "pm2env.example.com")"
+gen_caddy_pm2 "pm2env.example.com" "3091"
+_caddy_backup_commit
+(
+  reset_menu_deploy_state
+  parse_args --domain=pm2env.example.com --note=pm2-env-snap --yes
+  cmd_backup >/dev/null
+) || fail_msg "cmd_backup pm2env.example.com failed"
+printf 'API_SECRET=tampered_env\n' > "${WWW_ROOT}/pm2env.example.com/.env"
+(
+  reset_menu_deploy_state
+  _pm2_devops_bash_c() { return 0; }
+  _pm2_wait_app_online() { return 0; }
+  pm2_deploy_site() { return 0; }
+  parse_args --domain=pm2env.example.com --yes
+  cmd_rollback >/dev/null 2>&1
+) || fail_msg "cmd_rollback pm2env.example.com failed"
+assert_eq "API_SECRET=live_server_env_override" "$(cat "${WWW_ROOT}/pm2env.example.com/.env")" \
+  "PM2 rollback must preserve snapshot .env without overwriting from .env.production"
+rm -f "$(site_pm2_port_file "pm2env.example.com")"
 
 # ─── 17. logs --domain=... --source=all --lines=15 & restart --domain=... ───
 mkdir -p "${DATA_DIR}/logs/lv.example.com" "${DATA_DIR}/logs/caddy"
@@ -974,10 +1047,43 @@ cli_doc_fix_json="$(
   LNMP_DATA_DIR="$cli_special_dir" \
   LNMP_CONF_FILE="${TEST_BASE}/no-such-env.conf" \
   LNMP_SECRETS_FILE="${TEST_BASE}/no-such-secrets.conf" \
-  "$BASH" "${ROOT}/deploy-site.sh" doctor --fix --json </dev/null
-)" || fail_msg "direct CLI deploy-site.sh doctor --fix --json failed"
+  "${ROOT}/deploy-site.sh" doctor --fix --json </dev/null 2>"${TEST_BASE}/cli-doc-fix.err"
+)" || fail_msg "direct shebang ./deploy-site.sh doctor --fix --json failed"
+[[ ! -s "${TEST_BASE}/cli-doc-fix.err" ]] \
+  || fail_msg "direct shebang ./deploy-site.sh doctor --fix --json emitted stderr: $(cat "${TEST_BASE}/cli-doc-fix.err")"
 printf '%s\n' "$cli_doc_fix_json" | python3 -m json.tool >/dev/null \
   || fail_msg "direct CLI deploy-site.sh doctor --fix --json produced invalid JSON"
+
+# Verify BSD/GNU setgid octal detection & direct shebang port-conflict scan under #!/bin/bash (Bash 3.2 on macOS)
+sgid_probe_dir="${TEST_BASE}/sgid_probe"
+mkdir -p "$sgid_probe_dir"
+if chmod 2775 "$sgid_probe_dir" 2>/dev/null; then
+  sgid_got="$(_doctor_mode_octal "$sgid_probe_dir")"
+  [[ "$sgid_got" = "2775" || "$sgid_got" = "775" ]] \
+    || fail_msg "_doctor_mode_octal returned unexpected mode '${sgid_got}'"
+  if [[ "$(stat -c '%a' "$sgid_probe_dir" 2>/dev/null || stat -f '%Mp%Lp' "$sgid_probe_dir" 2>/dev/null)" == *2775 ]]; then
+    assert_eq "2775" "$sgid_got" "_doctor_mode_octal must preserve high setgid bit 2 on BSD/macOS and Linux"
+  fi
+fi
+
+printf '3199\n' > "${cli_special_dir}/nginx/conf.d/p1.example.com.pm2-port"
+printf '3199\n' > "${cli_special_dir}/nginx/conf.d/p2.example.com.spring-port"
+cli_conflict_rc=0
+cli_conflict_json="$(
+  LNMP_FORCE_NO_TTY=1 \
+  LNMP_DATA_DIR="$cli_special_dir" \
+  LNMP_CONF_FILE="${TEST_BASE}/no-such-env.conf" \
+  LNMP_SECRETS_FILE="${TEST_BASE}/no-such-secrets.conf" \
+  "${ROOT}/deploy-site.sh" doctor --json </dev/null 2>"${TEST_BASE}/cli-conflict.err"
+)" || cli_conflict_rc=$?
+[[ "$cli_conflict_rc" -ne 0 ]] || fail_msg "direct shebang ./deploy-site.sh doctor --json must exit non-zero on port conflict"
+[[ ! -s "${TEST_BASE}/cli-conflict.err" ]] \
+  || fail_msg "direct shebang ./deploy-site.sh doctor --json emitted stderr: $(cat "${TEST_BASE}/cli-conflict.err")"
+python3 - "$cli_conflict_json" <<'PY' || fail_msg "direct shebang port_conflict:3199 check failed"
+import json, sys
+d = json.loads(sys.argv[1])
+assert any(c["id"] == "port_conflict:3199" and c["status"] == "fail" for c in d["checks"]), d
+PY
 
 if [[ "$(id -u)" -ne 0 ]]; then
   assert_fail "mutating deploy-site.sh add still rejects non-root" \

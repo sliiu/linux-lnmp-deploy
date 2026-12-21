@@ -74,7 +74,7 @@ _redact_cli_args() {
   local -a words=()
   read -r -a words <<< "$raw"
   local out="" tok key env_kv env_key need_val=0 need_env=0 swallow_cont=0
-  for tok in "${words[@]}"; do
+  for tok in ${words[@]+"${words[@]}"}; do
     if [[ "$need_val" -eq 1 ]]; then
       if [[ "$need_env" -eq 1 && "$tok" == *=* ]]; then
         env_key="${tok%%=*}"
@@ -150,7 +150,7 @@ _validate_rel_subdir() {
   local IFS='/'
   local -a parts=()
   read -r -a parts <<< "$s"
-  for seg in "${parts[@]}"; do
+  for seg in ${parts[@]+"${parts[@]}"}; do
     [[ -n "$seg" && "$seg" != "." && "$seg" != ".." && "$seg" != ".git" ]] || return 1
   done
   return 0

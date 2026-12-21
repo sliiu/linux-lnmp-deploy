@@ -573,6 +573,45 @@ PY
 )"
 assert_eq "second doctor run after --fix is 100% green and idempotent" "$doc_after_check" "IDEMPOTENT_GREEN_OK"
 
+# 显式传入 LNMP_DATA_DIR 且直接通过 ./init.sh（走 #!/bin/bash，macOS 为 Bash 3.2）执行时，
+# logs 目录权限不被启动逻辑打回 700，且 status/doctor 均无 unbound variable stderr 噪音
+direct_err_file="${TMP_ROOT}/direct_init_shebang.err"
+LNMP_DOCTOR_ROOT="$DOC_BOX" LNMP_DATA_DIR="${DOC_BOX}/data/docker-lnmp" \
+  LNMP_DOCTOR_DISK_FREE_PCT=50 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+  "${ROOT}/init.sh" doctor --fix --json >/dev/null 2>"$direct_err_file"
+assert_ok "direct ./init.sh doctor --fix --json produces 0 stderr under #!/bin/bash" test ! -s "$direct_err_file"
+
+doc_explicit_dd_json="$(
+  LNMP_DOCTOR_ROOT="$DOC_BOX" LNMP_DATA_DIR="${DOC_BOX}/data/docker-lnmp" \
+    LNMP_DOCTOR_DISK_FREE_PCT=50 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+    "${ROOT}/init.sh" doctor --json 2>"$direct_err_file"
+)"
+assert_ok "direct ./init.sh doctor --json produces 0 stderr under #!/bin/bash" test ! -s "$direct_err_file"
+doc_explicit_dd_check="$(
+  python3 - "$doc_explicit_dd_json" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c["status"] for c in d["checks"]}
+assert d["fail"] == 0 and d["warn"] == 0 and d["fixed"] == 0, d
+assert by_id.get("data_dirs") == "ok", d
+print("EXPLICIT_DATADIR_IDEMPOTENT_OK")
+PY
+)"
+assert_eq "doctor --fix -> doctor with explicit LNMP_DATA_DIR keeps logs perms idempotent" \
+  "$doc_explicit_dd_check" "EXPLICIT_DATADIR_IDEMPOTENT_OK"
+
+direct_status_json="$(
+  LNMP_DATA_DIR="${DOC_BOX}/data/docker-lnmp" \
+    LNMP_CONF_FILE="${DOC_BOX}/etc/lnmp-env.conf" \
+    LNMP_SECRETS_FILE="${DOC_BOX}/etc/lnmp-secrets.conf" \
+    LNMP_BIN_DIR="${DOC_BOX}/usr/local/bin" \
+    "${ROOT}/init.sh" status --json 2>"$direct_err_file"
+)"
+assert_ok "direct ./init.sh status --json with empty EXTRA_PHP_VERSIONS has 0 stderr under #!/bin/bash" \
+  test ! -s "$direct_err_file"
+assert_ok "direct ./init.sh status --json output parses with json.tool" \
+  python3 -m json.tool <<< "$direct_status_json" >/dev/null
+
 # 验证磁盘空间阈值（<15% warn，<5% fail）
 disk_low_rc=0
 disk_low_json="$(

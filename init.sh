@@ -107,9 +107,13 @@ _redact_boot_args() {
 }
 
 if ! _init_is_help_invocation "$@"; then
+  _init_logs_existed=0
+  [[ -d "${DATA_DIR}/logs" ]] && _init_logs_existed=1
   mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
   LOG_FILE="${DATA_DIR}/logs/init.log"
-  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  if [[ "$_init_logs_existed" -eq 0 ]]; then
+    chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  fi
   if _init_is_json_invocation "$@"; then
     # --json 模式严禁向 stdout 混入启动横幅或将 stderr 重定向进 stdout，仅静默记入日志文件
     export DEPLOY_LOG_QUIET_STDOUT=1
@@ -291,15 +295,25 @@ EOF
 }
 
 _init_ensure_logs_dir_perms() {
-  [[ "$(id -u)" -eq 0 ]] || return 0
-  local d="${DATA_DIR}/logs" u="${DEVOPS_USER:-devops}" grp
+  local d="${DATA_DIR}/logs" u="${DEVOPS_USER:-devops}" grp existed=0
+  [[ -d "$d" ]] && existed=1
   mkdir -p "$d" 2>/dev/null || true
-  if id "$u" &>/dev/null; then
-    grp="$(id -gn "$u" 2>/dev/null || printf '%s' "$u")"
-    chown "root:${grp}" "$d" 2>/dev/null || true
-    chmod 2770 "$d" 2>/dev/null || true
-  else
-    chmod 700 "$d" 2>/dev/null || true
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if id "$u" &>/dev/null; then
+      grp="$(id -gn "$u" 2>/dev/null || printf '%s' "$u")"
+      chown "root:${grp}" "$d" 2>/dev/null || true
+      chmod 2770 "$d" 2>/dev/null || true
+    else
+      chmod 700 "$d" 2>/dev/null || true
+    fi
+  elif [[ -d "$d" && -O "$d" ]]; then
+    if id "$u" &>/dev/null; then
+      grp="$(id -gn "$u" 2>/dev/null || printf '%s' "$u")"
+      chgrp "$grp" "$d" 2>/dev/null || true
+      chmod 2770 "$d" 2>/dev/null || chmod 0770 "$d" 2>/dev/null || true
+    elif [[ "$existed" -eq 0 ]]; then
+      chmod 700 "$d" 2>/dev/null || true
+    fi
   fi
 }
 

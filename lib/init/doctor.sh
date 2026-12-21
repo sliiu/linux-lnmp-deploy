@@ -592,14 +592,14 @@ _doctor_check_ssh_and_firewall() {
     local zone missing_fw=()
     zone="$(_firewall_target_zones | head -n 1 || echo "public")"
     [[ -n "$zone" ]] || zone="public"
-    for p in "${check_ports[@]}"; do
+    for p in ${check_ports[@]+"${check_ports[@]}"}; do
       _doctor_firewalld_port_open "$zone" "$p" || missing_fw+=("${p}/tcp")
     done
     if [[ "${#missing_fw[@]}" -eq 0 ]]; then
-      doctor_record ok "firewall_ports" "防火墙端口放行" "firewalld (${zone}) 已放行必需端口: ${check_ports[*]}"
+      doctor_record ok "firewall_ports" "防火墙端口放行" "firewalld (${zone}) 已放行必需端口: ${check_ports[*]-}"
     elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
       local fw_ok=1
-      for p in "${check_ports[@]}"; do
+      for p in ${check_ports[@]+"${check_ports[@]}"}; do
         _firewall_allow_port "$p" >/dev/null 2>&1 || fw_ok=0
       done
       firewall-cmd --reload >/dev/null 2>&1 || fw_ok=0
@@ -617,13 +617,13 @@ _doctor_check_ssh_and_firewall() {
   elif declare -F _ufw_is_active >/dev/null 2>&1 && _ufw_is_active; then
     local ufw_txt missing_ufw=()
     ufw_txt="$(ufw status 2>/dev/null || true)"
-    for p in "${check_ports[@]}"; do
+    for p in ${check_ports[@]+"${check_ports[@]}"}; do
       _doctor_ufw_port_open "$ufw_txt" "$p" || missing_ufw+=("${p}/tcp")
     done
     if [[ "${#missing_ufw[@]}" -eq 0 ]]; then
-      doctor_record ok "firewall_ports" "防火墙端口放行" "ufw 已放行必需端口: ${check_ports[*]}"
+      doctor_record ok "firewall_ports" "防火墙端口放行" "ufw 已放行必需端口: ${check_ports[*]-}"
     elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
-      for p in "${check_ports[@]}"; do
+      for p in ${check_ports[@]+"${check_ports[@]}"}; do
         _ufw_allow_port "$p" >/dev/null 2>&1 || true
       done
       doctor_record fixed "firewall_ports" "防火墙端口放行" "已在 ufw 放行缺失端口: ${missing_ufw[*]}"

@@ -207,8 +207,8 @@ _php_ver_for_site() {
 # 计算默认 PHP_VERSION（来自 /etc/lnmp-env.conf），缓存到内存避免重复 source
 _default_php_ver() {
   if [[ -z "${_DEFAULT_PHP_VER_CACHE:-}" ]]; then
-    if [[ -f "$CONF_FILE" ]]; then
-      _DEFAULT_PHP_VER_CACHE="$(grep -E '^PHP_VERSION=' "$CONF_FILE" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
+    if [[ -n "${CONF_FILE:-}" && -f "${CONF_FILE}" ]]; then
+      _DEFAULT_PHP_VER_CACHE="$(grep -E '^PHP_VERSION=' "${CONF_FILE}" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
     fi
     : "${_DEFAULT_PHP_VER_CACHE:=}"
   fi

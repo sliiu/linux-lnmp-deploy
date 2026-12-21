@@ -520,7 +520,7 @@ cmd_status() {
     if [[ "$web_running" = "true" && "${STATUS_ALL:-0}" -eq 1 && ${#_jdomains[@]} -gt 0 ]]; then
       local _pd _pp _pst
       _jprobe_dir="$(mktemp -d)"
-      for _pd in "${_jdomains[@]}"; do
+      for _pd in "${_jdomains[@]+"${_jdomains[@]}"}"; do
         _pst="$(_site_type_for_domain "$_pd")"
         _pp="$(_status_probe_path_for_site "$_pd" "$_pst")"
         (
@@ -629,7 +629,7 @@ cmd_status() {
   if [[ "${STATUS_ALL:-0}" -eq 1 ]]; then
     local _pd _pp _st
     _status_probe_dir="$(mktemp -d)"
-    for _pd in "${_domains[@]}"; do
+    for _pd in "${_domains[@]+"${_domains[@]}"}"; do
       _st="$(_site_type_for_domain "$_pd")"
       _pp="$(_status_probe_path_for_site "$_pd" "$_st")"
       (
@@ -641,7 +641,7 @@ cmd_status() {
   fi
 
   local dom
-  for dom in "${_domains[@]}"; do
+  for dom in "${_domains[@]+"${_domains[@]}"}"; do
     echo ""
     local _maint_hdr=""
     if site_is_in_maintenance "$dom"; then

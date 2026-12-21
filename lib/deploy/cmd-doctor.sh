@@ -2,7 +2,10 @@
 
 _doctor_mode_octal() {
   local p="$1" m=""
-  m="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null || true)"
+  m="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Mp%Lp' "$p" 2>/dev/null || true)"
+  while [[ "${#m}" -gt 3 && "${m:0:1}" = "0" ]]; do
+    m="${m:1}"
+  done
   printf '%s' "$m"
 }
 
@@ -202,8 +205,8 @@ _doctor_check_dirs_and_conf_perms() {
 
 _doctor_check_ports_and_orphans() {
   local filter_dom="${1:-}"
-  local -A port_owner=()
-  local f bn dom kind port conflict_found=0
+  local -a seen_ports=() seen_owners=()
+  local f bn dom kind port prev_owner="" pidx conflict_found=0
 
   shopt -s nullglob
   for f in "${NGINX_CONF}"/*.pm2-port "${NGINX_CONF}"/*.spring-port; do
@@ -224,15 +227,23 @@ _doctor_check_ports_and_orphans() {
       fi
       continue
     fi
-    if [[ -n "${port_owner[$port]:-}" ]]; then
-      if [[ -z "$filter_dom" || "$dom" = "$filter_dom" || "${port_owner[$port]}" == "${filter_dom}("* ]]; then
+    prev_owner=""
+    for pidx in "${!seen_ports[@]}"; do
+      if [[ "${seen_ports[$pidx]}" = "$port" ]]; then
+        prev_owner="${seen_owners[$pidx]}"
+        break
+      fi
+    done
+    if [[ -n "$prev_owner" ]]; then
+      if [[ -z "$filter_dom" || "$dom" = "$filter_dom" || "$prev_owner" == "${filter_dom}("* ]]; then
         conflict_found=1
         doctor_record fail "port_conflict:${port}" "跨站点端口冲突 (端口 ${port})" \
-          "${port_owner[$port]} 与 ${dom}(${kind}) 重复占用端口 ${port}" \
+          "${prev_owner} 与 ${dom}(${kind}) 重复占用端口 ${port}" \
           "为其中一个站点重新指定 --pm2-port 或 --spring-port 后执行 update"
       fi
     else
-      port_owner[$port]="${dom}(${kind})"
+      seen_ports+=("$port")
+      seen_owners+=("${dom}(${kind})")
     fi
   done
 

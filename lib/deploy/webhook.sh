@@ -785,7 +785,9 @@ _webhook_restore_backup() {
       cp -a "${backup_dir}/snapshot/." "${site_dir}/" || die "恢复 PM2 备份文件失败"
     fi
     chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
-    _webhook_merge_gateway_env "$site_dir"
+    if [[ "$(_webhook_read_kv "$meta" mode 2>/dev/null || true)" = "gateway-release" || ! -f "${site_dir}/.env" ]]; then
+      _webhook_merge_gateway_env "$site_dir"
+    fi
     # shellcheck disable=SC2034
     DOMAIN="$domain"
     deploy_log_bind_domain "$domain"
@@ -813,7 +815,9 @@ _webhook_restore_backup() {
       cp -a "${backup_dir}/snapshot/." "${site_dir}/" || die "恢复前端备份文件失败"
     fi
     chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
-    _webhook_flatten_frontend_root "$site_dir"
+    if frontend_release_webhook_site "$domain" 2>/dev/null && [[ ! -d "${site_dir}/.git" ]]; then
+      _webhook_flatten_frontend_root "$site_dir"
+    fi
     # shellcheck disable=SC2034
     DOMAIN="$domain"
     deploy_log_bind_domain "$domain"

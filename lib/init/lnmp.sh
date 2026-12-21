@@ -22,7 +22,7 @@ _php_extra_list() {
   local v
   local -a _vs=()
   IFS=',' read -ra _vs <<< "${EXTRA_PHP_VERSIONS:-}"
-  for v in "${_vs[@]}"; do
+  for v in ${_vs[@]+"${_vs[@]}"}; do
     v="${v//[[:space:]]/}"
     [[ -z "$v" ]] && continue
     case "$seen" in *" $v "*) continue ;; esac
@@ -1566,7 +1566,7 @@ uninstall_lnmp() {
       local new_services="" s
       local -a svcs=()
       IFS=',' read -ra svcs <<< "$LNMP_SERVICES"
-      for s in "${svcs[@]}"; do
+      for s in ${svcs[@]+"${svcs[@]}"}; do
         [[ -z "$s" || "$s" = "$component" ]] && continue
         new_services+="${new_services:+,}${s}"
       done
