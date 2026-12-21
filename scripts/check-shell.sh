@@ -41,7 +41,8 @@ extract_embedded_saferm() {
 collect_default_scripts() {
   find . \
     \( -path './node_modules' -o -path './.git' -o -path './.claude' -o -path './.pnpm-store' -o -path './.config/husky/_' \) -prune -o \
-    -type f \( -name '*.sh' -o -name 'lnmp-docker' -o -name 'lnmp-horizon' -o -path './.config/husky/*' \) -print0
+    -type f \( -name '*.sh' -o -name 'lnmp-docker' -o -name 'lnmp-horizon' -o -path './scripts/lnmp-*' -o -path './.config/husky/*' \) -print0 \
+    | LC_ALL=C sort -z
 }
 
 declare -a FILES=()

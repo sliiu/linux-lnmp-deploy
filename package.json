@@ -9,6 +9,7 @@
   "scripts": {
     "commit": "git cz",
     "prepare": "husky .config/husky",
+    "test": "bash scripts/check-shell.sh && bash scripts/check-docs-consistency.sh && for t in tests/test-*.sh; do bash \"$t\" || exit 1; done",
     "check": "bash scripts/check-shell.sh && bash scripts/check-docs-consistency.sh && for t in tests/test-*.sh; do bash \"$t\" || exit 1; done",
     "check:docs": "bash scripts/check-docs-consistency.sh",
     "check:shell": "bash scripts/check-shell.sh",

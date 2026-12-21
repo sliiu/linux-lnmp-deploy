@@ -535,6 +535,215 @@ assert_ok "secret eq same" _secret_eq "abc" "abc"
 assert_fail "secret eq diff" _secret_eq "abc" "abd"
 assert_fail "secret eq length" _secret_eq "abc" "ab"
 
+# ─── _json_escape: pure Bash RFC 8259 escaping & python3 json.tool check ─────
+_test_json_escape() {
+  local raw esc payload
+  raw=$'line1 "quoted" \\ backslash\nline2\r\ttab\b\f & \\1 \x1b[31m中文站点✓⚙\x01\x1f'
+  esc="$(_json_escape "$raw")"
+  payload="$(printf '{"text":"%s","empty":"%s"}' "$esc" "$(_json_escape "")")"
+  printf '%s\n' "$payload" | python3 -m json.tool >/dev/null
+  python3 - "$payload" "$raw" <<'PY'
+import json, sys
+obj = json.loads(sys.argv[1])
+assert obj["text"] == sys.argv[2], (obj["text"], sys.argv[2])
+assert obj["empty"] == ""
+PY
+}
+assert_ok "_json_escape handles quotes/slashes/newlines/control-chars/UTF-8 validly" _test_json_escape
+
+# ─── _require_opt_val: shared CLI option value check ─────────────────────────
+assert_ok "_require_opt_val accepts present non-empty value" _require_opt_val "--domain" 2 "example.com"
+assert_fail "_require_opt_val dies when argc < 2" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; _require_opt_val "--domain" 1 "" 2>/dev/null' bash "${ROOT}/lib/common.sh"
+assert_fail "_require_opt_val dies when next_val is empty" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; _require_opt_val "--note" 2 "" 2>/dev/null' bash "${ROOT}/lib/common.sh"
+_opt_err="$(bash -c 'LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; _require_opt_val "--lines" 1 ""' bash "${ROOT}/lib/common.sh" 2>&1 || true)"
+[[ "$_opt_err" == *"--lines 需要参数"* ]] || { echo "FAIL: _require_opt_val error message mismatch: ${_opt_err}" >&2; fail=1; }
+
+# ─── doctor_* framework: text output, JSON output, counters, and exit codes ──
+_test_doctor_framework() {
+  local txt_out json_out rc=0
+
+  # 1) Text mode without failures -> exit code 0, clear symbols & fix_hint
+  txt_out="$(
+    DOCTOR_JSON=0
+    DOCTOR_FIX=1
+    doctor_reset
+    doctor_record ok "disk.root" "根分区空间" "剩余 68%"
+    doctor_record fixed "perms.secrets" "密钥文件权限" "已从 0644 修复为 0600"
+    doctor_record warn "ssl.expiry" "证书有效期" "剩余 10 天" "执行 deploy-site ssl --force-ssl"
+    doctor_emit_summary "init"
+  )" || rc=1
+  [[ "$txt_out" == *"✓ [disk.root] 根分区空间: 剩余 68%"* ]] || { echo "FAIL: doctor text missing ok line" >&2; rc=1; }
+  [[ "$txt_out" == *"⚙ [已修复] [perms.secrets] 密钥文件权限"* ]] || { echo "FAIL: doctor text missing fixed line" >&2; rc=1; }
+  [[ "$txt_out" == *"! [ssl.expiry] 证书有效期: 剩余 10 天"* ]] || { echo "FAIL: doctor text missing warn line" >&2; rc=1; }
+  [[ "$txt_out" == *"建议: 执行 deploy-site ssl --force-ssl"* ]] || { echo "FAIL: doctor text missing fix_hint" >&2; rc=1; }
+  [[ "$txt_out" == *"巡检汇总 (init)"* ]] || { echo "FAIL: doctor text missing summary bar" >&2; rc=1; }
+
+  # 2) JSON mode with failure -> exit code 1, pure RFC 8259 JSON on stdout
+  local emit_rc=0
+  json_out="$(
+    DOCTOR_JSON=1
+    DOCTOR_FIX=0
+    doctor_reset
+    doctor_record ok "env.conf" "配置文件" "正常 \"/etc/lnmp-env.conf\""
+    doctor_record warn "fnm.mode" "fnm 目录" $'权限 0700\n需 0755' "chmod 0755 /usr/local/fnm"
+    doctor_record fixed "cli.links" "全局软链" "已补齐"
+    doctor_record fail "port.conflict" "端口冲突" "PM2 端口 3000 重复: a.com, b.com" "修改 --pm2-port"
+    doctor_emit_summary "site:a.com"
+  )" || emit_rc=$?
+  [[ "$emit_rc" -eq 1 ]] || { echo "FAIL: doctor_emit_summary with fail should return 1, got ${emit_rc}" >&2; rc=1; }
+  printf '%s\n' "$json_out" | python3 -m json.tool >/dev/null || { echo "FAIL: doctor JSON invalid: ${json_out}" >&2; rc=1; }
+  python3 - "$json_out" <<'PY' || rc=1
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["scope"] == "site:a.com"
+assert (d["ok"], d["warn"], d["fail"], d["fixed"]) == (1, 1, 1, 1)
+assert len(d["checks"]) == 4
+assert d["checks"][0]["id"] == "env.conf" and d["checks"][0]["status"] == "ok"
+assert '"/' in d["checks"][0]["detail"]
+assert "\n" in d["checks"][1]["detail"]
+assert d["checks"][3]["status"] == "fail" and d["checks"][3]["fix_hint"] == "修改 --pm2-port"
+PY
+
+  # 3) Empty checks in JSON mode -> valid JSON with checks: [] and return 0
+  json_out="$(
+    DOCTOR_JSON=1
+    doctor_reset
+    doctor_emit_summary "empty"
+  )" || rc=1
+  printf '%s\n' "$json_out" | python3 -m json.tool >/dev/null || rc=1
+  return "$rc"
+}
+assert_ok "doctor_* text mode, JSON mode, and return codes" _test_doctor_framework
+
+# ─── lnmp_install_cli_links & bootstrap _boot_sync_cli_links ─────────────────
+_test_cli_links_and_bootstrap() {
+  local tmpd repo bindir warn_out rc=0
+  tmpd="$(mktemp -d)"
+  repo="${tmpd}/repo"
+  bindir="${tmpd}/bin"
+  mkdir -p "${repo}/scripts" "${bindir}/lib"
+  printf '#!/bin/bash\necho init\n' > "${repo}/init.sh"
+  printf '#!/bin/bash\necho deploy\n' > "${repo}/deploy-site.sh"
+  printf '#!/bin/bash\necho helper\n' > "${repo}/scripts/lnmp-docker"
+  chmod 0644 "${repo}/init.sh" "${repo}/deploy-site.sh" "${repo}/scripts/lnmp-docker"
+  # Simulate stale legacy copy in ${bindir}/lib
+  printf '# legacy\n' > "${bindir}/lib/common.sh"
+
+  warn_out="$(LNMP_BIN_DIR="$bindir" lnmp_install_cli_links "$repo" install)"
+  [[ -L "${bindir}/lnmp-init" ]] || { echo "FAIL: lnmp-init symlink missing" >&2; rc=1; }
+  [[ -L "${bindir}/deploy-site.sh" ]] || { echo "FAIL: deploy-site.sh symlink missing" >&2; rc=1; }
+  [[ -L "${bindir}/deploy-site" ]] || { echo "FAIL: deploy-site symlink missing" >&2; rc=1; }
+  [[ ! -e "${bindir}/init" && ! -L "${bindir}/init" ]] || { echo "FAIL: dangerous /usr/local/bin/init created!" >&2; rc=1; }
+  [[ -x "${repo}/init.sh" && -x "${repo}/deploy-site.sh" && -x "${repo}/scripts/lnmp-docker" ]] || {
+    echo "FAIL: scripts not chmod 0755" >&2
+    rc=1
+  }
+  [[ "$warn_out" == *"旧版拷贝残留"* ]] || { echo "FAIL: expected stale lib warning, got: ${warn_out}" >&2; rc=1; }
+
+  # Replace deploy-site with a regular file and lnmp-init with an unrelated symlink to verify remove safety
+  rm -f "${bindir}/deploy-site" "${bindir}/lnmp-init"
+  printf 'regular file\n' > "${bindir}/deploy-site"
+  ln -s "/bin/sh" "${bindir}/lnmp-init"
+
+  LNMP_BIN_DIR="$bindir" lnmp_install_cli_links "$repo" remove >/dev/null
+  [[ ! -e "${bindir}/deploy-site.sh" && ! -L "${bindir}/deploy-site.sh" ]] || { echo "FAIL: deploy-site.sh symlink not removed" >&2; rc=1; }
+  [[ -f "${bindir}/deploy-site" && ! -L "${bindir}/deploy-site" ]] || { echo "FAIL: regular file deploy-site was deleted!" >&2; rc=1; }
+  [[ -L "${bindir}/lnmp-init" && "$(readlink "${bindir}/lnmp-init")" = "/bin/sh" ]] || { echo "FAIL: unrelated symlink lnmp-init was deleted!" >&2; rc=1; }
+
+  # Restore repo symlinks and test normal remove of all 3
+  rm -f "${bindir}/deploy-site" "${bindir}/lnmp-init"
+  LNMP_BIN_DIR="$bindir" lnmp_install_cli_links "$repo" install >/dev/null
+  LNMP_BIN_DIR="$bindir" lnmp_install_cli_links "$repo" remove >/dev/null
+  [[ ! -L "${bindir}/lnmp-init" && ! -L "${bindir}/deploy-site" && ! -L "${bindir}/deploy-site.sh" ]] || {
+    echo "FAIL: repo symlinks remained after remove" >&2
+    rc=1
+  }
+
+  # Test bootstrap.sh _boot_sync_cli_links & BOOTSTRAP_NO_LINK=1 & zero stdout pollution
+  local boot_stdout
+  boot_stdout="$(
+    _BOOTSTRAP_SOURCE_ONLY=1 . "${ROOT}/bootstrap.sh"
+    LNMP_BIN_DIR="$bindir" BOOTSTRAP_NO_LINK=1 _boot_sync_cli_links "$repo"
+    [[ ! -L "${bindir}/lnmp-init" ]]
+    LNMP_BIN_DIR="$bindir" BOOTSTRAP_NO_LINK=0 _boot_sync_cli_links "$repo" 2>/dev/null
+  )" || rc=1
+  [[ -z "$boot_stdout" ]] || { echo "FAIL: _boot_sync_cli_links polluted stdout: ${boot_stdout}" >&2; rc=1; }
+  [[ -L "${bindir}/lnmp-init" && -L "${bindir}/deploy-site" && -L "${bindir}/deploy-site.sh" && ! -e "${bindir}/init" ]] || {
+    echo "FAIL: _boot_sync_cli_links did not create expected 3 symlinks" >&2
+    rc=1
+  }
+
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "lnmp_install_cli_links and bootstrap _boot_sync_cli_links safety" _test_cli_links_and_bootstrap
+
+# ─── deploy_log_bootstrap_entrypoint & lib/load.sh new module paths ──────────
+_test_entrypoint_logging_and_new_libs() {
+  local tmpd out rc=0
+  tmpd="$(mktemp -d)"
+
+  # 1) Normal mode writes redacted START session log
+  (
+    set -euo pipefail
+    DATA_DIR="$tmpd"
+    deploy_log_bootstrap_entrypoint normal "deploy-site.sh" add --domain=a.example.com --db-password=supersecret >/dev/null
+    [[ "$DEPLOY_LOG_TEE" = "1" && -f "$LOG_FILE" ]]
+    [[ "$DEPLOY_SESSION_ARGS" != *supersecret* ]]
+    grep -q 'START deploy-site.sh add --domain=a.example.com --db-password=\*\*\*' "$LOG_FILE"
+  ) || rc=1
+
+  # 2) --json mode suppresses stdout banner while still logging to LOG_FILE
+  out="$(
+    set -euo pipefail
+    DATA_DIR="$tmpd"
+    deploy_log_bootstrap_entrypoint normal "deploy-site.sh" list --json
+    info "should not appear on stdout"
+  )" || rc=1
+  [[ -z "$out" ]] || { echo "FAIL: --json mode leaked banner/info to stdout: ${out}" >&2; rc=1; }
+
+  # 3) Non-root webhook_serve disables file tee; webhook_handle initializes log
+  if [[ "$(id -u)" -ne 0 ]]; then
+    (
+      set -euo pipefail
+      DATA_DIR="$tmpd"
+      deploy_log_bootstrap_entrypoint webhook_serve "deploy-site.sh" webhook serve
+      [[ "$DEPLOY_LOG_TEE" = "0" && -z "$LOG_FILE" ]]
+    ) || rc=1
+    chmod 500 "${tmpd}/logs"
+    (
+      set -euo pipefail
+      DATA_DIR="$tmpd"
+      deploy_log_bootstrap_entrypoint webhook_handle "deploy-site.sh" webhook handle --github-token=ghp_tok123 >/dev/null
+      [[ "$DEPLOY_LOG_TEE" = "1" && "$LOG_FILE" == "${tmpd}/webhook/logs/_global/"*.log ]]
+      ! grep -q 'ghp_tok123' "$LOG_FILE"
+    ) || rc=1
+    chmod 700 "${tmpd}/logs"
+  fi
+
+  # 4) lib/load.sh _source_lib loads new doctor & ops modules cleanly
+  mkdir -p "${tmpd}/checkout/lib/init" "${tmpd}/checkout/lib/deploy"
+  printf 'INIT_DOCTOR_MOD_OK=1\n' > "${tmpd}/checkout/lib/init/doctor.sh"
+  printf 'DEPLOY_DOCTOR_MOD_OK=1\n' > "${tmpd}/checkout/lib/deploy/cmd-doctor.sh"
+  printf 'DEPLOY_OPS_MOD_OK=1\n' > "${tmpd}/checkout/lib/deploy/cmd-ops.sh"
+  (
+    set -euo pipefail
+    SCRIPT_DIR="${tmpd}/checkout"
+    # shellcheck disable=SC1091
+    . "${ROOT}/lib/load.sh"
+    _source_lib lib/init/doctor.sh
+    _source_lib lib/deploy/cmd-doctor.sh
+    _source_lib lib/deploy/cmd-ops.sh
+    [[ "${INIT_DOCTOR_MOD_OK:-0}" -eq 1 && "${DEPLOY_DOCTOR_MOD_OK:-0}" -eq 1 && "${DEPLOY_OPS_MOD_OK:-0}" -eq 1 ]]
+  ) || rc=1
+
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "deploy_log_bootstrap_entrypoint modes/--json silence and _source_lib new modules" _test_entrypoint_logging_and_new_libs
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

@@ -89,7 +89,7 @@ _redact_cli_args() {
     fi
     if [[ "$swallow_cont" -eq 1 ]]; then
       case "$tok" in
-        -*|add|update|remove|list|status|ssl|webhook|rollback|install|uninstall|account)
+        -*|add|update|remove|list|status|ssl|webhook|rollback|doctor|backup|logs|restart|maintenance|install|uninstall|account|link)
           swallow_cont=0
           ;;
         *)
@@ -469,7 +469,90 @@ _deploy_log_append() {
 
 _deploy_log_out() {
   _deploy_log_append "$1"
+  if [[ "${DEPLOY_LOG_QUIET_STDOUT:-0}" = "1" ]]; then
+    return 0
+  fi
   printf '%s\n' "$1"
+}
+
+deploy_log_bootstrap_entrypoint() {
+  local mode="${1:-normal}" cmd0="${2:-deploy-site.sh}"
+  if [[ $# -ge 2 ]]; then
+    shift 2
+  else
+    shift $#
+  fi
+  local _quiet_stdout="${DEPLOY_LOG_QUIET_STDOUT:-0}" _arg
+  for _arg in "$@"; do
+    if [[ "$_arg" = "--json" ]]; then
+      _quiet_stdout=1
+      break
+    fi
+  done
+  export DEPLOY_LOG_QUIET_STDOUT="$_quiet_stdout"
+
+  case "$mode" in
+    webhook_serve)
+      if [[ "$(id -u)" -ne 0 ]]; then
+        export DEPLOY_LOG_TEE=0
+        LOG_FILE=""
+        export LOG_FILE
+        return 0
+      fi
+      ;;
+    webhook_handle)
+      if [[ "$(id -u)" -ne 0 ]]; then
+        export DEPLOY_SESSION_CMD="$cmd0"
+        DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
+        export DEPLOY_SESSION_ARGS
+        if [[ -d "${DATA_DIR:-/data/docker-lnmp}/logs" && -w "${DATA_DIR:-/data/docker-lnmp}/logs" ]]; then
+          export DEPLOY_LOG_TEE=1
+          deploy_log_init ""
+          deploy_log_session_start "$cmd0" "${DEPLOY_SESSION_ARGS}"
+        elif mkdir -p "${DATA_DIR:-/data/docker-lnmp}/webhook/logs/_global" 2>/dev/null; then
+          chmod 700 "${DATA_DIR:-/data/docker-lnmp}/webhook/logs" 2>/dev/null || true
+          export DEPLOY_LOG_TEE=1
+          LOG_FILE="${DATA_DIR:-/data/docker-lnmp}/webhook/logs/_global/$(date '+%Y-%m-%d').log"
+          export LOG_FILE
+          deploy_log_session_start "$cmd0" "${DEPLOY_SESSION_ARGS}"
+        else
+          export DEPLOY_LOG_TEE=0
+          LOG_FILE=""
+          export LOG_FILE
+        fi
+        return 0
+      fi
+      ;;
+    normal)
+      ;;
+    *)
+      die "未知日志初始化模式: ${mode}"
+      ;;
+  esac
+
+  local _logs_dir="${DATA_DIR:-/data/docker-lnmp}/logs"
+  mkdir -p "$_logs_dir" 2>/dev/null || true
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown "root:$(_devops_primary_group)" "$_logs_dir" 2>/dev/null || true
+      chmod 2770 "$_logs_dir" 2>/dev/null || true
+    else
+      chmod 700 "$_logs_dir" 2>/dev/null || true
+    fi
+  elif [[ -d "$_logs_dir" && -O "$_logs_dir" ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chgrp "$(_devops_primary_group)" "$_logs_dir" 2>/dev/null || true
+      chmod 2770 "$_logs_dir" 2>/dev/null || chmod 0770 "$_logs_dir" 2>/dev/null || true
+    else
+      chmod 700 "$_logs_dir" 2>/dev/null || true
+    fi
+  fi
+  export DEPLOY_LOG_TEE=1
+  export DEPLOY_SESSION_CMD="$cmd0"
+  DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
+  export DEPLOY_SESSION_ARGS
+  deploy_log_init ""
+  deploy_log_session_start "$cmd0" "${DEPLOY_SESSION_ARGS}"
 }
 
 ops_notify() {
@@ -1090,4 +1173,210 @@ ensure_crontab() {
     return 1
   fi
   command -v crontab &>/dev/null
+}
+
+# ─── JSON 转义、参数校验、统一巡检框架 (doctor_*) 与全局软链注册 ─────────────
+
+_json_escape() {
+  local s="${1:-}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\b'/\\b}"
+  s="${s//$'\f'/\\f}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  local LC_ALL=C
+  if [[ "$s" == *[$'\x01'-$'\x1f']* ]]; then
+    local code hex ch
+    for code in 1 2 3 4 5 6 7 11 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+      printf -v hex '%02x' "$code"
+      printf -v ch '%b' "\\x${hex}"
+      s="${s//"$ch"/\\u00${hex}}"
+    done
+  fi
+  printf '%s' "$s"
+}
+
+_require_opt_val() {
+  local flag_name="${1:-}" argc_remaining="${2:-0}" next_val="${3:-}"
+  if [[ ! "$argc_remaining" =~ ^[0-9]+$ ]] || (( argc_remaining < 2 )) || [[ -z "$next_val" ]]; then
+    die "${flag_name} 需要参数"
+  fi
+}
+
+DOCTOR_JSON="${DOCTOR_JSON:-0}"
+DOCTOR_FIX="${DOCTOR_FIX:-0}"
+DOCTOR_OK_COUNT="${DOCTOR_OK_COUNT:-0}"
+DOCTOR_WARN_COUNT="${DOCTOR_WARN_COUNT:-0}"
+DOCTOR_FAIL_COUNT="${DOCTOR_FAIL_COUNT:-0}"
+DOCTOR_FIXED_COUNT="${DOCTOR_FIXED_COUNT:-0}"
+_DOCTOR_IDS=()
+_DOCTOR_STATUSES=()
+_DOCTOR_TITLES=()
+_DOCTOR_DETAILS=()
+_DOCTOR_HINTS=()
+
+doctor_reset() {
+  DOCTOR_OK_COUNT=0
+  DOCTOR_WARN_COUNT=0
+  DOCTOR_FAIL_COUNT=0
+  DOCTOR_FIXED_COUNT=0
+  _DOCTOR_IDS=()
+  _DOCTOR_STATUSES=()
+  _DOCTOR_TITLES=()
+  _DOCTOR_DETAILS=()
+  _DOCTOR_HINTS=()
+}
+
+doctor_record() {
+  local status="${1:-}" id="${2:-}" title="${3:-}" detail="${4:-}" fix_hint="${5:-}"
+  local sym="" line=""
+  case "$status" in
+    ok)
+      DOCTOR_OK_COUNT=$((DOCTOR_OK_COUNT + 1))
+      sym="✓"
+      ;;
+    warn)
+      DOCTOR_WARN_COUNT=$((DOCTOR_WARN_COUNT + 1))
+      sym="!"
+      ;;
+    fail)
+      DOCTOR_FAIL_COUNT=$((DOCTOR_FAIL_COUNT + 1))
+      sym="✗"
+      ;;
+    fixed)
+      DOCTOR_FIXED_COUNT=$((DOCTOR_FIXED_COUNT + 1))
+      sym="⚙ [已修复]"
+      ;;
+    *)
+      die "doctor_record: 无效状态 ${status}（仅支持 ok|warn|fail|fixed）"
+      ;;
+  esac
+  _DOCTOR_IDS+=("$id")
+  _DOCTOR_STATUSES+=("$status")
+  _DOCTOR_TITLES+=("$title")
+  _DOCTOR_DETAILS+=("$detail")
+  _DOCTOR_HINTS+=("$fix_hint")
+
+  line="  ${sym} [${id}] ${title}"
+  [[ -n "$detail" ]] && line+=": ${detail}"
+  _deploy_log_append "$line"
+  if [[ -n "$fix_hint" ]]; then
+    _deploy_log_append "      建议: ${fix_hint}"
+  fi
+  if [[ "${DOCTOR_JSON:-0}" != "1" ]]; then
+    printf '%s\n' "$line"
+    if [[ -n "$fix_hint" ]]; then
+      printf '      建议: %s\n' "$fix_hint"
+    fi
+  fi
+}
+
+doctor_emit_summary() {
+  local scope="${1:-global}"
+  local n="${#_DOCTOR_IDS[@]}" i checks_json="" item=""
+  if [[ "${DOCTOR_JSON:-0}" = "1" ]]; then
+    for ((i = 0; i < n; i++)); do
+      item="$(printf '{"id":"%s","status":"%s","title":"%s","detail":"%s","fix_hint":"%s"}' \
+        "$(_json_escape "${_DOCTOR_IDS[$i]}")" \
+        "$(_json_escape "${_DOCTOR_STATUSES[$i]}")" \
+        "$(_json_escape "${_DOCTOR_TITLES[$i]}")" \
+        "$(_json_escape "${_DOCTOR_DETAILS[$i]}")" \
+        "$(_json_escape "${_DOCTOR_HINTS[$i]}")")"
+      if [[ -n "$checks_json" ]]; then
+        checks_json+=",${item}"
+      else
+        checks_json="$item"
+      fi
+    done
+    printf '{"scope":"%s","ok":%d,"warn":%d,"fail":%d,"fixed":%d,"checks":[%s]}\n' \
+      "$(_json_escape "$scope")" \
+      "${DOCTOR_OK_COUNT:-0}" \
+      "${DOCTOR_WARN_COUNT:-0}" \
+      "${DOCTOR_FAIL_COUNT:-0}" \
+      "${DOCTOR_FIXED_COUNT:-0}" \
+      "$checks_json"
+  else
+    local summary_line
+    summary_line="  巡检汇总 (${scope}): ✓ 通过 ${DOCTOR_OK_COUNT:-0} | ⚙ 已修复 ${DOCTOR_FIXED_COUNT:-0} | ! 告警 ${DOCTOR_WARN_COUNT:-0} | ✗ 失败 ${DOCTOR_FAIL_COUNT:-0}"
+    _deploy_log_append "══════════════════════════════════════════════"
+    _deploy_log_append "$summary_line"
+    _deploy_log_append "══════════════════════════════════════════════"
+    printf '══════════════════════════════════════════════\n%s\n══════════════════════════════════════════════\n' "$summary_line"
+  fi
+  if (( ${DOCTOR_FAIL_COUNT:-0} > 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+lnmp_install_cli_links() {
+  local repo_dir="${1:-}" action="${2:-install}"
+  local bin_dir="${LNMP_BIN_DIR:-/usr/local/bin}"
+  local helper dst name expected_script link_target resolved_target
+
+  case "$action" in
+    install)
+      [[ -n "$repo_dir" && -d "$repo_dir" ]] || die "无效仓库目录: ${repo_dir}"
+      repo_dir="$(cd -P "$repo_dir" && pwd)"
+      [[ -f "${repo_dir}/init.sh" && -f "${repo_dir}/deploy-site.sh" ]] || die "仓库目录缺少 init.sh 或 deploy-site.sh: ${repo_dir}"
+      chmod 0755 "${repo_dir}/init.sh" "${repo_dir}/deploy-site.sh"
+      if [[ -f "${repo_dir}/bootstrap.sh" ]]; then
+        chmod 0755 "${repo_dir}/bootstrap.sh" 2>/dev/null || true
+      fi
+      for helper in "${repo_dir}/scripts/lnmp-"*; do
+        [[ -f "$helper" ]] && chmod 0755 "$helper"
+      done
+      mkdir -p "$bin_dir" || die "无法创建命令目录: ${bin_dir}"
+      bin_dir="$(cd -P "$bin_dir" && pwd)"
+      for name in lnmp-init deploy-site.sh deploy-site; do
+        dst="${bin_dir}/${name}"
+        if [[ -d "$dst" && ! -L "$dst" ]]; then
+          die "目标路径已存在且为目录，拒绝覆盖: ${dst}"
+        fi
+      done
+      ln -sfn "${repo_dir}/init.sh" "${bin_dir}/lnmp-init"
+      ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site.sh"
+      ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site"
+      if [[ "$bin_dir" != "$repo_dir" && -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]] \
+        && [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
+        warn "检测到 ${bin_dir}/lib 存在旧版拷贝残留（现已通过软链自动解析仓库目录，建议清理 ${bin_dir}/lib 过时副本）"
+      fi
+      ok "已创建全局命令软链: ${bin_dir}/{lnmp-init,deploy-site,deploy-site.sh} -> ${repo_dir}"
+      ;;
+    remove)
+      [[ -d "$bin_dir" ]] || return 0
+      bin_dir="$(cd -P "$bin_dir" && pwd)"
+      if [[ -n "$repo_dir" && -d "$repo_dir" ]]; then
+        repo_dir="$(cd -P "$repo_dir" && pwd)"
+      fi
+      for name in lnmp-init deploy-site.sh deploy-site; do
+        dst="${bin_dir}/${name}"
+        if [[ ! -L "$dst" ]]; then
+          if [[ -e "$dst" ]]; then
+            warn "跳过非软链接文件: ${dst}"
+          fi
+          continue
+        fi
+        case "$name" in
+          lnmp-init) expected_script="init.sh" ;;
+          deploy-site|deploy-site.sh) expected_script="deploy-site.sh" ;;
+        esac
+        link_target="$(readlink "$dst" 2>/dev/null || true)"
+        resolved_target="$(readlink -f "$dst" 2>/dev/null || printf '%s' "$link_target")"
+        if [[ ( -n "$repo_dir" && ( "$link_target" = "${repo_dir}/${expected_script}" || "$resolved_target" = "${repo_dir}/${expected_script}" ) ) \
+           || "$link_target" = */"${expected_script}" \
+           || "$link_target" = "${expected_script}" ]]; then
+          rm -f "$dst"
+        else
+          warn "跳过指向其他目标的软链接: ${dst} -> ${link_target}"
+        fi
+      done
+      ok "已清理全局命令软链 (${bin_dir})"
+      ;;
+    *)
+      die "未知软链操作: ${action}（仅支持 install | remove）"
+      ;;
+  esac
 }

@@ -35,3 +35,15 @@ _Avoid_: JRE, Java 环境, 基础环境
 **Spring 站点**:
 一种站点类型：应用跑在当前 Web 容器（`lnmp-caddy` 或 `lnmp-php`）所在 Docker 网络里的一个容器中，Caddy 通过反代访问它。
 _Avoid_: Java 站点
+
+**全局命令软链**:
+指向仓库内 `init.sh` 与 `deploy-site.sh` 的系统路径软链接（`/usr/local/bin/lnmp-init`、`deploy-site`、`deploy-site.sh`），由 `bootstrap.sh` 或 `init.sh link` 维护。不使用 `init` 作为命令名，以免与系统 `/sbin/init` 混淆。
+_Avoid_: `/usr/local/bin/init`, 拷贝脚本到 `/usr/local/bin`
+
+**巡检（Doctor）**:
+`init.sh doctor`（主机基础设施级）与 `deploy-site.sh doctor`（站点与运行时级）执行的配置漂移、权限契约、端口冲突、证书有效期与服务就绪度检查；加 `--fix` 时仅执行幂等且不删用户数据的安全自愈，加 `--json` 输出结构化巡检报告。
+_Avoid_: 重装修复
+
+**维护模式**:
+由 `deploy-site.sh maintenance <on|off|status>` 切换的网关级原子 `503` 响应状态（状态持久化在 `nginx/conf.d/<域名>.maintenance`），对普通请求返回 JSON 或 HTML `503`，同时放行 `@deploy_site_webhook` 自动部署路径并在后续 `update` 时自动保持。
+_Avoid_: 停站删配置

@@ -177,6 +177,39 @@ _boot_checkout_target() {
   fi
 }
 
+_boot_sync_cli_links() {
+  local dir="$1" bin_dir="${LNMP_BIN_DIR:-/usr/local/bin}" helper dst
+  [[ "${BOOTSTRAP_NO_LINK:-0}" != "1" ]] || return 0
+  if [[ "$(id -u)" -ne 0 && -z "${LNMP_BIN_DIR:-}" ]]; then
+    return 0
+  fi
+  [[ -n "$dir" && -d "$dir" && -f "${dir}/init.sh" && -f "${dir}/deploy-site.sh" ]] || return 0
+  dir="$(cd -P "$dir" && pwd)"
+  chmod 0755 "${dir}/init.sh" "${dir}/deploy-site.sh" 2>/dev/null || true
+  [[ -f "${dir}/bootstrap.sh" ]] && { chmod 0755 "${dir}/bootstrap.sh" 2>/dev/null || true; }
+  for helper in "${dir}/scripts/lnmp-"*; do
+    [[ -f "$helper" ]] && { chmod 0755 "$helper" 2>/dev/null || true; }
+  done
+  mkdir -p "$bin_dir" 2>/dev/null || {
+    echo "! 无法创建全局命令目录 ${bin_dir}，跳过软链同步" >&2
+    return 0
+  }
+  bin_dir="$(cd -P "$bin_dir" && pwd)"
+  for dst in "${bin_dir}/lnmp-init" "${bin_dir}/deploy-site.sh" "${bin_dir}/deploy-site"; do
+    if [[ -d "$dst" && ! -L "$dst" ]]; then
+      echo "! 目标路径 ${dst} 已存在且为目录，跳过覆盖软链接" >&2
+      return 0
+    fi
+  done
+  ln -sfn "${dir}/init.sh" "${bin_dir}/lnmp-init"
+  ln -sfn "${dir}/deploy-site.sh" "${bin_dir}/deploy-site.sh"
+  ln -sfn "${dir}/deploy-site.sh" "${bin_dir}/deploy-site"
+  if [[ "$bin_dir" != "$dir" && -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]] \
+    && [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
+    echo "! 检测到 ${bin_dir}/lib 存在旧版拷贝残留，建议清理过时副本" >&2
+  fi
+}
+
 if [[ "${_BOOTSTRAP_SOURCE_ONLY:-0}" = "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -227,6 +260,7 @@ esac
 
 if git -C "$_boot_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   _boot_ff_update "$_boot_dir"
+  _boot_sync_cli_links "$_boot_dir"
   exec bash "${_boot_dir}/${TARGET}" "$@"
 fi
 
@@ -244,4 +278,5 @@ else
   _boot_checkout_target "$INSTALL_DIR"
 fi
 
+_boot_sync_cli_links "$INSTALL_DIR"
 exec bash "$INSTALL_DIR/${TARGET}" "$@"

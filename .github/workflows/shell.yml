@@ -19,5 +19,9 @@ jobs:
       - name: docs consistency
         run: bash scripts/check-docs-consistency.sh
 
-      - name: helper tests
-        run: bash tests/test-helpers.sh && bash tests/test-webhook-match.sh
+      - name: full test suite
+        run: |
+          for t in tests/test-*.sh; do
+            echo "==> ${t}"
+            bash "$t"
+          done

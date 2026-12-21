@@ -31,7 +31,7 @@ _lib_expected_sha256() {
 
 _source_lib() {
   local rel="$1"
-  [[ -n "$rel" && "$rel" != /* && "$rel" != *".."* ]] || {
+  [[ -n "$rel" && "$rel" != /* && "$rel" != *".."* && "$rel" =~ ^lib/[A-Za-z0-9._/-]+\.sh$ ]] || {
     echo "✗ 非法模块路径: ${rel}" >&2
     exit 1
   }

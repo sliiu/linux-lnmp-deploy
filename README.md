@@ -51,6 +51,7 @@ sudo BOOTSTRAP_SHA256='<发布的sha256>' REPO_COMMIT='<40位提交SHA>' bash /t
 - `**INSTALL_DIR**`：安装目录（默认 `/opt/alibaba-cloud-ecs-deployment`；仅允许该路径或 `/opt/linux-lnmp-deploy`，除非设置 `ALLOW_CUSTOM_INSTALL_DIR=1`）
 - `**REPO_URL**` / `**REPO_BRANCH**`：仓库地址与分支
 - `**REPO_COMMIT**`：远程 clone/更新时必须提供的 40 位提交 SHA
+- `**BOOTSTRAP_NO_LINK**`：设为 `1` 时跳过自动注册 `/usr/local/bin/{lnmp-init,deploy-site,deploy-site.sh}` 全局软链接（默认 `root` 执行安装/更新后自动同步软链；可通过 `LNMP_BIN_DIR` 覆盖目标目录）
 
 ### 方式 2：git clone 后执行
 
@@ -79,13 +80,13 @@ sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
 
 ## 脚本一览
 
-- `**bootstrap.sh**`：在仓库内运行时快进更新当前仓库；从仓库外运行时按 `**REPO_COMMIT**` 克隆/更新 `**INSTALL_DIR**`。随后 `**exec**` 运行 `**init.sh**` 或 `**deploy-site.sh**`（参数透传）。拒绝 `curl | bash`，也不做 `reset --hard`。
-- `**init.sh**`：以 **root** 安装/配置 BBR、防火墙、Docker、LNMP 容器、SSH、用户与可选等保加固；
-写入 `/etc/lnmp-env.conf`；可选安装 **PM2 环境**（fnm + Node.js + pm2，见下文「PM2 环境」）、**Java 运行时**（Spring 用的容器镜像，见下文「Java 运行时」）、**saferm**（见下文「saferm」）。实现按领域拆在 `**lib/init/*.sh`**（如 `**config**`、`**lnmp**`、`**docker**`、`**pm2**`、`**java**`、`**saferm**` 等），由 `**init.sh**` 统一加载。
-- `**deploy-site.sh**`：以 **root** 在已有 LNMP 栈上 **新增/更新/删除/列举/状态/SSL** 站点：Caddy 站点配置、可选 Git、SSL
-（HTTP-01 走 Caddy 自动 HTTPS；DNS-01 走 `lnmp-acme` / acme.sh）、Laravel（含可选多 PHP 版本、SSE 路径规则）、静态前端、**PM2 Node.js 应用**（Caddy 反代宿主机进程）、**Spring Boot**（加入当前 Web 容器所在 Docker 网络的应用容器，Caddy 反代）、**proxy** 反代、**Webhook** 自动部署与 **rollback**。子命令实现在 `**lib/deploy/*.sh`**，由 `**deploy-site.sh**` 加载 `**lib/common.sh**` 与各 cmd 模块。
+- `**bootstrap.sh**`：在仓库内运行时快进更新当前仓库；从仓库外运行时按 `**REPO_COMMIT**` 克隆/更新 `**INSTALL_DIR**`。在 `root` 下完成后（除非 `BOOTSTRAP_NO_LINK=1`）自动在 `/usr/local/bin` 创建/刷新 `**lnmp-init**`、`**deploy-site**`、`**deploy-site.sh**` 软链接，随后 `**exec**` 运行 `**init.sh**` 或 `**deploy-site.sh**`（参数透传）。拒绝 `curl | bash`，也不做 `reset --hard`。
+- `**init.sh**`（全局命令 `**lnmp-init**`）：以 **root** 安装/配置 BBR、防火墙、Docker、LNMP 容器、SSH、用户与可选等保加固；
+写入 `/etc/lnmp-env.conf`；支持 `**status [--json]**` 状态查询、`**doctor [--fix] [--json]**` 主机基础设施与权限漂移巡检自愈、`**link [--remove]**` 全局命令软链管理；可选安装 **PM2 环境**（fnm + Node.js + pm2，见下文「PM2 环境」）、**Java 运行时**（Spring 用的容器镜像，见下文「Java 运行时」）、**saferm**（见下文「saferm」）。实现按领域拆在 `**lib/init/*.sh`**（如 `**config**`、`**lnmp**`、`**docker**`、`**pm2**`、`**java**`、`**saferm**`、`**doctor**` 等），由 `**init.sh**` 统一加载。
+- `**deploy-site.sh**`（全局短命令 `**deploy-site**`）：以 **root** 在已有 LNMP 栈上 **新增/更新/删除/列举/状态/巡检/备份/日志/重启/维护模式/SSL** 站点：Caddy 站点配置、可选 Git、SSL
+（HTTP-01 走 Caddy 自动 HTTPS；DNS-01 走 `lnmp-acme` / acme.sh）、Laravel（含可选多 PHP 版本、SSE 路径规则）、静态前端、**PM2 Node.js 应用**（Caddy 反代宿主机进程）、**Spring Boot**（加入当前 Web 容器所在 Docker 网络的应用容器，Caddy 反代）、**proxy** 反代、**Webhook** 自动部署、**backup / rollback** 快照与回滚、**logs** 聚合日志、**restart** 优雅重启、**maintenance** 网关级原子 `503` 维护模式与 **doctor** 站点健康巡检自愈。子命令实现在 `**lib/deploy/*.sh`**（含 `**cmd-doctor.sh**`、`**cmd-ops.sh**` 等），由 `**deploy-site.sh**` 加载 `**lib/common.sh**` 与各 cmd 模块。
 
-`**lib/common.sh**`：`die`、菜单、确认等共用函数，供两个入口脚本共用。
+`**lib/common.sh**`：`die`、菜单、确认、无外部依赖 RFC 8259 JSON 转义（`_json_escape`）、统一巡检报告框架（`doctor_*`）、全局软链注册器（`lnmp_install_cli_links`）及日志初始化等共用函数，供两个入口脚本共用。
 
 ---
 
@@ -142,9 +143,15 @@ source `/etc/lnmp-env.conf`：`CONTAINER_WWW` 由 `init.sh` 写入该文件；�
   sudo ./init.sh install pm2 --node-version=20 --yes
   # 本机需要时再装：install postgres --postgres-pwd='...' / install redis --redis-password='...'
   ```
-4. **查看状态**：
+4. **查看状态、基础设施巡检自愈与全局命令软链**：
   ```bash
-   sudo ./init.sh status
+   sudo ./init.sh status                 # 终端面板查看系统、磁盘、容器、Node/PM2、账户与软链状态
+   sudo ./init.sh status --json          # 输出纯净 JSON（便于监控/自动化采集）
+   sudo ./init.sh doctor                 # 全面巡检磁盘/inode、密钥与目录权限、SSH/防火墙、Docker/LNMP、PM2 与特权包装器
+   sudo ./init.sh doctor --fix           # 自动修复安全的权限/属组/包装器/软链/systemd override 漂移
+   sudo ./init.sh doctor --json          # 输出结构化 JSON 巡检报告（存在 fail 项时退出码为 1）
+   sudo ./init.sh link                   # 注册 /usr/local/bin/{lnmp-init,deploy-site,deploy-site.sh} 全局软链
+   sudo ./init.sh link --remove          # 安全移除上述全局命令软链（不触碰非软链接文件）
   ```
 5. **非交互安装示例**（Laravel 全栈等，需自行保证参数完整）：
   ```bash
@@ -295,6 +302,8 @@ saferm -- ./-starts-with-dash        # 路径以 - 开头时用 --
 选单：**回车 = 第 1 项**；非法输入会重问（不会悄悄落到第 1 项）。操作完成后直接回到当前菜单，无需再确认「返回」。
 
 - **查看状态**
+- **巡检与自愈 (Doctor)**：全面检查主机基础设施与权限契约，可选自动修复漂移
+- **注册全局命令软链**：在 `/usr/local/bin` 注册或移除 `lnmp-init`、`deploy-site`、`deploy-site.sh`
 - **PM2 网关栈**：Docker + caddy + PM2（postgres/redis 可选，回车不装；Caddy 自动 HTTPS）
 - **全新安装**：多选模块（回车= Docker + FrankenPHP；含可选 **PM2**、**saferm**、SSH、等保等）后一次性执行
 - **一键重装 LNMP**：沿用 `/etc/lnmp-env.conf`，跳过问询
@@ -390,11 +399,17 @@ sudo ./init.sh account resync-allow  # 按 lnmp-env 重建 AllowUsers（覆盖�
 
 ### 安装到系统路径（与 init 中 sudoers 一致）
 
-`init.sh` 与 `deploy-site.sh` 会自动通过 `readlink -f` 解析软链接真实目录来加载同级的 `**lib/**` 与 `**scripts/**`。推荐使用 `**ln -sf**` 软链接到 `**/usr/local/bin**`，这样后续在 `/opt/alibaba-cloud-ecs-deployment` 执行 `git pull` 或 `bootstrap.sh` 升级时会自动同步生效，无需重复拷贝：
+`init.sh` 与 `deploy-site.sh` 会自动通过 `readlink -f` 解析软链接真实目录来加载同级的 `**lib/**` 与 `**scripts/**`。运行 `**bootstrap.sh**`（未设 `BOOTSTRAP_NO_LINK=1`）或执行 `**sudo ./init.sh link**` 会通过 `**ln -sfn**` 自动在 `**/usr/local/bin**`（可通过 `LNMP_BIN_DIR` 覆盖）创建以下 3 个软链接，后续在 `/opt/alibaba-cloud-ecs-deployment` 执行 `git pull` 或 `bootstrap.sh` 升级时自动同步生效，无需重复拷贝（注意绝不使用 `init` 作为命令名，以免与系统 `/sbin/init` 冲突）：
 
 ```bash
-sudo ln -sf /opt/alibaba-cloud-ecs-deployment/deploy-site.sh /usr/local/bin/deploy-site.sh
-sudo ln -sf /opt/alibaba-cloud-ecs-deployment/init.sh /usr/local/bin/init.sh
+# 一键注册（推荐，等价于下方 3 条 ln -sfn）：
+sudo /opt/alibaba-cloud-ecs-deployment/init.sh link
+# 如需移除软链接（仅清理指向仓库脚本的软链接，不误删普通文件）：
+# sudo lnmp-init link --remove
+
+sudo ln -sfn /opt/alibaba-cloud-ecs-deployment/init.sh /usr/local/bin/lnmp-init
+sudo ln -sfn /opt/alibaba-cloud-ecs-deployment/deploy-site.sh /usr/local/bin/deploy-site.sh
+sudo ln -sfn /opt/alibaba-cloud-ecs-deployment/deploy-site.sh /usr/local/bin/deploy-site
 ```
 
 ### 子命令
@@ -404,12 +419,17 @@ sudo ln -sf /opt/alibaba-cloud-ecs-deployment/init.sh /usr/local/bin/init.sh
 `**--git-branch**` / `**--git-ref**`）；若无 `.git`：跳过 Git 并提示。Laravel：**composer install**、可选 **migrate**、
 **optimize**、有 Horizon 配置则重启；前端：检查静态目录、**Caddy reload**；**pm2**：依赖安装、build、**pm2 reload** 并刷新 Caddy 反代；**spring**：按构建标记在容器里重新打包、重建应用容器并刷新 Caddy。自动化可加 `**--run-migrate=y|n`**（及同类 y/n）避免交互。`**--webhook`** / `**--webhook-only**` 可写/只写 webhook 配置（交互 **update 不再追问**是否启用 webhook）。
 - `**webhook**`：`enable` / `disable` / `setup` / `list` 等。`setup` 已有 `listener.env` 时第一项为 **保持当前**（仍可改异常通知 URL）；首次默认 **Caddy 反代**，路径 `/hooks`，bind 时默认 **127.0.0.1:9080**，需要外网直连时再显式设为 `0.0.0.0`。Release 未指定附件名则取第一个 asset。
-- `**rollback**`：回退到 webhook 部署前快照；确认默认 **N**。
+- `**backup**`：`**--domain=<域名>**`（可选 `**--note=<备注>**`）加站点部署锁，手动创建完整代码 + 数据库快照并写入 `deploy-history/<域名>/history.tsv`（自动按保留份数裁剪），可直接通过 `**rollback**` 一键恢复。
+- `**rollback**`：回退到 `**backup**` 手动快照或 webhook 部署前快照；确认默认 **N**。
+- `**logs**`：`**[--domain=<域名>] [--source=all|deploy|caddy|app|webhook] [--lines=<N>] [-f|--follow]**` 一站式聚合查看站点部署日志、Caddy 访问/错误日志、应用日志（Laravel `storage/logs` 与 Horizon / PM2 进程日志 / Spring 容器日志）及 Webhook 历史与服务日志；默认 `--lines=100`，支持 `-f` / `--follow` 实时追踪（交互终端下省略 `--domain` 可菜单选站）。
+- `**restart**`：`**--domain=<域名>**` 加站点锁后按站点类型优雅重启/重载（Laravel 终止 Horizon 队列进程使 supervisor 拉起并刷新 OPcache + 重载 FrankenPHP/Caddy；PM2 `pm2 reload/restart` 并校验 `online` + 重载 Caddy；Spring `docker restart` 容器等待就绪 + 重载 Caddy；前端/反代校验并重载 Caddy）。
+- `**maintenance**`：`**--domain=<域名> <on|off|status>**` 跨全部站点类型（`laravel`/`pm2`/`spring`/`frontend`/`proxy`）的网关级原子 `503` 维护模式。状态持久化于 `nginx/conf.d/<域名>.maintenance`；开启时在 Caddy 站点配置注入优先响应块（放行 `@deploy_site_webhook` 确保维护期仍可接收 Webhook 自动部署，其余请求按 `Accept: application/json` 返回 `503` JSON 或 UTF-8 HTML 维护页并附 `Retry-After: 60`），在后续 `update` / `ssl` / `webhook` 重写 `.caddy` 时自动保持维护态，直至 `maintenance off` 原子校验并恢复流量。
+- `**doctor**`：`**[--domain=<域名>] [--fix] [--json]**` 全局或单站点深度健康巡检与自愈：检查目录与元数据权限漂移（`caddy/sites`、`nginx/conf.d`、`*.caddy` `0664`、`*.spring-env` `0640`、`*.webhook` `0640`）、跨站点 PM2/Spring 端口冲突、孤儿站点元数据、Caddy 配置合法性、本地 SSL 证书私钥权限（`33:33 0640`）与到期预警（`<14` 天告警、已过期报错）以及各类型站点运行时就绪度。`**--fix**` 自动修复安全权限漂移；`**--json**` 输出结构化 JSON 报告。
 - `**remove**`：删除 Caddy 站点配置、SSL 目录、**.sse-prefixes**、crontab/Horizon、**PM2 进程**与 `**.pm2-port**`、**Spring 容器**与 `**.spring-***`、Webhook 历史、部署日志与备份。交互模式下数据库与代码目录默认选 **N（保留）**；非交互 `**--yes**` 同样**默认保留数据库与代码目录**，仅在显式传入 `**--drop-db**`（删库前会检查其他站点 `.env` 是否共享该库）或 `**--purge-code**` 时才删除。不删 Java 镜像。
-- `**list`**：列出 `caddy/sites` 下站点及类型、SSL、Cron、部署状态等；PM2 显示宿主机端口，Spring 显示容器内端口和容器是否在跑。
-- `**status**`：`**--domain=<域名>**` 检查该站证书、容器、**PM2 进程**或 **Spring 容器**、日志等；`**--all**` 遍历 `caddy/sites` 全部站点（概要）。
+- `**list**`（支持 `**--json**`）：列出 `caddy/sites` 下站点及类型、SSL、Cron、维护态（`[维护中]`）、部署状态等；PM2 显示宿主机端口，Spring 显示容器内端口和容器是否在跑；`**--json**` 输出纯净 JSON。
+- `**status**`（支持 `**--json**`）：`**--domain=<域名>**` 检查该站证书（含剩余有效天数）、容器、维护态、Git 分支/短 SHA、Webhook 状态、**PM2 进程**或 **Spring 容器**、日志与健康结论；`**--all**` 遍历 `caddy/sites` 全部站点；`**--json**` 输出纯净 JSON。
 - `**ssl**`：对已有站点重新签发/续期证书。
-- **（无参数）**：数字菜单（列表 / 部署 / 更新 / Webhook / 回退 / 状态 / SSL / 移除）。做完一项直接回主菜单。
+- **（无参数）**：数字菜单（列表 / 部署 / 更新 / Webhook / 备份 / 回退 / 状态 / 巡检 / 日志 / 重启 / 维护模式 / SSL / 移除）。做完一项直接回主菜单。
 
 ### 交互约定（deploy-site.sh）
 
@@ -446,9 +466,21 @@ sudo /usr/local/bin/deploy-site.sh update --domain=api.example.com
 # sudo ... update --domain=api.example.com --git-branch=develop
 
 sudo /usr/local/bin/deploy-site.sh list
+sudo deploy-site list --json
 
 sudo /usr/local/bin/deploy-site.sh status --domain=api.example.com
-# sudo ... status --all
+# sudo deploy-site status --all --json
+
+sudo deploy-site doctor --fix
+# sudo deploy-site doctor --domain=api.example.com --json
+
+sudo deploy-site backup --domain=api.example.com --note=pre-upgrade
+sudo deploy-site logs --domain=api.example.com --source=all --lines=100
+# sudo deploy-site logs --domain=api.example.com --source=app --follow
+sudo deploy-site restart --domain=api.example.com
+sudo deploy-site maintenance --domain=api.example.com on
+sudo deploy-site maintenance --domain=api.example.com status
+sudo deploy-site maintenance --domain=api.example.com off
 
 sudo /usr/local/bin/deploy-site.sh ssl --domain=api.example.com --force-ssl
 
@@ -527,7 +559,12 @@ Spring 容器和 Caddy、MySQL、Postgres、Redis 在同一个 Docker 网络上�
 - **Spring**：`**--spring-port**`（容器内端口，留空或 `-` = 8080，不映射宿主机）、`**--spring-jar**`、`**--spring-build=y|n**`、`**--spring-profiles**`（默认 prod，`-` = 不设置）、`**--spring-java-opts**`
 - `**--php-version**`：仅当 init 已为该主版本配置 `**EXTRA_PHP_VERSIONS**`（或该版本即为默认 `**lnmp-php**`）时有效（见上文）。
 - **SSE**：`**--sse-prefixes=**`、环境变量 `**LARAVEL_SSE_PREFIXES**`
-- `**status**`：`**--all**` 或 `**--domain**`
+- `**status**`：`**--all**` 或 `**--domain**`，可选 `**--json**`（`list` 与 `doctor` 同样支持 `**--json**`）
+- `**doctor**`：可选 `**--domain**`（省略则巡检全部站点与全局目录）、`**--fix**`（自动修复安全权限/元数据漂移）、`**--json**`
+- `**backup**`：`**--domain**`、可选 `**--note=<备注>**`
+- `**logs**`：可选 `**--domain**`、`**--source=all|deploy|caddy|app|webhook**`、`**--lines=<正整数>**`（默认 100）、`**-f**` / `**--follow**`
+- `**restart**`：`**--domain**`
+- `**maintenance**`：`**--domain**` 与位置参数 `**on|off|status**`
 - Laravel：`**--app-name**`、`**--db-connection=mysql|pgsql**`、`**--db-host**`、`**--db-port**`、`**--db-user**`、
 `**--redis-host**`、`**--redis-port**`、`**--redis-password**`（本机没有 `lnmp-redis` 时，`--redis-host` 填非 `redis` 的地址即接第三方；PHP 容器须能访问，脚本不探测连通性。都不指定则队列降为 `sync`，不启用 Horizon）、
 `**--need-db**`（默认 y）、`**--db-name**`、`**--db-password**`、
