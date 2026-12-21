@@ -124,14 +124,15 @@ _chown_caddy_volumes() {
     return 0
   fi
   has_service "caddy" || return 0
-  local ids u
-  u=$(docker image inspect "${CADDY_IMAGE:-caddy:2.9.1-alpine}" --format '{{.Config.User}}' 2>/dev/null || true)
+  local ids u caddy_img
+  caddy_img="$(_lnmp_effective_image "caddy" "${CADDY_IMAGE:-caddy:2.9.1-alpine}")"
+  u=$(docker image inspect "$caddy_img" --format '{{.Config.User}}' 2>/dev/null || true)
   case "$u" in
     ""|root|0|0:0) return 0 ;;
     [0-9]*:[0-9]*) ids="$u" ;;
     [0-9]*) ids="${u}:${u}" ;;
     *)
-      ids=$(docker run --rm --entrypoint sh "${CADDY_IMAGE:-caddy:2.9.1-alpine}" -c 'printf %s:%s "$(id -u)" "$(id -g)"' 2>/dev/null || true)
+      ids=$(docker run --rm --entrypoint sh "$caddy_img" -c 'printf %s:%s "$(id -u)" "$(id -g)"' 2>/dev/null || true)
       [[ "$ids" =~ ^[0-9]+:[0-9]+$ ]] || ids="1000:1000"
       ;;
   esac
@@ -276,7 +277,8 @@ MYCNF
 
 # 探测 Postgres 镜像期望的 UID:GID（Alpine 为 70:70，Debian 版官方镜像为 999:999）
 _postgres_expected_uid_gid() {
-  local img="${POSTGRES_IMAGE:-postgres:16.6-alpine}" ids=""
+  local img ids=""
+  img="$(_lnmp_effective_image "postgres" "${POSTGRES_IMAGE:-postgres:16.6-alpine}")"
   if command -v docker >/dev/null 2>&1 && docker image inspect "$img" >/dev/null 2>&1; then
     ids="$(docker run --rm --entrypoint sh "$img" -c 'printf "%s:%s" "$(id -u postgres 2>/dev/null || echo 70)" "$(id -g postgres 2>/dev/null || echo 70)"' 2>/dev/null || true)"
   fi
@@ -500,7 +502,56 @@ _ensure_php_pgsql_ext() {
   PHP_EXTENSIONS="${PHP_EXTENSIONS#,}"
 }
 
-_php_franken_image() { printf 'dunglas/frankenphp:1.14.2-php%s' "${1:-${PHP_VERSION}}"; }
+# 运行时镜像回退映射（仅在 update_lnmp 生命周期内生效，绝不污染 conf_save 持久化变量）
+_LNMP_RUNTIME_IMG_OVERRIDES=""
+
+_lnmp_set_runtime_img_override() {
+  local key="$1" val="$2" line out=""
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" == "${key}="* ]] && continue
+    out+="${line}"$'\n'
+  done <<< "${_LNMP_RUNTIME_IMG_OVERRIDES:-}"
+  out+="${key}=${val}"
+  _LNMP_RUNTIME_IMG_OVERRIDES="$out"
+}
+
+_lnmp_get_runtime_img_override() {
+  local key="$1" line
+  while IFS= read -r line; do
+    if [[ "$line" == "${key}="* ]]; then
+      printf '%s' "${line#*=}"
+      return 0
+    fi
+  done <<< "${_LNMP_RUNTIME_IMG_OVERRIDES:-}"
+  return 1
+}
+
+_lnmp_effective_image() {
+  local key="$1" default_img="$2" ov=""
+  if ov="$(_lnmp_get_runtime_img_override "$key")" && [[ -n "$ov" ]]; then
+    printf '%s' "$ov"
+  else
+    printf '%s' "$default_img"
+  fi
+}
+
+_php_desired_franken_image() {
+  local ver="${1:-${PHP_VERSION}}"
+  if [[ "$ver" = "${PHP_VERSION}" && -n "${PHP_IMAGE:-}" ]]; then
+    printf '%s' "$PHP_IMAGE"
+  else
+    printf 'dunglas/frankenphp:1.14.2-php%s' "$ver"
+  fi
+}
+
+_php_franken_image() {
+  local ver="${1:-${PHP_VERSION}}" ov=""
+  if ov="$(_lnmp_get_runtime_img_override "php:${ver}")" && [[ -n "$ov" ]]; then
+    printf '%s' "$ov"
+  else
+    _php_desired_franken_image "$ver"
+  fi
+}
 
 _php_ext_vol_local() {
   local ver="${1:-$PHP_VERSION}"
@@ -557,8 +608,8 @@ _seed_php_dir_volume() {
 }
 
 _seed_php_ext_volume() {
-  local ver="${1:-$PHP_VERSION}" img
-  img="$(_php_franken_image "$ver")"
+  local ver="${1:-$PHP_VERSION}" img="${2:-}"
+  [[ -n "$img" ]] || img="$(_php_franken_image "$ver")"
   _seed_php_dir_volume "$(_php_ext_vol_docker "$ver")" "$img" "/usr/local/lib/php/extensions" "extensions:${ver}"
   _seed_php_dir_volume "$(_php_confd_vol_docker "$ver")" "$img" "/usr/local/etc/php/conf.d" "conf.d:${ver}"
 }
@@ -682,7 +733,7 @@ lnmp_gen_compose() {
   if has_service "caddy" && ! has_service "php"; then
     yaml+="
   caddy:
-    image: ${CADDY_IMAGE}
+    image: $(_lnmp_effective_image "caddy" "${CADDY_IMAGE}")
     container_name: lnmp-caddy
     cap_add: [NET_BIND_SERVICE]
     mem_limit: $(_lnmp_svc_mem_limit_mb)m
@@ -753,7 +804,7 @@ volumes:
   if has_service "mysql"; then
     yaml+="
   mysql:
-    image: ${MYSQL_IMAGE}
+    image: $(_lnmp_effective_image "mysql" "${MYSQL_IMAGE}")
     container_name: lnmp-mysql
     security_opt: [\"no-new-privileges:true\"]
     mem_limit: ${_db_limit}m
@@ -778,7 +829,7 @@ volumes:
   if has_service "postgres"; then
     yaml+="
   postgres:
-    image: ${POSTGRES_IMAGE}
+    image: $(_lnmp_effective_image "postgres" "${POSTGRES_IMAGE}")
     container_name: lnmp-postgres
     security_opt: [\"no-new-privileges:true\"]
     mem_limit: ${_db_limit}m
@@ -803,7 +854,7 @@ volumes:
   if has_service "redis"; then
     yaml+="
   redis:
-    image: ${REDIS_IMAGE}
+    image: $(_lnmp_effective_image "redis" "${REDIS_IMAGE}")
     container_name: lnmp-redis
     user: \"999:999\"
     mem_limit: $(_lnmp_svc_mem_limit_mb)m
@@ -832,7 +883,7 @@ volumes:
         condition: service_healthy"
     yaml+="
   phpmyadmin:
-    image: ${PHPMYADMIN_IMAGE}
+    image: $(_lnmp_effective_image "phpmyadmin" "${PHPMYADMIN_IMAGE}")
     container_name: lnmp-phpmyadmin
     mem_limit: $(_lnmp_svc_mem_limit_mb)m
     security_opt: [\"no-new-privileges:true\"]${pma_deps}
@@ -856,7 +907,7 @@ volumes:
   if has_service "acme"; then
     yaml+="
   acme:
-    image: ${ACME_IMAGE}
+    image: $(_lnmp_effective_image "acme" "${ACME_IMAGE}")
     container_name: lnmp-acme
     mem_limit: 128m
     security_opt: [\"no-new-privileges:true\"]
@@ -1041,6 +1092,7 @@ install_lnmp() {
   _prev_mysql_pwd="$(_read_saved_secret MYSQL_ROOT_PWD)"
   _prev_pg_pwd="$(_read_saved_secret POSTGRES_PWD)"
 
+  _LNMP_RUNTIME_IMG_OVERRIDES=""
   _ensure_php_pgsql_ext
   lnmp_gen_compose
 
@@ -1146,41 +1198,142 @@ LOGROTATE
   ok "logrotate 已配置（/etc/logrotate.d/lnmp，每日轮转保留 14 天）"
 }
 
-_lnmp_pull_images() {
-  local force="${1:-}" one="${2:-}"
-  local -a imgs=()
+_php_image_matches_version() {
+  local img="$1" ver="$2" tag_part="" probed="" _re
+  [[ -n "$img" && -n "$ver" ]] || return 1
+  if [[ "$img" == *:* ]]; then
+    tag_part="${img##*:}"
+    tag_part="${tag_part%%@*}"
+  fi
+  _re="(^|[^0-9])php${ver//./\\.}([^0-9]|$)"
+  if [[ -n "$tag_part" && "$tag_part" =~ $_re ]]; then
+    return 0
+  fi
+  probed="$(docker run --rm --entrypoint php "$img" -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;' 2>/dev/null || true)"
+  probed="${probed//[[:space:]]/}"
+  [[ "$probed" = "$ver" ]]
+}
+
+# 按优先级在本机查找兼容镜像：
+# 1) 本机已存在 $desired_img
+# 2) 现有容器 $cname 绑定的镜像在本机存在（PHP 容器额外校验匹配 PHP X.Y 主次版本）
+# 3) PHP 服务回退检查旧版遗留 tag dunglas/frankenphp:phpX.Y
+_lnmp_find_local_fallback_image() {
+  local desired_img="$1" cname="$2" php_ver="${3:-}"
+  if [[ -n "$desired_img" ]] && docker image inspect "$desired_img" &>/dev/null; then
+    printf '%s' "$desired_img"
+    return 0
+  fi
+  if [[ -n "$cname" ]]; then
+    local cur_img=""
+    cur_img="$(docker inspect -f '{{.Config.Image}}' "$cname" 2>/dev/null || true)"
+    cur_img="${cur_img//[[:space:]]/}"
+    if [[ -n "$cur_img" ]] && _validate_image_ref "$cur_img" && docker image inspect "$cur_img" &>/dev/null; then
+      if [[ -z "$php_ver" ]] || _php_image_matches_version "$cur_img" "$php_ver"; then
+        printf '%s' "$cur_img"
+        return 0
+      fi
+    fi
+  fi
+  if [[ -n "$php_ver" ]]; then
+    local legacy_img="dunglas/frankenphp:php${php_ver}"
+    if docker image inspect "$legacy_img" &>/dev/null; then
+      printf '%s' "$legacy_img"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+_lnmp_collect_image_specs() {
+  local one="${1:-}"
   if [[ -n "$one" ]]; then
     case "$one" in
-      php) imgs+=("$(_php_franken_image)") ;;
-      php-*) imgs+=("$(_php_franken_image "${one#php-}")") ;;
-      caddy) imgs+=("${CADDY_IMAGE}") ;;
-      mysql) imgs+=("${MYSQL_IMAGE}") ;;
-      postgres) imgs+=("${POSTGRES_IMAGE}") ;;
-      redis) imgs+=("${REDIS_IMAGE}") ;;
-      acme) imgs+=("${ACME_IMAGE}") ;;
-      phpmyadmin) imgs+=("${PHPMYADMIN_IMAGE}") ;;
+      php) printf 'php:%s|%s|lnmp-php|%s\n' "$PHP_VERSION" "$(_php_desired_franken_image "$PHP_VERSION")" "$PHP_VERSION" ;;
+      php-*)
+        local _v="${one#php-}"
+        printf 'php:%s|%s|%s|%s\n' "$_v" "$(_php_desired_franken_image "$_v")" "$(_php_container_name "$_v")" "$_v"
+        ;;
+      caddy) printf 'caddy|%s|lnmp-caddy|\n' "${CADDY_IMAGE}" ;;
+      mysql) printf 'mysql|%s|lnmp-mysql|\n' "${MYSQL_IMAGE}" ;;
+      postgres) printf 'postgres|%s|lnmp-postgres|\n' "${POSTGRES_IMAGE}" ;;
+      redis) printf 'redis|%s|lnmp-redis|\n' "${REDIS_IMAGE}" ;;
+      acme) printf 'acme|%s|lnmp-acme|\n' "${ACME_IMAGE}" ;;
+      phpmyadmin) printf 'phpmyadmin|%s|lnmp-phpmyadmin|\n' "${PHPMYADMIN_IMAGE}" ;;
     esac
-  else
-    if has_service "php"; then
-      imgs+=("$(_php_franken_image)")
-      local _ev
-      while IFS= read -r _ev; do
-        [[ -z "$_ev" ]] && continue
-        imgs+=("$(_php_franken_image "$_ev")")
-      done < <(_php_extra_list)
-    elif has_service "caddy"; then
-      imgs+=("${CADDY_IMAGE}")
-    fi
-    has_service "mysql" && imgs+=("${MYSQL_IMAGE}")
-    has_service "postgres" && imgs+=("${POSTGRES_IMAGE}")
-    has_service "redis" && imgs+=("${REDIS_IMAGE}")
-    has_service "acme" && imgs+=("${ACME_IMAGE}")
-    has_service "phpmyadmin" && imgs+=("${PHPMYADMIN_IMAGE}")
+    return 0
   fi
-  local img
-  for img in "${imgs[@]}"; do
-    _docker_pull "$img" "$force" || die "无法拉取镜像: ${img}"
-  done
+  if has_service "php"; then
+    printf 'php:%s|%s|lnmp-php|%s\n' "$PHP_VERSION" "$(_php_desired_franken_image "$PHP_VERSION")" "$PHP_VERSION"
+    local _ev
+    while IFS= read -r _ev; do
+      [[ -z "$_ev" ]] && continue
+      printf 'php:%s|%s|%s|%s\n' "$_ev" "$(_php_desired_franken_image "$_ev")" "$(_php_container_name "$_ev")" "$_ev"
+    done < <(_php_extra_list)
+  elif has_service "caddy"; then
+    printf 'caddy|%s|lnmp-caddy|\n' "${CADDY_IMAGE}"
+  fi
+  has_service "mysql" && printf 'mysql|%s|lnmp-mysql|\n' "${MYSQL_IMAGE}"
+  has_service "postgres" && printf 'postgres|%s|lnmp-postgres|\n' "${POSTGRES_IMAGE}"
+  has_service "redis" && printf 'redis|%s|lnmp-redis|\n' "${REDIS_IMAGE}"
+  has_service "acme" && printf 'acme|%s|lnmp-acme|\n' "${ACME_IMAGE}"
+  has_service "phpmyadmin" && printf 'phpmyadmin|%s|lnmp-phpmyadmin|\n' "${PHPMYADMIN_IMAGE}"
+  return 0
+}
+
+# 单组件更新重生成完整 docker-compose.yml 时，对未参与本次拉取但本机尚无新版 tag 的其余已启用服务，保持其本机已有镜像
+_lnmp_preserve_other_local_images() {
+  local target_one="$1" target_skey="" spec skey desired_img cname php_ver fb=""
+  case "$target_one" in
+    php) target_skey="php:${PHP_VERSION}" ;;
+    php-*) target_skey="php:${target_one#php-}" ;;
+    *) target_skey="$target_one" ;;
+  esac
+  while IFS= read -r spec; do
+    [[ -n "$spec" ]] || continue
+    IFS='|' read -r skey desired_img cname php_ver <<< "$spec"
+    [[ "$skey" = "$target_skey" ]] && continue
+    if ! docker image inspect "$desired_img" &>/dev/null; then
+      if fb="$(_lnmp_find_local_fallback_image "$desired_img" "$cname" "$php_ver")" && [[ -n "$fb" && "$fb" != "$desired_img" ]]; then
+        _lnmp_set_runtime_img_override "$skey" "$fb"
+      fi
+    fi
+  done < <(_lnmp_collect_image_specs "")
+}
+
+_lnmp_pull_images() {
+  local force="${1:-}" one="${2:-}"
+  local spec skey desired_img cname php_ver fallback_img=""
+  while IFS= read -r spec; do
+    [[ -n "$spec" ]] || continue
+    IFS='|' read -r skey desired_img cname php_ver <<< "$spec"
+    if [[ "$force" = "no-pull" ]]; then
+      if fallback_img="$(_lnmp_find_local_fallback_image "$desired_img" "$cname" "$php_ver")" && [[ -n "$fallback_img" ]]; then
+        if [[ "$fallback_img" = "$desired_img" ]]; then
+          info "跳过远端拉取 (--no-pull)，复用本机已有镜像: ${desired_img}"
+        else
+          warn "跳过远端拉取 (--no-pull)，本机未找到 ${desired_img}，已回退复用本机现有兼容镜像 ${fallback_img} 继续完成容器编排与配置升级"
+          _lnmp_set_runtime_img_override "$skey" "$fallback_img"
+        fi
+        continue
+      fi
+      die "无法拉取镜像: ${desired_img}（已指定 --no-pull 且本机无可用兼容镜像）"
+    elif [[ "$force" = "force" ]]; then
+      if _docker_pull "$desired_img" "force"; then
+        continue
+      fi
+      if fallback_img="$(_lnmp_find_local_fallback_image "$desired_img" "$cname" "$php_ver")" && [[ -n "$fallback_img" ]]; then
+        warn "远端镜像 ${desired_img} 拉取失败（常见原因为 /etc/docker/daemon.json 中旧国内镜像源如 1hdd0hae.mirror.aliyuncs.com 返回 403、ccr.ccs.tencentyun.com 返回 404 或 Docker Hub 网络不可达），已自动回退复用本机现有镜像 ${fallback_img} 继续完成容器编排与配置升级"
+        if [[ "$fallback_img" != "$desired_img" ]]; then
+          _lnmp_set_runtime_img_override "$skey" "$fallback_img"
+        fi
+        continue
+      fi
+      die "无法拉取镜像: ${desired_img}（且本机无可用兼容镜像可回退）"
+    else
+      _docker_pull "$desired_img" "$force" || die "无法拉取镜像: ${desired_img}"
+    fi
+  done < <(_lnmp_collect_image_specs "$one")
 }
 
 _compose_up() {
@@ -1251,45 +1404,84 @@ _ensure_all_php_composers() {
 
 update_lnmp() {
   local one="${1:-}"
+  local pull_mode="force"
+  [[ "${LNMP_NO_PULL:-0}" = "1" ]] && pull_mode="no-pull"
   hr
-  if [[ -n "$one" ]]; then info "更新 LNMP 容器: ${one}"; else info "更新 LNMP 镜像并重拉容器"; fi
+  if [[ -n "$one" ]]; then
+    if [[ "$pull_mode" = "no-pull" ]]; then
+      info "更新 LNMP 容器（--no-pull 仅用本地镜像）: ${one}"
+    else
+      info "更新 LNMP 容器: ${one}"
+    fi
+  else
+    if [[ "$pull_mode" = "no-pull" ]]; then
+      info "更新 LNMP 编排并重建容器（--no-pull 仅用本地镜像）"
+    else
+      info "更新 LNMP 镜像并重拉容器"
+    fi
+  fi
   echo ""
   is_docker_ok || die "需要先安装 Docker"
   _drop_devops_docker_group
   [[ -f "$COMPOSE_FILE" ]] || die "未找到 LNMP 编排，请先安装 LNMP"
-  _ensure_php_pgsql_ext
-  lnmp_gen_compose
-  _lnmp_restore_special_perms
-  docker stop lnmp-nginx 2>/dev/null || true
-  docker rm lnmp-nginx 2>/dev/null || true
+
+  local _ev="" _esvc="" _ecname=""
   if [[ -n "$one" ]]; then
     [[ "$one" = "nginx" ]] && one="caddy"
     if [[ "$one" = "caddy" ]] && has_service "php"; then one="php"; fi
     case "$one" in
-      caddy|php|mysql|postgres|redis|acme|phpmyadmin) ;;
+      caddy|php|mysql|postgres|redis|acme|phpmyadmin)
+        has_service "$one" || die "当前编排未包含 lnmp-${one}"
+        ;;
       php-*)
-        local _ev="${one#php-}" _extras_txt
+        _ev="${one#php-}"
+        local _extras_txt
         _extras_txt="$(_php_extra_list)"
         grep -qx "$_ev" <<< "$_extras_txt" || die "未知 LNMP 组件: $one（请确认 EXTRA_PHP_VERSIONS 含此版本）"
-        local _esvc _ecname
         _esvc="$(_php_service_name "$_ev")"
         _ecname="$(_php_container_name "$_ev")"
-        _lnmp_pull_images force "$one"
-        _seed_php_ext_volume "$_ev"
-        _chown_caddy_volumes
-        _ensure_php_ext_swap
-        _compose_lnmp_up_recreate "$_esvc"
-        _wait_container "$_ecname" 45
-        _install_php_extensions_one "$_ecname"
-        _ensure_php_container_composer "$_ecname"
-        conf_save
-        ok "LNMP 已更新"
-        return 0
         ;;
       *) die "未知 LNMP 组件: $one（caddy|php|mysql|postgres|redis|acme|phpmyadmin|php-<版本>）" ;;
     esac
-    has_service "$one" || die "当前编排未包含 lnmp-${one}"
-    _lnmp_pull_images force "$one"
+  fi
+
+  if has_service "php"; then
+    _php_franken_ok "${PHP_VERSION}" || die "FrankenPHP 仅支持 PHP 8.2–8.5（当前默认: ${PHP_VERSION}）"
+    local _chk_ev
+    while IFS= read -r _chk_ev; do
+      [[ -z "$_chk_ev" ]] && continue
+      _php_franken_ok "$_chk_ev" || die "FrankenPHP 仅支持 PHP 8.2–8.5（额外版本: ${_chk_ev}）"
+    done < <(_php_extra_list)
+  fi
+
+  _LNMP_RUNTIME_IMG_OVERRIDES=""
+  _ensure_php_pgsql_ext
+
+  # 先解析/拉取镜像（远端失败时自动回退复用本机兼容镜像），确认全部可用后再调用 lnmp_gen_compose 覆写 docker-compose.yml
+  _lnmp_pull_images "$pull_mode" "$one"
+  if [[ -n "$one" ]]; then
+    _lnmp_preserve_other_local_images "$one"
+  fi
+
+  lnmp_gen_compose
+  _lnmp_restore_special_perms
+  docker stop lnmp-nginx 2>/dev/null || true
+  docker rm lnmp-nginx 2>/dev/null || true
+
+  if [[ -n "$one" ]]; then
+    if [[ "$one" == php-* ]]; then
+      _seed_php_ext_volume "$_ev"
+      _chown_caddy_volumes
+      _ensure_php_ext_swap
+      _compose_lnmp_up_recreate "$_esvc"
+      _wait_container "$_ecname" 45
+      _install_php_extensions_one "$_ecname"
+      _ensure_php_container_composer "$_ecname"
+      _LNMP_RUNTIME_IMG_OVERRIDES=""
+      conf_save
+      ok "LNMP 已更新"
+      return 0
+    fi
     if [[ "$one" = "php" ]]; then
       _seed_php_ext_volume "$PHP_VERSION"
       _ensure_php_ext_swap
@@ -1306,7 +1498,6 @@ update_lnmp() {
       _setup_acme_cron
     fi
   else
-    _lnmp_pull_images force
     _seed_all_php_ext_volumes
     _chown_caddy_volumes
     has_service "php" && _ensure_php_ext_swap
@@ -1322,6 +1513,7 @@ update_lnmp() {
       _setup_acme_cron
     fi
   fi
+  _LNMP_RUNTIME_IMG_OVERRIDES=""
   conf_save
   ok "LNMP 已更新"
 }

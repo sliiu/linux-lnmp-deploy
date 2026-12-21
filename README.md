@@ -90,9 +90,11 @@ sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
 sudo /opt/alibaba-cloud-ecs-deployment/init.sh link
 # 自动清理旧版 profile.d 与 /usr/local/bin 过时目录副本、将 devops 移出 docker 组并收敛 devops-deploy sudoers、
 # 解除 root/wheel/devops 90 天口令过期、注释 sshd_config 冲突的旧 Port/AllowUsers、清理 zz-cloud-nopasswd 锁定账号、
-# 同步特权包装器/fnm/corepack/PM2 单元及 ACME 自包含每日续期任务
+# 安全剔除 daemon.json 中已失效的旧版硬编码源 1hdd0hae.mirror.aliyuncs.com、同步特权包装器/fnm/corepack/PM2 单元及 ACME 自包含每日续期任务
 sudo lnmp-init doctor --fix
-# 重生成编排（自动拆分落盘 0600 lnmp-secrets.conf）并挂载 php-confd 持久化卷，恢复全部 PHP_EXTENSIONS 与 Composer、修正全部 PHP 容器卷属主并刷新 ACME cron
+# 先解析/拉取镜像（若国内旧镜像源返回 403/404 导致远端拉取失败，会自动回退复用本机现有兼容镜像如 dunglas/frankenphp:php8.5，绝不写坏编排），
+# 再重生成编排（自动拆分落盘 0600 lnmp-secrets.conf）并挂载 php-confd 持久化卷，恢复全部 PHP_EXTENSIONS 与 Composer、修正全部 PHP 容器卷属主并刷新 ACME cron
+# （离线或已知镜像源不可达时可直接加 --no-pull：sudo lnmp-init update lnmp --no-pull；或指定自建 ACR 镜像：--php-image=<ACR镜像>）
 sudo lnmp-init update lnmp
 sudo lnmp-init doctor && sudo lnmp-init status
 
@@ -150,7 +152,7 @@ source `/etc/lnmp-env.conf`：`CONTAINER_WWW` 由 `init.sh` 写入该文件；�
 ### 功能概要（init.sh）
 
 - 生成/更新 `**/etc/lnmp-env.conf**`（权限 600），保存 Devops 用户、GitHub 代理、Docker 镜像、
-**LNMP 各容器镜像**（`CADDY_IMAGE`、`MYSQL_IMAGE`、`POSTGRES_IMAGE`、`REDIS_IMAGE`、`ACME_IMAGE`、phpMyAdmin 相关键）、`**PHP_VERSION`**
+**LNMP 各容器镜像**（`PHP_IMAGE`、`CADDY_IMAGE`、`MYSQL_IMAGE`、`POSTGRES_IMAGE`、`REDIS_IMAGE`、`ACME_IMAGE`、phpMyAdmin 相关键）、`**PHP_VERSION`**
 与扩展、ACME 邮箱、`**ACME_SSL_DNS_DEFAULT**`（`deploy-site` 交互默认 SSL 模式）、SSH 端口与 root
 策略、LNMP 组件列表等。`NGINX_IMAGE` 是遗留键，Web 镜像以 `CADDY_IMAGE` 为准。
 - 可选模块：**SSH 加固**、**等保三权用户**、**BBR**、**Oh-My-Zsh**、**Firewalld**、
@@ -196,10 +198,11 @@ source `/etc/lnmp-env.conf`：`CONTAINER_WWW` 由 `init.sh` 写入该文件；�
    sudo ./init.sh install pm2 --node-version=22 --yes   # Node.js 站点：fnm + pm2（依赖 devops 用户）
    sudo ./init.sh install saferm --yes   # 可选：安装安全删除到 /usr/local/bin/saferm
   ```
-6. **更新 LNMP / Java 容器镜像**（按 `/etc/lnmp-env.conf` 中的镜像名拉取并重建；`update lnmp` 会重写
-  `docker-compose.yml` 后执行 `pull` + `up --force-recreate`，`update java` 重新拉取 Java 构建/运行镜像）：
+6. **更新 LNMP / Java 容器镜像**（`update lnmp` 会先按 `/etc/lnmp-env.conf` 解析或拉取镜像：远端拉取失败时自动按优先级回退复用本机兼容镜像而不会写坏原有 `docker-compose.yml`，加 `--no-pull` 则完全跳过远端拉取仅用本机镜像升级编排配置与持久化卷；镜像全部就绪后再重写 `docker-compose.yml` 并执行 `up --force-recreate`。`update java` 重新拉取 Java 构建/运行镜像）：
   ```bash
   sudo ./init.sh update lnmp
+  sudo ./init.sh update lnmp --no-pull
+  sudo ./init.sh update lnmp php --php-image=registry.cn-hangzhou.aliyuncs.com/myorg/frankenphp:1.14.2-php8.5
   sudo ./init.sh update java
   ```
 
@@ -207,11 +210,12 @@ source `/etc/lnmp-env.conf`：`CONTAINER_WWW` 由 `init.sh` 写入该文件；�
 
 - **交互向导**：全新安装 / PM2 网关 / 「LNMP 全部」会按所选模块依次确认 devops 账户与 SSH 公钥、GitHub 代理、Docker 镜像源、LNMP 组件与镜像预设（PHP 默认 **8.3**、Node 默认 **22**、PHP 系统源默认阿里云内网 `mirrors.cloud.aliyuncs.com` 且不可达时自动回退公网 `mirrors.aliyun.com`；直接按回车即可采用默认值），以及已勾选数据库/Redis 的密码与 ACME 邮箱。若需完全跳过问询按既有 `/etc/lnmp-env.conf` 重装，请选 **「一键重装 LNMP」**；单独调整某项配置请用 **「更新配置」**。
 - **全新安装回车默认**：模块 **Docker + FrankenPHP 栈**；LNMP 组件 **php**（含 Caddy；mysql/postgres/redis/acme 回车不装）。
-- **非交互**：支持 `--yes`（非交互跳过确认，缺必填项直接报错）、`**--devops-pwd=**`、`**--php-version=`**、`**--php-ext=**`，以及
+- **非交互**：支持 `--yes`（非交互跳过确认，缺必填项直接报错）、`**--devops-pwd=**`、`**--php-version=`**、`**--php-image=**`（覆盖主 FrankenPHP 镜像，如转存到自建阿里云 ACR 的镜像；传 `-` 清空恢复默认 `dunglas/frankenphp:1.14.2-php<VER>`）、`**--php-ext=**`、`**--no-pull**`（配合 `update lnmp` 跳过 `docker pull`，仅复用本机已有镜像升级编排），以及
 `**--caddy-image=**`、`**--mysql-image=**`、`**--postgres-image=**`、`**--redis-image=**`、`**--acme-image=**`、
 `**--phpmyadmin-image=**`、`**--phpmyadmin-bind=**`、`**--phpmyadmin-port=**`、`**--redis-pwd=**`（或等价别名 `**--redis-password=**`），以及 Java 的
 `**--java-image=**`、`**--java-jdk-image=**`、`**--maven-image=**`、`**--gradle-image=**`（镜像值须为
-Docker Hub 等可拉取的镜像引用，与 `docker-compose` 中 `image:` 一致）。`**--nginx-image=**` 是兼容别名，写入 `CADDY_IMAGE`。所有参数均支持 `--flag=value` 或 `--flag value` 空格传参。
+Docker Hub / 阿里云 ACR 等可拉取的镜像引用，与 `docker-compose` 中 `image:` 一致）。`**--nginx-image=**` 是兼容别名，写入 `CADDY_IMAGE`。所有参数均支持 `--flag=value` 或 `--flag value` 空格传参。
+- **国内 Docker 镜像源 `not found`（403/404）说明**：若宿主机 `/etc/docker/daemon.json` 残留旧版脚本硬编码的 `https://1hdd0hae.mirror.aliyuncs.com`（现返回 HTTP 403）或非腾讯云环境下的 `https://ccr.ccs.tencentyun.com`（对第三方命名空间 `dunglas/frankenphp` 返回 HTTP 404 `image repo not found`），Docker 会误报 `dunglas/frankenphp:...: not found`。可执行 `sudo lnmp-init doctor --fix`（自动剔除报废的 `1hdd0hae.mirror.aliyuncs.com`）、`sudo lnmp-init install docker --docker-mirrors=-` 清空失效源、使用 `--php-image=<自建ACR镜像>`，或直接运行 `sudo lnmp-init update lnmp [--no-pull]` 自动回退复用本机已有兼容镜像（如 `dunglas/frankenphp:php8.5`）完成编排升级。
 - **组件安装**：`install php`（FrankenPHP）、`install caddy`（无 PHP 时的 Web 入口）、`install postgres`、`install phpmyadmin`、`install node`。
 - `**sudo ./init.sh status**`：在 LNMP 区域会按已启用服务打印当前配置的镜像与 PHP 版本。
 - **菜单「更新配置」**：含 **LNMP 组件镜像**；若本机已有 `docker-compose.yml`，改完后会执行与
@@ -647,7 +651,7 @@ Spring 容器和 Caddy、MySQL、Postgres、Redis 在同一个 Docker 网络上�
 ## 配置文件与版本
 
 - **全局配置**：`/etc/lnmp-env.conf`（由 `init.sh` 维护；`deploy-site.sh` 会 source 以统一数据目录等
-变量）。与 LNMP 相关的常见键包括：`LNMP_SERVICES`、`PHP_VERSION`、`PHP_EXTENSIONS`、
+变量）。与 LNMP 相关的常见键包括：`LNMP_SERVICES`、`PHP_VERSION`、`PHP_IMAGE`、`PHP_EXTENSIONS`、
 `**EXTRA_PHP_VERSIONS`**、
 `CADDY_IMAGE`、`MYSQL_IMAGE`、`POSTGRES_IMAGE`、`REDIS_IMAGE`、`ACME_IMAGE`、
 `PHPMYADMIN_IMAGE`、`PHPMYADMIN_BIND`、`PHPMYADMIN_PORT`、`ACME_EMAIL`、`ACME_SSL_DNS_DEFAULT`、

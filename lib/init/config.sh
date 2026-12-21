@@ -23,6 +23,7 @@ conf_load() {
     fi
   fi
   PHP_VERSION="${PHP_VERSION:-8.3}"
+  PHP_IMAGE="${PHP_IMAGE:-}"
   EXTRA_PHP_VERSIONS="${EXTRA_PHP_VERSIONS:-}"
   PHP_EXTENSIONS="${PHP_EXTENSIONS:-pdo_mysql,opcache,mysqli,curl,gd,xml,dom,pcntl,bcmath,sockets,mbstring,zip,exif,intl,fileinfo,redis}"
   ACME_EMAIL="${ACME_EMAIL:-}"
@@ -68,6 +69,9 @@ conf_load() {
   ACME_SSL_DNS_DEFAULT="${ACME_SSL_DNS_DEFAULT:-webroot}"
   CONTAINER_WWW="${CONTAINER_WWW:-${DATA_DIR}/www}"
   CADDY_IMAGE="${CADDY_IMAGE:-caddy:2.9.1-alpine}"
+  if [[ -n "${PHP_IMAGE:-}" ]] && ! _validate_image_ref "$PHP_IMAGE"; then
+    die "无效 PHP_IMAGE: ${PHP_IMAGE}"
+  fi
   _normalize_lnmp_web_services
 }
 
@@ -149,6 +153,7 @@ conf_save() {
       _conf_assign DOCKER_MIRRORS_STR "${DOCKER_MIRRORS_STR}"
       _conf_assign ALPINE_MIRROR "${ALPINE_MIRROR}"
       _conf_assign PHP_VERSION "${PHP_VERSION}"
+      _conf_assign PHP_IMAGE "${PHP_IMAGE:-}"
       _conf_assign EXTRA_PHP_VERSIONS "${EXTRA_PHP_VERSIONS}"
       _conf_assign PHP_EXTENSIONS "${PHP_EXTENSIONS}"
       _conf_assign ACME_EMAIL "${ACME_EMAIL}"

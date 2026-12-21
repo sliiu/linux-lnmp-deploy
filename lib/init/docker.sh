@@ -459,6 +459,24 @@ _configure_docker_daemon() {
   fi
 }
 
+_docker_diagnose_mirror_pull_failure() {
+  local img="${1:-}" dj="${LNMP_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}" has_mirrors=0
+  [[ -f "$dj" && -r "$dj" ]] || return 0
+  if command -v python3 &>/dev/null; then
+    python3 - "$dj" <<'PY' >/dev/null 2>&1 && has_mirrors=1 || has_mirrors=0
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+ms = d.get("registry-mirrors") if isinstance(d, dict) else None
+sys.exit(0 if isinstance(ms, list) and any(isinstance(x, str) and x.strip() for x in ms) else 1)
+PY
+  elif grep -q '"registry-mirrors"' "$dj" 2>/dev/null && grep -qE 'https?://' "$dj" 2>/dev/null; then
+    has_mirrors=1
+  fi
+  [[ "$has_mirrors" -eq 1 ]] || return 0
+  warn "检测到 ${dj} 配有 registry-mirrors：旧源 1hdd0hae.mirror.aliyuncs.com(已返回 403)、非腾讯云环境下的 ccr.ccs.tencentyun.com(对 dunglas/* 返回 404 not found) 或白名单源会导致拉取第三方镜像报 not found；可清理失效源(lnmp-init install docker --docker-mirrors=-)、配置代理，或通过 --php-image=<自建ACR镜像> / lnmp-init update lnmp --no-pull 升级（目标镜像: ${img}）"
+}
+
 _docker_pull() {
   local img="$1" force="${2:-}"
   [[ -n "$img" ]] || return 1
@@ -471,6 +489,7 @@ _docker_pull() {
     ok "已拉取 ${img}"
     return 0
   fi
+  _docker_diagnose_mirror_pull_failure "$img"
   return 1
 }
 

@@ -587,6 +587,259 @@ EOF
 assert_ok "update_lnmp chowns php-*/caddy-{data,config}, restores composer, and upgrades legacy acme-renew.sh" \
   _test_update_lnmp_extra_chown_composer_acme
 
+# ═══════════════════════════════════════════════
+# 7. 国内失效镜像源容错回退、不覆写损坏原有编排、--no-pull 与 PHP_IMAGE 测试
+# ═══════════════════════════════════════════════
+
+# 7a. 模拟存量服务器本机仅有旧版 dunglas/frankenphp:php8.5，且 daemon.json 含 1hdd0hae(403)+tencentyun(404) 导致 pull 1.14.2-php8.5 失败：
+#     update_lnmp 自动回退复用本机 dunglas/frankenphp:php8.5 生成含 php-confd 的 docker-compose.yml，
+#     _seed_php_ext_volume（含 _install_php_extensions_one 内二次调用）全程使用回退后的本地镜像，且 conf_save 不污染 PHP_IMAGE
+_test_update_lnmp_fallback_legacy_php85() {
+  local fbox="${TMP_ROOT}/fallback-php85-box"
+  mkdir -p "${fbox}/data" "${fbox}/etc/docker"
+  cat > "${fbox}/data/docker-compose.yml" <<'EOF'
+services:
+  php:
+    image: dunglas/frankenphp:php8.5
+    container_name: lnmp-php
+EOF
+  cat > "${fbox}/etc/docker/daemon.json" <<'EOF'
+{
+  "registry-mirrors": [
+    "https://1hdd0hae.mirror.aliyuncs.com",
+    "https://ccr.ccs.tencentyun.com"
+  ]
+}
+EOF
+  (
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    . "${ROOT}/lib/init/config.sh"
+    DATA_DIR="${fbox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    CONF_FILE="${fbox}/etc/lnmp-env.conf"
+    LNMP_SECRETS_FILE="${fbox}/etc/lnmp-secrets.conf"
+    LNMP_DOCKER_DAEMON_JSON="${fbox}/etc/docker/daemon.json"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    LNMP_SERVICES="php"
+    PHP_VERSION="8.5"
+    PHP_IMAGE=""
+    EXTRA_PHP_VERSIONS=""
+    PHP_EXTENSIONS=""
+    DEVOPS_USER="$(id -un)"
+    SEED_RUN_IMGS="${fbox}/seed_imgs.log"
+    OUT_LOG="${fbox}/update.out"
+
+    is_docker_ok() { return 0; }
+    _is_docker_compose_v2() { return 0; }
+    _drop_devops_docker_group() { return 0; }
+    _ensure_php_ext_swap() { return 0; }
+    _compose_lnmp_up_recreate() { return 0; }
+    _wait_container() { return 0; }
+    _php_ext_restart_satisfied() { return 0; }
+    _docker_name_running() { [[ "$1" = "lnmp-php" ]]; }
+    chown() { return 0; }
+
+    docker() {
+      case "${1:-}" in
+        pull)
+          echo "Error response from daemon: failed to resolve reference \"docker.io/${2:-}\": docker.io/${2:-}: not found" >&2
+          return 1
+          ;;
+        image)
+          if [[ "${2:-}" = "inspect" && "${3:-}" = "dunglas/frankenphp:php8.5" ]]; then
+            return 0
+          fi
+          return 1
+          ;;
+        inspect)
+          # 模拟容器尚未绑定或已被移除，验证第 3 级遗留 tag dunglas/frankenphp:php8.5 回退同样命中
+          return 1
+          ;;
+        volume)
+          return 0
+          ;;
+        run)
+          # 提取 _seed_php_dir_volume: docker run --rm -v vol:/dest --entrypoint sh "$img" -c ...
+          local a prev=""
+          for a in "$@"; do
+            if [[ "$prev" = "sh" && "$a" != "-c" ]]; then
+              printf '%s\n' "$a" >> "$SEED_RUN_IMGS"
+              if [[ "$a" != "dunglas/frankenphp:php8.5" ]]; then
+                echo "UNEXPECTED_SEED_IMG:$a" >&2
+                return 1
+              fi
+              break
+            fi
+            prev="$a"
+          done
+          return 0
+          ;;
+        exec)
+          return 0
+          ;;
+      esac
+      return 0
+    }
+
+    update_lnmp > "$OUT_LOG" 2>&1
+    grep -q '1hdd0hae\.mirror\.aliyuncs\.com' "$OUT_LOG"
+    grep -q '回退复用本机现有镜像 dunglas/frankenphp:php8.5' "$OUT_LOG"
+    grep -q 'image: dunglas/frankenphp:php8.5' "$COMPOSE_FILE"
+    ! grep -q '1\.14\.2-php8\.5' "$COMPOSE_FILE"
+    grep -q 'php-confd:/usr/local/etc/php/conf.d' "$COMPOSE_FILE"
+    [[ -f "${DATA_DIR}/php/conf.d/99-laravel.ini" ]]
+    [[ -f "${DATA_DIR}/caddy/Caddyfile.internal" ]]
+    # _seed_all_php_ext_volumes (2 卷) + _install_php_extensions_one (2 卷) = 4 次，全部必须使用回退后的 php8.5
+    [[ "$(wc -l < "$SEED_RUN_IMGS" | tr -d '[:space:]')" -eq 4 ]]
+    ! grep -qvFx 'dunglas/frankenphp:php8.5' "$SEED_RUN_IMGS"
+    # conf_save 持久化的 PHP_IMAGE 必须保持为空，绝不把临时回退 tag 固化进配置
+    saved_php_img="$(_conf_get "$CONF_FILE" PHP_IMAGE)"
+    [[ -z "$saved_php_img" ]]
+  )
+}
+assert_ok "update_lnmp falls back to local dunglas/frankenphp:php8.5 on mirror 403/404 and seeds php-confd cleanly" \
+  _test_update_lnmp_fallback_legacy_php85
+
+# 7b. 模拟本机无任何镜像且 docker pull 失败时：update_lnmp 报错退出且绝不覆盖破坏原有的 docker-compose.yml
+_test_update_lnmp_no_local_preserves_compose() {
+  local nbox="${TMP_ROOT}/no-local-img-box"
+  mkdir -p "${nbox}/data"
+  cat > "${nbox}/data/docker-compose.yml" <<'EOF'
+# SENTINEL_ORIGINAL_COMPOSE_DO_NOT_OVERWRITE
+services:
+  php:
+    image: dunglas/frankenphp:php8.5
+    container_name: lnmp-php
+EOF
+  cp "${nbox}/data/docker-compose.yml" "${nbox}/compose.orig"
+
+  local rc=0
+  (
+    set -euo pipefail
+    DATA_DIR="${nbox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    LNMP_DOCKER_DAEMON_JSON="${nbox}/nonexistent-daemon.json"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    LNMP_SERVICES="php"
+    PHP_VERSION="8.5"
+    PHP_IMAGE=""
+    EXTRA_PHP_VERSIONS=""
+    PHP_EXTENSIONS=""
+    DEVOPS_USER="$(id -un)"
+
+    is_docker_ok() { return 0; }
+    _is_docker_compose_v2() { return 0; }
+    _drop_devops_docker_group() { return 0; }
+    docker() { return 1; }
+
+    update_lnmp >/dev/null 2>&1
+  ) || rc=$?
+
+  [[ "$rc" -ne 0 ]] && cmp -s "${nbox}/compose.orig" "${nbox}/data/docker-compose.yml"
+}
+assert_ok "update_lnmp aborts without overwriting existing docker-compose.yml when pull fails and no local image exists" \
+  _test_update_lnmp_no_local_preserves_compose
+
+# 7c. 测试 update lnmp --no-pull、容器运行中同版本自定义镜像回退（及跨版本拦截）与 PHP_IMAGE 优先级
+_test_update_lnmp_nopull_and_php_image() {
+  local pbox="${TMP_ROOT}/nopull-phpimg-box"
+  mkdir -p "${pbox}/data"
+  cat > "${pbox}/data/docker-compose.yml" <<'EOF'
+services:
+  php:
+    image: registry.cn-hangzhou.aliyuncs.com/team/frankenphp:custom-v1
+EOF
+  (
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    . "${ROOT}/lib/init/config.sh"
+    DATA_DIR="${pbox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    CONF_FILE="${pbox}/lnmp-env.conf"
+    LNMP_SECRETS_FILE="${pbox}/lnmp-secrets.conf"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    LNMP_SERVICES="php"
+    PHP_VERSION="8.4"
+    PHP_IMAGE=""
+    EXTRA_PHP_VERSIONS=""
+    PHP_EXTENSIONS=""
+    DEVOPS_USER="$(id -un)"
+    LNMP_NO_PULL=1
+    PULL_COUNT_FILE="${pbox}/pulls.log"
+    : > "$PULL_COUNT_FILE"
+
+    is_docker_ok() { return 0; }
+    _is_docker_compose_v2() { return 0; }
+    _drop_devops_docker_group() { return 0; }
+    _ensure_php_ext_swap() { return 0; }
+    _compose_lnmp_up_recreate() { return 0; }
+    _wait_container() { return 0; }
+    _php_ext_restart_satisfied() { return 0; }
+    _docker_name_running() { [[ "$1" = "lnmp-php" ]]; }
+    chown() { return 0; }
+
+    docker() {
+      case "${1:-}" in
+        pull)
+          echo "pull" >> "$PULL_COUNT_FILE"
+          return 1
+          ;;
+        inspect)
+          # docker inspect -f '{{.Config.Image}}' lnmp-php
+          if [[ "$*" == *"Config.Image"* && "$*" == *"lnmp-php"* ]]; then
+            printf 'registry.cn-hangzhou.aliyuncs.com/team/frankenphp:custom-v1\n'
+            return 0
+          fi
+          return 1
+          ;;
+        image)
+          if [[ "${2:-}" = "inspect" && "${3:-}" = "registry.cn-hangzhou.aliyuncs.com/team/frankenphp:custom-v1" ]]; then
+            return 0
+          fi
+          return 1
+          ;;
+        run)
+          # 校验 PHP 主次版本探测分支（镜像 tag 不含 php8.4 时通过 php -r 探测）
+          if [[ "$*" == *"PHP_MAJOR_VERSION"* ]]; then
+            printf '8.4'
+            return 0
+          fi
+          return 0
+          ;;
+        volume|exec)
+          return 0
+          ;;
+      esac
+      return 0
+    }
+
+    update_lnmp >/dev/null 2>&1
+    [[ ! -s "$PULL_COUNT_FILE" ]]
+    grep -q 'image: registry.cn-hangzhou.aliyuncs.com/team/frankenphp:custom-v1' "$COMPOSE_FILE"
+    grep -q 'php-confd:/usr/local/etc/php/conf.d' "$COMPOSE_FILE"
+
+    # 验证 PHP_IMAGE 仅覆盖主 PHP_VERSION，不影响额外 PHP 版本
+    PHP_VERSION="8.5"
+    PHP_IMAGE="registry.cn-hangzhou.aliyuncs.com/myacr/frankenphp:1.14.2-php8.5"
+    [[ "$(_php_franken_image "8.5")" = "registry.cn-hangzhou.aliyuncs.com/myacr/frankenphp:1.14.2-php8.5" ]]
+    [[ "$(_php_franken_image "8.2")" = "dunglas/frankenphp:1.14.2-php8.2" ]]
+
+    # 验证容器绑定的是 PHP 8.2 镜像时，绝不会被误当作 PHP 8.5 的回退镜像
+    docker() {
+      case "${1:-}" in
+        inspect) printf 'dunglas/frankenphp:php8.2\n'; return 0 ;;
+        image) [[ "${3:-}" = "dunglas/frankenphp:php8.2" ]] && return 0 || return 1 ;;
+        run) [[ "$*" == *"PHP_MAJOR_VERSION"* ]] && { printf '8.2'; return 0; } || return 1 ;;
+      esac
+      return 1
+    }
+    ! _lnmp_find_local_fallback_image "dunglas/frankenphp:1.14.2-php8.5" "lnmp-php" "8.5" >/dev/null
+  )
+}
+assert_ok "update_lnmp --no-pull skips docker pull, validates container PHP version, and respects PHP_IMAGE" \
+  _test_update_lnmp_nopull_and_php_image
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

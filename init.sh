@@ -17,6 +17,7 @@ YES="${YES:-0}"
 INIT_JSON="${INIT_JSON:-0}"
 INIT_FIX="${INIT_FIX:-0}"
 INIT_REMOVE="${INIT_REMOVE:-0}"
+LNMP_NO_PULL="${LNMP_NO_PULL:-0}"
 
 # 出厂默认（/etc/lnmp-env.conf 与 CLI 会覆盖；NPM_REGISTRY 空 = 官方）
 FNM_NODE_DIST_MIRROR_DEFAULT="https://npmmirror.com/mirrors/node"
@@ -199,7 +200,7 @@ usage() {
   link [--remove]           注册（或 --remove 移除）全局命令软链（lnmp-init / deploy-site）
   install <组件>            安装指定组件
   uninstall <组件>          卸载指定组件
-  update lnmp [组件]        拉取镜像并重建容器；省略组件则全部；组件: caddy|php|mysql|postgres|redis|acme|phpmyadmin
+  update lnmp [组件]        拉取镜像并重建容器（加 --no-pull 仅用本地镜像升级编排）；组件: caddy|php|mysql|postgres|redis|acme|phpmyadmin
   update java               重新拉取/更新 Java 运行与构建镜像
   account [子命令]          账户/组/AllowUsers（见 account help）
 
@@ -231,6 +232,7 @@ usage() {
   --yes, -y               非交互确认（跳过可缺省口令与二次确认）
   --json                  输出机器可读纯净 JSON（适用于 status / doctor）
   --fix                   自动修复 doctor 检出的权限、包装器与配置漂移
+  --no-pull               跳过 docker pull，仅复用本机已有镜像升级 LNMP 编排与配置（用于 update lnmp）
   --remove                配合 link 子命令移除已注册的全局软链
   --gh-proxy=URL          GitHub 代理（空或 - = 官方直连）
   --docker-mirrors=URL,.. Docker 镜像源（逗号分隔；空或 - = 清空）
@@ -243,6 +245,7 @@ usage() {
   --maven-image=IMG       无 mvnw 时的 Maven 镜像 [${MAVEN_IMAGE_DEFAULT}]
   --gradle-image=IMG      无 gradlew 时的 Gradle 镜像 [${GRADLE_IMAGE_DEFAULT}]
   --php-version=VER       PHP 主版本，对应 dunglas/frankenphp:1.14.2-phpVER（8.2–8.5）
+  --php-image=IMG         FrankenPHP 主容器镜像（覆盖默认镜像，如自建 ACR 镜像；传 - 清空恢复默认）
   --php-ext=EXT,...       PHP 扩展（逗号分隔）
   --caddy-image=IMG       Caddy 镜像 (如 caddy:2.9.1-alpine)
   --nginx-image=IMG       兼容别名，写入 CADDY_IMAGE
@@ -286,6 +289,7 @@ usage() {
   $0 install lnmp --php-version=8.3 --mysql-pwd=secret --postgres-pwd=secret --acme-email=a@b.com
   $0 install postgres --postgres-image=postgres:16.6-alpine --postgres-pwd=secret
   $0 update lnmp
+  $0 update lnmp --no-pull
   $0 update lnmp php
   $0 install ssh --ssh-port=2222 --root-login=no
   $0 uninstall redis --yes
@@ -386,6 +390,14 @@ _init_apply_kv_flag() {
     --java-jdk-image)   _init_set_validated_image JAVA_JDK_IMAGE "$key" "$val" ;;
     --maven-image)      _init_set_validated_image MAVEN_IMAGE "$key" "$val" ;;
     --gradle-image)     _init_set_validated_image GRADLE_IMAGE "$key" "$val" ;;
+    --php-image)
+      if [[ -z "$val" || "$val" = "-" ]]; then
+        # shellcheck disable=SC2034
+        PHP_IMAGE=""
+      else
+        _init_set_validated_image PHP_IMAGE "$key" "$val"
+      fi
+      ;;
     --caddy-image|--nginx-image) _init_set_validated_image CADDY_IMAGE "$key" "$val" ;;
     --mysql-image)      _init_set_validated_image MYSQL_IMAGE "$key" "$val" ;;
     --postgres-image)   _init_set_validated_image POSTGRES_IMAGE "$key" "$val" ;;
@@ -458,7 +470,7 @@ _init_apply_kv_flag() {
 
 _init_flag_takes_value() {
   case "$1" in
-    --gh-proxy|--docker-mirrors|--alpine-mirror|--php-version|--node-version|--node-mirror|--java-image|--java-jdk-image|--maven-image|--gradle-image|--npm-registry|--php-ext|--caddy-image|--nginx-image|--mysql-image|--postgres-image|--redis-image|--acme-image|--phpmyadmin-image|--phpmyadmin-bind|--phpmyadmin-port|--mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--devops-pwd|--wheel-pwd|--acme-email|--ssh-port|--root-login|--devops-user|--wheel-user)
+    --gh-proxy|--docker-mirrors|--alpine-mirror|--php-version|--php-image|--node-version|--node-mirror|--java-image|--java-jdk-image|--maven-image|--gradle-image|--npm-registry|--php-ext|--caddy-image|--nginx-image|--mysql-image|--postgres-image|--redis-image|--acme-image|--phpmyadmin-image|--phpmyadmin-bind|--phpmyadmin-port|--mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--devops-pwd|--wheel-pwd|--acme-email|--ssh-port|--root-login|--devops-user|--wheel-user)
       return 0
       ;;
     *)
@@ -515,6 +527,11 @@ _init_parse_cli_args() {
       --remove)
         # shellcheck disable=SC2034
         INIT_REMOVE=1
+        shift
+        ;;
+      --no-pull)
+        # shellcheck disable=SC2034
+        LNMP_NO_PULL=1
         shift
         ;;
       --*=*)

@@ -168,6 +168,56 @@ update_java_probe="$(
 )"
 assert_eq "init.sh update java dispatches install_java update" "$update_java_probe" "update"
 
+# 测试 --php-image（含空格传参与 - 清空）与 update lnmp --no-pull 参数解析与落盘
+php_img_cli_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2"
+    CONF_FILE="${TMP}/php-img-env.conf"
+    LNMP_SECRETS_FILE="${TMP}/php-img-secrets.conf"
+    DATA_DIR="${TMP}/php-img-data"
+    . "${ROOT}/lib/common.sh"
+    . "${ROOT}/lib/init/config.sh"
+    . "${ROOT}/lib/init/detect.sh"
+    . "${ROOT}/lib/init/accounts.sh"
+    . "${ROOT}/lib/init/interactive.sh"
+    eval "$(awk "/^_init_assert_no_newline\(\)/,/^main \"\\\$@\"/" "${ROOT}/init.sh" | sed "\$d")"
+    id() { if [[ "${1:-}" = "-u" ]]; then echo 0; else command id "$@"; fi; }
+    _init_ensure_logs_dir_perms() { return 0; }
+    _fix_alinux4_docker_repo() { return 0; }
+    CAPTURED_NOPULL="0"
+    CAPTURED_PHP_IMG=""
+    CAPTURED_SUB=""
+    update_lnmp() {
+      CAPTURED_NOPULL="${LNMP_NO_PULL:-0}"
+      CAPTURED_PHP_IMG="${PHP_IMAGE:-}"
+      CAPTURED_SUB="${1:-<all>}"
+      conf_save
+    }
+    LNMP_NO_PULL=0
+    main update lnmp php --no-pull --php-image registry.cn-hangzhou.aliyuncs.com/myacr/frankenphp:1.14.2-php8.5
+    c1="${CAPTURED_NOPULL}|${CAPTURED_SUB}|${CAPTURED_PHP_IMG}"
+    saved1="$(_conf_get "$CONF_FILE" PHP_IMAGE)"
+    LNMP_NO_PULL=0
+    main update lnmp --php-image=-
+    c2="${CAPTURED_NOPULL}|${CAPTURED_SUB}|${CAPTURED_PHP_IMG:-<empty>}"
+    saved2="$(_conf_get "$CONF_FILE" PHP_IMAGE)"
+    printf "%s|%s|%s|%s" "$c1" "$saved1" "$c2" "${saved2:-<empty>}"
+  ' _ "$ROOT" "$TMP_ROOT"
+)"
+assert_eq "CLI --no-pull and --php-image parsed, dispatched, persisted, and cleared with -" "$php_img_cli_probe" \
+  "1|php|registry.cn-hangzhou.aliyuncs.com/myacr/frankenphp:1.14.2-php8.5|registry.cn-hangzhou.aliyuncs.com/myacr/frankenphp:1.14.2-php8.5|0|<all>|<empty>|<empty>"
+
+assert_fail "reject invalid --php-image reference" "$BASH_BIN" -c '
+  set -euo pipefail
+  ROOT="$1"
+  . "${ROOT}/lib/common.sh"
+  . "${ROOT}/lib/init/accounts.sh"
+  . "${ROOT}/lib/init/interactive.sh"
+  eval "$(awk "/^_init_assert_no_newline\(\)/,/^main\(\) \{/" "${ROOT}/init.sh" | sed "\$d")"
+  _init_parse_cli_args update lnmp --php-image "../evil:tag" 2>/dev/null
+' _ "$ROOT"
+
 # ── 4. config.sh 契约：LNMP_SERVICES 默认为空、环境变量 LNMP_DATA_DIR 优先级、secrets 0600、不污染 umask ──
 conf_probe="$(
   "$BASH_BIN" -c '
@@ -1045,6 +1095,93 @@ PY
 )"
 assert_eq "legacy environment migration, ssh multi-port/rollback, sudoers !*, acme, and pm2 recheck" \
   "$legacy_mig_probe" "LEGACY_MIG_ALL_OK"
+
+# ── 12. doctor 对旧版失效镜像源 1hdd0hae.mirror.aliyuncs.com(403) 与非腾讯云 ccr.ccs.tencentyun.com(404) 的精准告警与安全剔除 ──
+legacy_mirror_doc_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2" BASH_BIN="$3"
+    CUR_U="$(id -un)"
+    DBOX="${TMP}/legacy_mirror_doc_box"
+    mkdir -p \
+      "${DBOX}/etc/docker" \
+      "${DBOX}/data/docker-lnmp/logs" \
+      "${DBOX}/data/docker-lnmp/caddy/sites" \
+      "${DBOX}/data/docker-lnmp/nginx/conf.d" \
+      "${DBOX}/usr/local/bin" \
+      "${DBOX}/usr/local/libexec"
+    cp "${ROOT}/scripts/lnmp-docker" "${DBOX}/usr/local/libexec/lnmp-docker"
+    cp "${ROOT}/scripts/lnmp-horizon" "${DBOX}/usr/local/libexec/lnmp-horizon"
+    chmod 0755 "${DBOX}/usr/local/libexec/lnmp-docker" "${DBOX}/usr/local/libexec/lnmp-horizon"
+    . "${ROOT}/lib/common.sh"
+    LNMP_BIN_DIR="${DBOX}/usr/local/bin" lnmp_install_cli_links "$ROOT" install >/dev/null
+    cat > "${DBOX}/etc/lnmp-env.conf" <<EOF
+DEVOPS_USER=${CUR_U}
+LNMP_DATA_DIR=${DBOX}/data/docker-lnmp
+LNMP_SERVICES=
+EOF
+    chmod 0640 "${DBOX}/etc/lnmp-env.conf"
+
+    # 场景 A：同时含旧版硬编码报废源 1hdd0hae.mirror.aliyuncs.com 与用户有效私有加速源 mypriv.mirror.aliyuncs.com
+    cat > "${DBOX}/etc/docker/daemon.json" <<EOF
+{
+  "registry-mirrors": [
+    "https://1hdd0hae.mirror.aliyuncs.com",
+    "https://mypriv.mirror.aliyuncs.com"
+  ]
+}
+EOF
+    LNMP_DOCTOR_ROOT="$DBOX" LNMP_DOCTOR_CLOUD_VENDOR="aliyun" \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      "$BASH_BIN" "${ROOT}/init.sh" doctor --fix --json >/dev/null
+
+    # 先重放写入 1hdd0hae 验证不带 --fix 报 warn，带 --fix 仅剔除 1hdd0hae 保留 mypriv，再跑全绿 ok
+    cat > "${DBOX}/etc/docker/daemon.json" <<EOF
+{
+  "registry-mirrors": [
+    "https://1hdd0hae.mirror.aliyuncs.com",
+    "https://mypriv.mirror.aliyuncs.com"
+  ]
+}
+EOF
+    j_warn="$(LNMP_DOCTOR_ROOT="$DBOX" LNMP_DOCTOR_CLOUD_VENDOR="aliyun" LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 "$BASH_BIN" "${ROOT}/init.sh" doctor --json)"
+    j_fix="$(LNMP_DOCTOR_ROOT="$DBOX" LNMP_DOCTOR_CLOUD_VENDOR="aliyun" LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 "$BASH_BIN" "${ROOT}/init.sh" doctor --fix --json)"
+    j_ok="$(LNMP_DOCTOR_ROOT="$DBOX" LNMP_DOCTOR_CLOUD_VENDOR="aliyun" LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 "$BASH_BIN" "${ROOT}/init.sh" doctor --json)"
+
+    ! grep -q "1hdd0hae.mirror.aliyuncs.com" "${DBOX}/etc/docker/daemon.json"
+    grep -q "https://mypriv.mirror.aliyuncs.com" "${DBOX}/etc/docker/daemon.json"
+
+    # 场景 B：阿里云环境含 1hdd0hae + ccr.ccs.tencentyun.com 时，doctor 告警 403/404；--fix 仅剔除 1hdd0hae 而不擅自删除其他源，并对残留 tencentyun 保持 warn
+    cat > "${DBOX}/etc/docker/daemon.json" <<EOF
+{
+  "registry-mirrors": [
+    "https://1hdd0hae.mirror.aliyuncs.com",
+    "https://ccr.ccs.tencentyun.com"
+  ]
+}
+EOF
+    j_both="$(LNMP_DOCTOR_ROOT="$DBOX" LNMP_DOCTOR_CLOUD_VENDOR="aliyun" LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 "$BASH_BIN" "${ROOT}/init.sh" doctor --json)"
+    j_both_fix="$(LNMP_DOCTOR_ROOT="$DBOX" LNMP_DOCTOR_CLOUD_VENDOR="aliyun" LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 "$BASH_BIN" "${ROOT}/init.sh" doctor --fix --json)"
+
+    ! grep -q "1hdd0hae.mirror.aliyuncs.com" "${DBOX}/etc/docker/daemon.json"
+    grep -q "https://ccr.ccs.tencentyun.com" "${DBOX}/etc/docker/daemon.json"
+
+    python3 - "$j_warn" "$j_fix" "$j_ok" "$j_both" "$j_both_fix" <<PY
+import json, sys
+jw, jf, jok, jb, jbf = [json.loads(x) for x in sys.argv[1:6]]
+def get_dj(d):
+    return [c for c in d["checks"] if c["id"] == "docker_daemon_json"][0]
+assert get_dj(jw)["status"] == "warn" and "1hdd0hae.mirror.aliyuncs.com" in get_dj(jw)["detail"] and "403" in get_dj(jw)["detail"], jw
+assert get_dj(jf)["status"] == "fixed", jf
+assert get_dj(jok)["status"] == "ok" and jok["warn"] == 0 and jok["fail"] == 0, jok
+assert get_dj(jb)["status"] == "warn" and "403" in get_dj(jb)["detail"] and "404" in get_dj(jb)["detail"], jb
+assert get_dj(jbf)["status"] == "warn" and "ccr.ccs.tencentyun.com" in get_dj(jbf)["detail"], jbf
+print("LEGACY_MIRROR_DOCTOR_OK")
+PY
+  ' _ "$ROOT" "$TMP_ROOT" "$BASH_BIN"
+)"
+assert_eq "doctor warns on 1hdd0hae(403)/tencentyun(404) and --fix safely strips only dead 1hdd0hae" \
+  "$legacy_mirror_doc_probe" "LEGACY_MIRROR_DOCTOR_OK"
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

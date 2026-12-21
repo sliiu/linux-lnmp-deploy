@@ -57,7 +57,7 @@ collect_docker_mirrors() {
   menu_multi "Docker 镜像源（选「官方」或自定义输入 - 清空）" \
     "官方（直连，不写入 registry-mirrors）" \
     "DaoCloud（https://docker.m.daocloud.io，白名单，无 FrankenPHP）" \
-    "腾讯云（https://ccr.ccs.tencentyun.com）" \
+    "腾讯云（https://ccr.ccs.tencentyun.com，仅腾讯云内网且无 FrankenPHP）" \
     "自定义（https://...，如阿里云专属加速地址）"
   sel=$MENU_MULTI_RESULT
   DOCKER_MIRRORS_STR=""

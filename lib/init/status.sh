@@ -362,6 +362,7 @@ show_status() {
     printf "  %-20s %s\n" "phpMyAdmin 监听" "${PHPMYADMIN_BIND:-127.0.0.1}:${PHPMYADMIN_PORT:-8080}"
   fi
   if has_service "php"; then
+    [[ -n "${PHP_IMAGE:-}" ]] && printf "  %-20s %s\n" "FrankenPHP 镜像" "$PHP_IMAGE"
     printf "  %-20s %s\n" "PHP 版本（默认）" "${PHP_VERSION:-未配置}$(_php_actual_suffix lnmp-php)"
     printf "  %-20s %s\n" "PHP 版本（额外）" "${EXTRA_PHP_VERSIONS:-无}"
     printf "  %-20s %s\n" "PHP 系统源" "${ALPINE_MIRROR:-官方}"

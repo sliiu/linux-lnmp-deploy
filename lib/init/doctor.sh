@@ -1244,6 +1244,97 @@ _doctor_check_ssh_and_firewall() {
 # ═══════════════════════════════════════════════
 # 5. Docker、daemon.json、LNMP 容器栈、php-confd 卷与 ACME 定时任务
 # ═══════════════════════════════════════════════
+_doctor_is_tencent_cloud() {
+  if [[ -n "${LNMP_DOCTOR_CLOUD_VENDOR:-}" ]]; then
+    [[ "${LNMP_DOCTOR_CLOUD_VENDOR}" = "tencent" ]]
+    return $?
+  fi
+  local f
+  for f in /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name /etc/os-release; do
+    [[ -r "$f" ]] || continue
+    if grep -qi 'tencent' "$f" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_doctor_detect_legacy_broken_mirrors() {
+  local file="$1" is_tencent="${2:-0}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" "$is_tencent" <<'PY'
+import json, sys
+from urllib.parse import urlparse
+path, is_tc = sys.argv[1], sys.argv[2] == "1"
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+mirrors = data.get("registry-mirrors") if isinstance(data, dict) else None
+if not isinstance(mirrors, list):
+    sys.exit(0)
+has_1hdd = False
+has_tc = False
+for m in mirrors:
+    if not isinstance(m, str):
+        continue
+    host = (urlparse(m.strip()).hostname or "").lower()
+    if host == "1hdd0hae.mirror.aliyuncs.com":
+        has_1hdd = True
+    elif host == "ccr.ccs.tencentyun.com" and not is_tc:
+        has_tc = True
+flags = []
+if has_1hdd:
+    flags.append("1hdd0hae")
+if has_tc:
+    flags.append("tencentyun")
+print(",".join(flags))
+PY
+    return 0
+  fi
+  local flags=""
+  grep -qi '1hdd0hae\.mirror\.aliyuncs\.com' "$file" 2>/dev/null && flags="1hdd0hae"
+  if [[ "$is_tencent" != "1" ]] && grep -qi 'ccr\.ccs\.tencentyun\.com' "$file" 2>/dev/null; then
+    flags="${flags:+${flags},}tencentyun"
+  fi
+  printf '%s' "$flags"
+}
+
+_doctor_remove_dead_1hdd0hae_mirror() {
+  local file="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$file" <<'PY'
+import json, os, sys
+from urllib.parse import urlparse
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+if not isinstance(data, dict):
+    sys.exit(1)
+mirrors = data.get("registry-mirrors")
+if isinstance(mirrors, list):
+    kept = []
+    for m in mirrors:
+        if not isinstance(m, str):
+            continue
+        host = (urlparse(m.strip()).hostname or "").lower()
+        if host == "1hdd0hae.mirror.aliyuncs.com":
+            continue
+        kept.append(m.rstrip("/"))
+    if kept:
+        data["registry-mirrors"] = kept
+    else:
+        data.pop("registry-mirrors", None)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+
 _doctor_validate_daemon_json() {
   local file="$1"
   if command -v python3 >/dev/null 2>&1; then
@@ -1326,14 +1417,49 @@ _doctor_check_docker_and_lnmp() {
   local daemon_json="$1" data_dir="$2" acme_bin="$3" is_sandbox="$4" conf_file="${5:-${CONF_FILE:-/etc/lnmp-env.conf}}"
   local compose_file="${data_dir}/docker-compose.yml"
 
-  # 5a. daemon.json 文件合法性与 registry-mirrors URL 格式检查（沙箱与真实环境均可测）
+  # 5a. daemon.json 文件合法性、registry-mirrors URL 格式及旧版失效镜像源检查（沙箱与真实环境均可测）
   if [[ -f "$daemon_json" ]]; then
-    local dj_out="" dj_rc=0
+    local dj_out="" dj_rc=0 is_tc=0 legacy_m=""
+    _doctor_is_tencent_cloud && is_tc=1
     dj_out="$(_doctor_validate_daemon_json "$daemon_json" 2>&1)" || dj_rc=$?
     if [[ "$dj_rc" -eq 0 ]]; then
-      doctor_record ok "docker_daemon_json" "Docker daemon.json" "${daemon_json} JSON 语法与镜像源格式合法"
+      legacy_m="$(_doctor_detect_legacy_broken_mirrors "$daemon_json" "$is_tc")"
+      if [[ -z "$legacy_m" ]]; then
+        doctor_record ok "docker_daemon_json" "Docker daemon.json" "${daemon_json} JSON 语法与镜像源格式合法"
+      elif [[ "$legacy_m" == *"1hdd0hae"* && "${DOCTOR_FIX:-0}" = "1" ]]; then
+        if _doctor_remove_dead_1hdd0hae_mirror "$daemon_json" >/dev/null 2>&1; then
+          if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
+            systemctl restart docker >/dev/null 2>&1 || true
+          fi
+          if [[ "$legacy_m" == *"tencentyun"* ]]; then
+            doctor_record warn "docker_daemon_json" "Docker daemon.json" \
+              "已从 ${daemon_json} 剔除失效旧源 1hdd0hae.mirror.aliyuncs.com(403)，但仍保留非腾讯云环境不可用的 ccr.ccs.tencentyun.com（对 dunglas/frankenphp 返回 404 not found）" \
+              "执行 lnmp-init install docker --docker-mirrors=- 清空失效源，或通过 --php-image=<自建ACR镜像> / lnmp-init update lnmp --no-pull 升级"
+          else
+            doctor_record fixed "docker_daemon_json" "Docker daemon.json" \
+              "已从 ${daemon_json} 安全剔除旧版硬编码失效镜像源 1hdd0hae.mirror.aliyuncs.com（保留其余有效配置与自定义源）"
+          fi
+        else
+          doctor_record warn "docker_daemon_json" "Docker daemon.json" \
+            "${daemon_json} 残留旧版硬编码失效源 1hdd0hae.mirror.aliyuncs.com（对 dunglas/frankenphp 返回 403）" \
+            "手工编辑 ${daemon_json} 移除 1hdd0hae.mirror.aliyuncs.com 后重启 docker"
+        fi
+      elif [[ "$legacy_m" = "1hdd0hae,tencentyun" ]]; then
+        doctor_record warn "docker_daemon_json" "Docker daemon.json" \
+          "${daemon_json} 残留旧版失效镜像源 1hdd0hae.mirror.aliyuncs.com(403) 与非腾讯云环境下的 ccr.ccs.tencentyun.com(对 dunglas/frankenphp 返回 404 not found)" \
+          "执行 lnmp-init doctor --fix 剔除 1hdd0hae.mirror.aliyuncs.com，或用 lnmp-init install docker --docker-mirrors=- / --php-image=<自建ACR镜像> / lnmp-init update lnmp --no-pull"
+      elif [[ "$legacy_m" = "1hdd0hae" ]]; then
+        doctor_record warn "docker_daemon_json" "Docker daemon.json" \
+          "${daemon_json} 残留旧版脚本硬编码的失效个人加速源 1hdd0hae.mirror.aliyuncs.com（对 dunglas/frankenphp 返回 HTTP 403）" \
+          "执行 lnmp-init doctor --fix 自动安全剔除该失效源（不会清空其他自定义有效私有源）"
+      else
+        doctor_record warn "docker_daemon_json" "Docker daemon.json" \
+          "${daemon_json} 在非腾讯云环境配置了 ccr.ccs.tencentyun.com（对 dunglas/frankenphp 等第三方镜像返回 HTTP 404 not found）" \
+          "执行 lnmp-init install docker --docker-mirrors=- 清理失效源，或通过 --php-image=<自建ACR镜像> / lnmp-init update lnmp --no-pull 升级"
+      fi
     elif [[ "$dj_rc" -eq 3 && "${DOCTOR_FIX:-0}" = "1" ]]; then
       if _doctor_sanitize_daemon_json_mirrors "$daemon_json" >/dev/null 2>&1; then
+        _doctor_remove_dead_1hdd0hae_mirror "$daemon_json" >/dev/null 2>&1 || true
         if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
           systemctl restart docker >/dev/null 2>&1 || true
         fi
