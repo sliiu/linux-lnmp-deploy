@@ -1367,28 +1367,10 @@ _ensure_php_container_composer() {
     return 0
   fi
   info "检测到 ${cname} 缺少 /usr/local/bin/composer，自动恢复安装 Composer 2.x ..."
-  if docker exec -u root "$cname" sh -c '
-    set -e
-    inst=/tmp/composer-setup.php
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsSL --connect-timeout 10 --max-time 60 https://getcomposer.org/installer -o "$inst"
-      actual="$(curl -fsSL --connect-timeout 10 --max-time 15 https://getcomposer.org/installer.sig)"
-    elif command -v wget >/dev/null 2>&1; then
-      wget -q -T 30 -O "$inst" https://getcomposer.org/installer
-      actual="$(wget -q -T 15 -O- https://getcomposer.org/installer.sig)"
-    else
-      echo "容器内缺少 curl/wget" >&2
-      exit 1
-    fi
-    expected="$(php -r '\''echo hash_file("sha384", $argv[1]);'\'' -- "$inst")"
-    [ -n "$actual" ] && [ "$expected" = "$actual" ] || { rm -f "$inst"; echo "Composer 安装器签名校验失败" >&2; exit 1; }
-    php "$inst" --install-dir=/usr/local/bin --filename=composer --2
-    rm -f "$inst"
-    chmod 0755 /usr/local/bin/composer
-  '; then
+  if _install_composer_in_php_container "$cname" 2 "${GH_PROXY:-}"; then
     ok "Composer 已恢复就绪（${cname}）"
   else
-    warn "${cname} 自动恢复 Composer 未完成（可稍后以 root 执行 deploy-site update 重试）"
+    warn "${cname} 自动恢复 Composer 未完成（可稍后以 root 执行 lnmp-init doctor --fix 或 deploy-site update 重试）"
   fi
 }
 

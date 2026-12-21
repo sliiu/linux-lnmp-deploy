@@ -880,6 +880,377 @@ PY
 }
 assert_ok "_php_ext_loaded recognizes PHP 8.5 Zend OPcache and all installer module aliases" _test_php_ext_loaded_aliases
 
+# ─── Repo-wide ban on dead 404 Composer signature URL ─────────────────────────
+_test_no_dead_composer_sig_url() {
+  local dead_url="getcomposer.org""/installer.sig"
+  local hits=""
+  hits="$(
+    find "$ROOT" \
+      \( -path "${ROOT}/.git" -o -path "${ROOT}/.claude" -o -path "${ROOT}/node_modules" -o -path "${ROOT}/.pnpm-store" \) -prune -o \
+      -type f -exec grep -nFH "$dead_url" {} + 2>/dev/null || true
+  )"
+  if [[ -n "$hits" ]]; then
+    printf 'Found dead Composer signature URL (%s):\n%s\n' "$dead_url" "$hits" >&2
+    return 1
+  fi
+  return 0
+}
+assert_ok "no file in repository references dead 404 Composer installer.sig URL" _test_no_dead_composer_sig_url
+
+# ─── _install_composer_in_php_container: multi-tier SHA-256 / SHA-384 / @composer / Aliyun Phar fallback ──
+_test_install_composer_in_php_container() {
+  local tmpd rc=0
+  tmpd="$(mktemp -d)"
+
+  (
+    set -euo pipefail
+    local croot="${tmpd}/croot"
+    local fakebin="${tmpd}/fakebin"
+    local fixtures="${tmpd}/fixtures"
+    local req_log="${tmpd}/requests.log"
+    mkdir -p "${croot}/tmp" "${croot}/usr/local/bin" "$fakebin" "$fixtures"
+    : > "$req_log"
+
+    # Build deterministic mock fixtures (plus real PHP Phar when host php is available)
+    python3 - "$fixtures" <<'PY'
+import hashlib, json, os, sys
+
+d = sys.argv[1]
+
+def make_fake_phar(ver: str, valid_sig: bool = True) -> bytes:
+    payload = f"COMPOSER_FAKE_PHAR_PAYLOAD:{ver}\n".encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest() if valid_sig else ("0" * 64)
+    meta = json.dumps({"magic": "LNMP_TEST_PHAR_V1", "version": ver, "sha256": digest}).encode("utf-8")
+    return b"#!/usr/bin/env php\n#LNMP_PHAR:" + meta + b"\n" + payload
+
+p2 = make_fake_phar("2.8.4", True)
+with open(os.path.join(d, "c1_v2.phar"), "wb") as f:
+    f.write(p2)
+with open(os.path.join(d, "c1_v2.sha256"), "w", encoding="utf-8") as f:
+    f.write(hashlib.sha256(p2).hexdigest() + "  composer.phar\n")
+
+p1 = make_fake_phar("1.10.27", True)
+with open(os.path.join(d, "c1_v1.phar"), "wb") as f:
+    f.write(p1)
+with open(os.path.join(d, "c1_v1.sha256"), "w", encoding="utf-8") as f:
+    f.write(hashlib.sha256(p1).hexdigest().upper() + "  composer.phar\n")
+
+with open(os.path.join(d, "c1_bad.sha256"), "w", encoding="utf-8") as f:
+    f.write(("f" * 64) + "  composer.phar\n")
+
+inst = b"<?php /* mock composer installer */ ?>\n"
+with open(os.path.join(d, "installer.php"), "wb") as f:
+    f.write(inst)
+with open(os.path.join(d, "installer.sig"), "w", encoding="utf-8") as f:
+    f.write(hashlib.sha384(inst).hexdigest() + "\n")
+with open(os.path.join(d, "installer_bad.sig"), "w", encoding="utf-8") as f:
+    f.write(("a" * 96) + "\n")
+
+ali_ok = make_fake_phar("2.8.4", True)
+with open(os.path.join(d, "aliyun_ok.phar"), "wb") as f:
+    f.write(ali_ok)
+
+ali_tampered = make_fake_phar("2.8.4", False)
+with open(os.path.join(d, "aliyun_tampered.phar"), "wb") as f:
+    f.write(ali_tampered)
+
+with open(os.path.join(d, "aliyun_html.phar"), "wb") as f:
+    f.write(b"<html><body>502 Bad Gateway</body></html>\n")
+PY
+
+    # Portable mock php inside fakebin (works identically on macOS and ubuntu-latest without php-cli)
+    cat > "${fakebin}/php" <<'EOF'
+#!/usr/bin/env python3
+import hashlib, json, os, stat, sys
+
+args = sys.argv[1:]
+if args and args[0] == "-r":
+    code = args[1]
+    rest = args[2:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    target = rest[0] if rest else ""
+    if 'hash_file("sha256"' in code:
+        with open(target, "rb") as f:
+            sys.stdout.write(hashlib.sha256(f.read()).hexdigest())
+        sys.exit(0)
+    if 'hash_file("sha384"' in code:
+        with open(target, "rb") as f:
+            sys.stdout.write(hashlib.sha384(f.read()).hexdigest())
+        sys.exit(0)
+    if "new Phar(" in code:
+        if not target.endswith(".phar") or not os.path.isfile(target):
+            sys.exit(1)
+        raw = open(target, "rb").read()
+        lines = raw.splitlines(keepends=True)
+        if len(lines) < 3 or not lines[1].startswith(b"#LNMP_PHAR:"):
+            sys.exit(1)
+        try:
+            meta = json.loads(lines[1][len(b"#LNMP_PHAR:"):].decode("utf-8"))
+        except Exception:
+            sys.exit(1)
+        payload = b"".join(lines[2:])
+        if meta.get("magic") != "LNMP_TEST_PHAR_V1":
+            sys.exit(1)
+        if hashlib.sha256(payload).hexdigest() != meta.get("sha256"):
+            sys.exit(1)
+        sys.exit(0)
+    sys.exit(2)
+
+if not args:
+    sys.exit(1)
+
+script_path = args[0]
+rest = args[1:]
+
+if "--version" in rest:
+    raw = open(script_path, "rb").read()
+    lines = raw.splitlines()
+    if len(lines) >= 2 and lines[1].startswith(b"#LNMP_PHAR:"):
+        meta = json.loads(lines[1][len(b"#LNMP_PHAR:"):].decode("utf-8"))
+        print(f"Composer version {meta['version']} 2025-01-01 00:00:00")
+        sys.exit(0)
+    sys.exit(1)
+
+# Simulate composer-setup.php installer: --install-dir=... --filename=... --1|--2
+inst_dir = "/tmp"
+fname = "composer.phar"
+major = "2"
+for a in rest:
+    if a.startswith("--install-dir="):
+        inst_dir = a.split("=", 1)[1]
+    elif a.startswith("--filename="):
+        fname = a.split("=", 1)[1]
+    elif a == "--1":
+        major = "1"
+    elif a == "--2":
+        major = "2"
+
+ver = "1.10.27" if major == "1" else "2.8.4"
+payload = f"COMPOSER_FAKE_PHAR_PAYLOAD:{ver}\n".encode("utf-8")
+meta = json.dumps({"magic": "LNMP_TEST_PHAR_V1", "version": ver, "sha256": hashlib.sha256(payload).hexdigest()}).encode("utf-8")
+out_path = os.path.join(inst_dir, fname)
+with open(out_path, "wb") as f:
+    f.write(b"#!/usr/bin/env php\n#LNMP_PHAR:" + meta + b"\n" + payload)
+os.chmod(out_path, 0o755)
+sys.exit(0)
+EOF
+    chmod 0755 "${fakebin}/php"
+
+    cat > "${fakebin}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    --connect-timeout|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "${MOCK_REQ_LOG}"
+mode="${MOCK_NET_MODE:-ch1_ok}"
+fx="${MOCK_FIXTURES}"
+
+serve() {
+  local src="$1"
+  if [[ -n "$out" ]]; then
+    cp "$src" "$out"
+  else
+    cat "$src"
+  fi
+}
+
+case "$mode" in
+  ch1_ok)
+    case "$url" in
+      "https://getcomposer.org/download/latest-2.x/composer.phar.sha256sum") serve "${fx}/c1_v2.sha256"; exit 0 ;;
+      "https://getcomposer.org/download/latest-2.x/composer.phar") serve "${fx}/c1_v2.phar"; exit 0 ;;
+      "https://getcomposer.org/download/latest-1.x/composer.phar.sha256sum") serve "${fx}/c1_v1.sha256"; exit 0 ;;
+      "https://getcomposer.org/download/latest-1.x/composer.phar") serve "${fx}/c1_v1.phar"; exit 0 ;;
+    esac
+    ;;
+  ch1_tampered_fallback_ch2_ghproxy)
+    case "$url" in
+      "https://getcomposer.org/download/latest-2.x/composer.phar.sha256sum") serve "${fx}/c1_bad.sha256"; exit 0 ;;
+      "https://getcomposer.org/download/latest-2.x/composer.phar") serve "${fx}/c1_v2.phar"; exit 0 ;;
+      "https://getcomposer.org/installer") serve "${fx}/installer.php"; exit 0 ;;
+      "https://composer.github.io/installer.sig") exit 22 ;;
+      "https://ghfast.top/https://composer.github.io/installer.sig") serve "${fx}/installer.sig"; exit 0 ;;
+    esac
+    ;;
+  ch1_tampered_all_fail)
+    case "$url" in
+      "https://getcomposer.org/download/latest-2.x/composer.phar.sha256sum") serve "${fx}/c1_bad.sha256"; exit 0 ;;
+      "https://getcomposer.org/download/latest-2.x/composer.phar") serve "${fx}/c1_v2.phar"; exit 0 ;;
+      "https://getcomposer.org/installer") serve "${fx}/installer.php"; exit 0 ;;
+      "https://composer.github.io/installer.sig") serve "${fx}/installer_bad.sig"; exit 0 ;;
+      "https://mirrors.aliyun.com/composer/composer.phar") serve "${fx}/aliyun_tampered.phar"; exit 0 ;;
+    esac
+    ;;
+  getcomposer_down_ipe_ok)
+    exit 28
+    ;;
+  getcomposer_down_aliyun_bad_html)
+    case "$url" in
+      "https://mirrors.aliyun.com/composer/composer.phar") serve "${fx}/aliyun_html.phar"; exit 0 ;;
+    esac
+    exit 28
+    ;;
+  getcomposer_down_aliyun_ok)
+    case "$url" in
+      "https://mirrors.aliyun.com/composer/composer.phar") serve "${fx}/aliyun_ok.phar"; exit 0 ;;
+    esac
+    exit 28
+    ;;
+esac
+exit 22
+EOF
+    chmod 0755 "${fakebin}/curl"
+
+    cat > "${fakebin}/install-php-extensions" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'ipe:%s\n' "${1:-}" >> "${MOCK_REQ_LOG}"
+if [[ "${MOCK_IPE_MODE:-fail}" = "ok" && "${1:-}" = "@composer" ]]; then
+  cp "${MOCK_FIXTURES}/c1_v2.phar" "${_LNMP_COMPOSER_BIN_DIR}/composer"
+  chmod 0755 "${_LNMP_COMPOSER_BIN_DIR}/composer"
+  exit 0
+fi
+exit 1
+EOF
+    chmod 0755 "${fakebin}/install-php-extensions"
+
+    MOCK_NET_MODE="ch1_ok"
+    MOCK_IPE_MODE="fail"
+
+    docker() {
+      [[ "${1:-}" = "exec" ]] || return 1
+      shift
+      if [[ "${1:-}" = "-u" && "${2:-}" = "root" ]]; then
+        shift 2
+      fi
+      local ctr="${1:-}"; shift
+      [[ "$ctr" = "lnmp-php" ]] || return 1
+      if [[ "${1:-}" = "composer" && "${2:-}" = "--version" ]]; then
+        [[ -x "${croot}/usr/local/bin/composer" ]] || return 1
+        "${fakebin}/php" "${croot}/usr/local/bin/composer" --version
+        return $?
+      fi
+      if [[ "${1:-}" = "sh" && "${2:-}" = "-c" ]]; then
+        local sc="$3"; shift 3
+        PATH="${fakebin}:/usr/bin:/bin" \
+          MOCK_REQ_LOG="$req_log" \
+          MOCK_FIXTURES="$fixtures" \
+          MOCK_NET_MODE="$MOCK_NET_MODE" \
+          MOCK_IPE_MODE="$MOCK_IPE_MODE" \
+          _LNMP_COMPOSER_TMP_DIR="${croot}/tmp" \
+          _LNMP_COMPOSER_BIN_DIR="${croot}/usr/local/bin" \
+          sh -c "$sc" "$@"
+        return $?
+      fi
+      return 1
+    }
+
+    # 1) Channel 1 SHA-256 passes -> installs Composer 2.x directly without hitting Channel 2/3, cleans up /tmp
+    : > "$req_log"
+    rm -f "${croot}/usr/local/bin/composer"
+    MOCK_NET_MODE="ch1_ok"
+    _install_composer_in_php_container "lnmp-php" 2 ""
+    [[ -x "${croot}/usr/local/bin/composer" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+    ! grep -q "installer" "$req_log"
+    ! grep -q "mirrors.aliyun.com" "$req_log"
+    [[ "$("${fakebin}/php" "${croot}/usr/local/bin/composer" --version)" == *"Composer version 2.8.4"* ]]
+
+    # Also verify want_major=1 downloads latest-1.x/composer.phar
+    : > "$req_log"
+    rm -f "${croot}/usr/local/bin/composer"
+    _install_composer_in_php_container "lnmp-php" 1 ""
+    [[ -x "${croot}/usr/local/bin/composer" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+    [[ "$("${fakebin}/php" "${croot}/usr/local/bin/composer" --version)" == *"Composer version 1.10.27"* ]]
+
+    # 2) Channel 1 SHA-256 mismatch -> rejects tampered phar, falls back to Channel 2 via GH_PROXY when composer.github.io fails
+    : > "$req_log"
+    rm -f "${croot}/usr/local/bin/composer"
+    MOCK_NET_MODE="ch1_tampered_fallback_ch2_ghproxy"
+    _install_composer_in_php_container "lnmp-php" 2 "https://ghfast.top/" 2>/dev/null
+    [[ -x "${croot}/usr/local/bin/composer" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+    grep -qxF "https://composer.github.io/installer.sig" "$req_log"
+    grep -qxF "https://ghfast.top/https://composer.github.io/installer.sig" "$req_log"
+    [[ "$("${fakebin}/php" "${croot}/usr/local/bin/composer" --version)" == *"Composer version 2.8.4"* ]]
+
+    # 3) All checksums/Phar checks fail -> MUST NOT overwrite pre-existing /usr/local/bin/composer and MUST clean up /tmp
+    printf 'KEEP_EXISTING_COMPOSER\n' > "${croot}/usr/local/bin/composer"
+    chmod 0755 "${croot}/usr/local/bin/composer"
+    : > "$req_log"
+    MOCK_NET_MODE="ch1_tampered_all_fail"
+    MOCK_IPE_MODE="fail"
+    ! _install_composer_in_php_container "lnmp-php" 2 "" 2>/dev/null
+    [[ "$(cat "${croot}/usr/local/bin/composer")" = "KEEP_EXISTING_COMPOSER" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+
+    # 4) getcomposer.org unreachable -> falls back to FrankenPHP install-php-extensions @composer (Channel 3a)
+    rm -f "${croot}/usr/local/bin/composer"
+    : > "$req_log"
+    MOCK_NET_MODE="getcomposer_down_ipe_ok"
+    MOCK_IPE_MODE="ok"
+    _install_composer_in_php_container "lnmp-php" 2 "" 2>/dev/null
+    [[ -x "${croot}/usr/local/bin/composer" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+    grep -qxF "ipe:@composer" "$req_log"
+    ! grep -q "mirrors.aliyun.com" "$req_log"
+
+    # 5) getcomposer.org unreachable & install-php-extensions fails -> Aliyun mirror HTML garbage rejected, then valid Phar succeeds
+    rm -f "${croot}/usr/local/bin/composer"
+    : > "$req_log"
+    MOCK_IPE_MODE="fail"
+    MOCK_NET_MODE="getcomposer_down_aliyun_bad_html"
+    ! _install_composer_in_php_container "lnmp-php" 2 "" 2>/dev/null
+    [[ ! -e "${croot}/usr/local/bin/composer" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+
+    : > "$req_log"
+    MOCK_NET_MODE="getcomposer_down_aliyun_ok"
+    _install_composer_in_php_container "lnmp-php" 2 "" 2>/dev/null
+    [[ -x "${croot}/usr/local/bin/composer" ]]
+    [[ -z "$(ls -A "${croot}/tmp")" ]]
+    grep -qxF "https://mirrors.aliyun.com/composer/composer.phar" "$req_log"
+    [[ "$("${fakebin}/php" "${croot}/usr/local/bin/composer" --version)" == *"Composer version 2.8.4"* ]]
+
+    # 6) If real host php is available, also verify genuine PHP Phar signature validation via real php -d phar.readonly=0
+    if command -v php >/dev/null 2>&1 && php -d phar.readonly=0 -r 'exit(class_exists("Phar") ? 0 : 1);' 2>/dev/null; then
+      local real_fx="${tmpd}/real_fx"
+      mkdir -p "$real_fx"
+      php -d phar.readonly=0 -r '
+        $f = $argv[1] . "/real_aliyun.phar";
+        $p = new Phar($f);
+        $p["index.php"] = "<?php echo \"Composer version 2.8.6 2025-02-01\\n\";";
+        $p->setStub("#!/usr/bin/env php\n<?php Phar::mapPhar(); include \"phar://\" . __FILE__ . \"/index.php\"; __HALT_COMPILER();");
+      ' -- "$real_fx"
+      cp "$(command -v php)" "${fakebin}/php_real" 2>/dev/null || ln -sf "$(command -v php)" "${fakebin}/php_real"
+      ln -sf "$(command -v php)" "${fakebin}/php"
+      cp "${real_fx}/real_aliyun.phar" "${fixtures}/aliyun_ok.phar"
+      rm -f "${croot}/usr/local/bin/composer"
+      MOCK_NET_MODE="getcomposer_down_aliyun_ok"
+      MOCK_IPE_MODE="fail"
+      _install_composer_in_php_container "lnmp-php" 2 "" 2>/dev/null
+      [[ -x "${croot}/usr/local/bin/composer" ]]
+      [[ -z "$(ls -A "${croot}/tmp")" ]]
+      [[ "$(php "${croot}/usr/local/bin/composer" --version)" == *"Composer version 2.8.6"* ]]
+    fi
+  ) || rc=1
+
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "_install_composer_in_php_container verifies SHA-256/SHA-384/Phar, falls back cleanly, and cleans temp files" \
+  _test_install_composer_in_php_container
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

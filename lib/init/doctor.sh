@@ -1637,6 +1637,48 @@ _doctor_check_docker_and_lnmp() {
     fi
   done
 
+  # 检查运行态 PHP 容器（lnmp-php 及额外 lnmp-php*）内 composer 是否可执行，--fix 时自动多级回退补齐
+  local -a php_cnames=()
+  local pc _running_name _seen_php=" "
+  if has_service "php"; then
+    php_cnames+=("lnmp-php")
+    _seen_php+="lnmp-php "
+    if declare -F _php_extra_list >/dev/null 2>&1; then
+      while IFS= read -r _ev; do
+        [[ -n "$_ev" ]] || continue
+        pc="$(_php_container_name "$_ev")"
+        case "$_seen_php" in *" ${pc} "*) continue ;; esac
+        php_cnames+=("$pc")
+        _seen_php+="${pc} "
+      done < <(_php_extra_list)
+    fi
+  fi
+  while IFS= read -r _running_name; do
+    [[ "$_running_name" =~ ^lnmp-php([0-9]+)?$ ]] || continue
+    case "$_seen_php" in *" ${_running_name} "*) continue ;; esac
+    php_cnames+=("$_running_name")
+    _seen_php+="${_running_name} "
+  done < <(docker ps --format '{{.Names}}' 2>/dev/null || true)
+
+  for pc in ${php_cnames[@]+"${php_cnames[@]}"}; do
+    _docker_name_running "$pc" || continue
+    if docker exec "$pc" sh -c 'test -x /usr/local/bin/composer || command -v composer >/dev/null 2>&1' >/dev/null 2>&1; then
+      doctor_record ok "composer_${pc}" "容器 ${pc} Composer" "${pc} 内 composer 可执行"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      if _install_composer_in_php_container "$pc" 2 "${GH_PROXY:-}" >/dev/null 2>&1; then
+        doctor_record fixed "composer_${pc}" "容器 ${pc} Composer" "已在 ${pc} 内自动恢复安装 Composer 2.x"
+      else
+        doctor_record warn "composer_${pc}" "容器 ${pc} Composer" \
+          "${pc} 内缺少 composer 且自动恢复未完成（请检查容器网络连通性或配置 GH_PROXY）" \
+          "网络恢复后执行 lnmp-init doctor --fix 或 deploy-site update"
+      fi
+    else
+      doctor_record warn "composer_${pc}" "容器 ${pc} Composer" \
+        "${pc} 运行中但缺少可执行的 composer（重建容器后未完成恢复，会导致 Laravel 部署中断）" \
+        "执行 lnmp-init doctor --fix 自动补齐 Composer"
+    fi
+  done
+
   if has_service "php" && declare -F _php_confd_vol_docker >/dev/null 2>&1; then
     local confd_vol
     confd_vol="$(DATA_DIR="$data_dir" _php_confd_vol_docker "${PHP_VERSION:-8.3}")"

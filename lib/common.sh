@@ -997,6 +997,200 @@ _php_container_os_mirror() {
   docker exec -u root -e "_MIRROR=${raw_host}" "$cname" sh -c "$script"
 }
 
+# 生成容器内 Composer 多级安全回退安装脚本（POSIX sh，在 docker exec -u root 内执行）
+# 参数：$1 = want_major (1|2)，$2 = gh_proxy (可选 https://... 前缀，无尾斜杠)
+_composer_install_container_script() {
+  cat <<'EOS'
+set -eu
+_want_major="${1:-2}"
+_gh_proxy="${2:-}"
+_gh_proxy="${_gh_proxy%/}"
+
+case "$_want_major" in
+  1|2) ;;
+  *)
+    echo "不支持的 Composer 主版本: ${_want_major}" >&2
+    exit 1
+    ;;
+esac
+
+_tmp_dir="${_LNMP_COMPOSER_TMP_DIR:-/tmp}"
+_bin_dir="${_LNMP_COMPOSER_BIN_DIR:-/usr/local/bin}"
+_tmp_name="composer-download.$$.phar"
+_tmp="${_tmp_dir}/${_tmp_name}"
+_sha_file="${_tmp_dir}/composer-download.$$.sha256sum"
+_inst="${_tmp_dir}/composer-setup.$$.php"
+_sig_file="${_tmp_dir}/composer-setup.$$.sig"
+_bak="${_tmp_dir}/composer-prev.$$.bak"
+
+_cleanup() {
+  rm -f "$_tmp" "$_sha_file" "$_inst" "$_sig_file" "$_bak"
+}
+trap '_cleanup' EXIT INT TERM
+_cleanup
+
+_dl_file() {
+  _url="$1"
+  _dst="$2"
+  _max="${3:-60}"
+  rm -f "$_dst"
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsSL --connect-timeout 10 --max-time "$_max" "$_url" -o "$_dst" 2>/dev/null && [ -s "$_dst" ]; then
+      return 0
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if wget -q -T "$_max" -O "$_dst" "$_url" 2>/dev/null && [ -s "$_dst" ]; then
+      return 0
+    fi
+  fi
+  rm -f "$_dst"
+  return 1
+}
+
+_check_composer_ver() {
+  _bin="$1"
+  _maj="$2"
+  _ver_out="$(COMPOSER_ALLOW_SUPERUSER=1 php "$_bin" --version 2>/dev/null || true)"
+  case "$_ver_out" in
+    *"Composer version ${_maj}."*|*"Composer ${_maj}."*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+_commit_composer_phar() {
+  mkdir -p "$_bin_dir"
+  chmod 0755 "$_tmp"
+  mv -f "$_tmp" "${_bin_dir}/composer"
+  chmod 0755 "${_bin_dir}/composer"
+}
+
+# 通道 1（首选）：同域 getcomposer.org 官方二进制 + .sha256sum 严格 64 位十六进制 SHA-256 校验
+_phar_url="https://getcomposer.org/download/latest-${_want_major}.x/composer.phar"
+_sha_url="https://getcomposer.org/download/latest-${_want_major}.x/composer.phar.sha256sum"
+if _dl_file "$_sha_url" "$_sha_file" 15 && _dl_file "$_phar_url" "$_tmp" 60; then
+  _expect_sha="$(awk '{print tolower($1); exit}' "$_sha_file" 2>/dev/null || true)"
+  _actual_sha="$(php -r 'echo hash_file("sha256", $argv[1]);' -- "$_tmp" 2>/dev/null || true)"
+  _actual_sha="$(printf '%s' "$_actual_sha" | tr '[:upper:]' '[:lower:]')"
+  if printf '%s' "$_expect_sha" | grep -qE '^[0-9a-f]{64}$' && [ "$_expect_sha" = "$_actual_sha" ]; then
+    if _check_composer_ver "$_tmp" "$_want_major"; then
+      _commit_composer_phar
+      exit 0
+    fi
+  else
+    echo "Composer 通道 1 SHA-256 校验未通过，回退下一通道..." >&2
+  fi
+fi
+_cleanup
+
+# 通道 2（备选）：getcomposer.org/installer + composer.github.io/installer.sig（含 GH_PROXY 回退）SHA-384 严格校验
+if _dl_file "https://getcomposer.org/installer" "$_inst" 60; then
+  _expect_sig=""
+  if _dl_file "https://composer.github.io/installer.sig" "$_sig_file" 15; then
+    _cand_sig="$(awk '{print tolower($1); exit}' "$_sig_file" 2>/dev/null || true)"
+    if printf '%s' "$_cand_sig" | grep -qE '^[0-9a-f]{96}$'; then
+      _expect_sig="$_cand_sig"
+    fi
+  fi
+  if [ -z "$_expect_sig" ] && [ -n "$_gh_proxy" ] && _dl_file "${_gh_proxy}/https://composer.github.io/installer.sig" "$_sig_file" 15; then
+    _cand_sig="$(awk '{print tolower($1); exit}' "$_sig_file" 2>/dev/null || true)"
+    if printf '%s' "$_cand_sig" | grep -qE '^[0-9a-f]{96}$'; then
+      _expect_sig="$_cand_sig"
+    fi
+  fi
+  if [ -n "$_expect_sig" ]; then
+    _actual_sig="$(php -r 'echo hash_file("sha384", $argv[1]);' -- "$_inst" 2>/dev/null || true)"
+    _actual_sig="$(printf '%s' "$_actual_sig" | tr '[:upper:]' '[:lower:]')"
+    if [ "$_expect_sig" = "$_actual_sig" ]; then
+      if COMPOSER_ALLOW_SUPERUSER=1 php "$_inst" --install-dir="$_tmp_dir" --filename="$_tmp_name" --"${_want_major}" >/dev/null 2>&1 \
+        && [ -s "$_tmp" ] && _check_composer_ver "$_tmp" "$_want_major"; then
+        _commit_composer_phar
+        exit 0
+      fi
+    else
+      echo "Composer 通道 2 安装器 SHA-384 签名校验未通过，回退下一通道..." >&2
+    fi
+  fi
+fi
+_cleanup
+
+# 通道 3（国内网络受限兜底，仅限 Composer 2.x）：
+# 3a) FrankenPHP 容器内置 install-php-extensions @composer
+if [ "$_want_major" = "2" ] && command -v install-php-extensions >/dev/null 2>&1; then
+  _had_prev=0
+  if [ -f "${_bin_dir}/composer" ]; then
+    cp -p "${_bin_dir}/composer" "$_bak" 2>/dev/null && _had_prev=1 || true
+  fi
+  if install-php-extensions @composer >/dev/null 2>&1 \
+    && [ -x "${_bin_dir}/composer" ] && _check_composer_ver "${_bin_dir}/composer" 2; then
+    chmod 0755 "${_bin_dir}/composer" 2>/dev/null || true
+    exit 0
+  fi
+  if [ "$_had_prev" -eq 1 ] && [ -f "$_bak" ]; then
+    mv -f "$_bak" "${_bin_dir}/composer"
+  elif [ "$_had_prev" -eq 0 ]; then
+    rm -f "${_bin_dir}/composer"
+  fi
+fi
+_cleanup
+
+# 3b) 阿里云 Composer 镜像 + PHP Phar 结构与内置签名完整性校验 + Composer version 2. 主版本校验
+if [ "$_want_major" = "2" ] && _dl_file "https://mirrors.aliyun.com/composer/composer.phar" "$_tmp" 60; then
+  if php -r '
+    try {
+      $p = new Phar($argv[1]);
+      $sig = $p->getSignature();
+      if (count($p) < 1 || !is_array($sig) || empty($sig["hash"])) {
+        exit(1);
+      }
+      exit(0);
+    } catch (Throwable $e) {
+      exit(1);
+    }
+  ' -- "$_tmp" >/dev/null 2>&1; then
+    _ali_ver="$(COMPOSER_ALLOW_SUPERUSER=1 php "$_tmp" --version 2>/dev/null || true)"
+    case "$_ali_ver" in
+      *"Composer version 2."*)
+        _commit_composer_phar
+        exit 0
+        ;;
+    esac
+  fi
+  echo "Composer 通道 3 阿里云镜像 Phar 校验或版本校验未通过" >&2
+fi
+_cleanup
+
+echo "所有 Composer 下载与校验通道均失败（want_major=${_want_major}）" >&2
+exit 1
+EOS
+}
+
+_install_composer_in_php_container() {
+  local cname="${1:-lnmp-php}"
+  local want_major="${2:-2}"
+  local gh_proxy=""
+  if [[ $# -ge 3 ]]; then
+    gh_proxy="${3%/}"
+  else
+    gh_proxy="${GH_PROXY:-}"
+    gh_proxy="${gh_proxy%/}"
+  fi
+  [[ -n "$cname" ]] || return 1
+  case "$want_major" in
+    1|2) ;;
+    *) return 1 ;;
+  esac
+  if [[ -n "$gh_proxy" ]] && ! _validate_https_url "$gh_proxy"; then
+    warn "忽略无效 GH_PROXY 地址: ${gh_proxy}"
+    gh_proxy=""
+  fi
+  local script
+  script="$(_composer_install_container_script)"
+  docker exec -u root "$cname" sh -c "$script" sh "$want_major" "$gh_proxy" || return 1
+  docker exec "$cname" composer --version >/dev/null 2>&1
+}
+
 _docker_name_running() {
   local names
   names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"

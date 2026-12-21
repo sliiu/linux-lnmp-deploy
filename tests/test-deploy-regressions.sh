@@ -1716,6 +1716,77 @@ by_id = {c["id"]: c["status"] for c in d["checks"]}
 assert by_id.get("webhook_systemd_user") == "warn", by_id
 PY
 
+# 19h. ensure_composer_in_lnmp_php delegates to _install_composer_in_php_container (no 404 sig URL, version matching & non-root guard)
+dead_composer_sig="getcomposer.org""/installer.sig"
+! grep -Fq "$dead_composer_sig" "${ROOT}/lib/deploy/tools.sh" \
+  || fail_msg "lib/deploy/tools.sh still references dead 404 Composer signature URL"
+! grep -Fq "$dead_composer_sig" "${ROOT}/lib/init/lnmp.sh" \
+  || fail_msg "lib/init/lnmp.sh still references dead 404 Composer signature URL"
+
+comp_reg_log="${TEST_BASE}/ensure-composer.log"
+: > "$comp_reg_log"
+(
+  container_ok() { [[ "$1" = "lnmp-php" ]]; }
+  MOCK_PHP_VER="8.5"
+  MOCK_CUR_COMP_MAJOR="2"
+  MOCK_HAS_COMP=1
+  MOCK_AS_ROOT=0
+  GH_PROXY="https://ghfast.top"
+
+  id() {
+    if [[ "$MOCK_AS_ROOT" -eq 1 && "${1:-}" = "-u" && $# -eq 1 ]]; then
+      printf '0\n'
+      return 0
+    fi
+    command id "$@"
+  }
+  _php_runtime_ver_in_container() { printf '%s' "$MOCK_PHP_VER"; }
+  docker() {
+    if [[ "${1:-}" = "exec" && "${2:-}" = "lnmp-php" ]]; then
+      if [[ "${3:-}" = "sh" && "${4:-}" = "-c" && "${5:-}" == *"command -v composer"* ]]; then
+        [[ "$MOCK_HAS_COMP" -eq 1 ]]
+        return $?
+      fi
+      if [[ "${3:-}" = "composer" && "${4:-}" = "--version" ]]; then
+        [[ "$MOCK_HAS_COMP" -eq 1 ]] || return 1
+        printf 'Composer version %s.8.4 2025-01-01\n' "$MOCK_CUR_COMP_MAJOR"
+        return 0
+      fi
+    fi
+    return 1
+  }
+  _install_composer_in_php_container() {
+    printf 'install:%s:%s:%s\n' "$1" "$2" "$3" >> "$comp_reg_log"
+    MOCK_HAS_COMP=1
+    MOCK_CUR_COMP_MAJOR="$2"
+    return 0
+  }
+
+  # 1) Already has matching Composer 2.x -> no reinstall even when non-root
+  ensure_composer_in_lnmp_php "lnmp-php"
+  [[ ! -s "$comp_reg_log" ]] || exit 11
+
+  # 2) Missing composer while non-root (webhook context) -> fails cleanly asking for root deploy-site.sh update
+  MOCK_HAS_COMP=0
+  if [[ "$(command id -u)" -ne 0 ]]; then
+    if ( ensure_composer_in_lnmp_php "lnmp-php" ) >/dev/null 2>&1; then
+      exit 12
+    fi
+  fi
+
+  # 3) Missing composer as root -> delegates to _install_composer_in_php_container with want_major=2 and GH_PROXY
+  MOCK_AS_ROOT=1
+  ensure_composer_in_lnmp_php "lnmp-php" >/dev/null
+  grep -qxF "install:lnmp-php:2:https://ghfast.top" "$comp_reg_log" || exit 13
+
+  # 4) Legacy PHP < 7.2 with Composer 2.x -> reinstalls Composer 1.x via _install_composer_in_php_container
+  MOCK_PHP_VER="7.1"
+  MOCK_HAS_COMP=1
+  MOCK_CUR_COMP_MAJOR="2"
+  ensure_composer_in_lnmp_php "lnmp-php" >/dev/null
+  grep -qxF "install:lnmp-php:1:https://ghfast.top" "$comp_reg_log" || exit 14
+) || fail_msg "ensure_composer_in_lnmp_php regression check failed (rc=$?)"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

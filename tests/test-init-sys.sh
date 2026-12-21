@@ -1241,6 +1241,181 @@ PY
 assert_eq "doctor warns on 1hdd0hae(403)/tencentyun(404) and --fix safely strips only dead 1hdd0hae" \
   "$legacy_mirror_doc_probe" "LEGACY_MIRROR_DOCTOR_OK"
 
+# ── 13. init.sh doctor 检测运行态 lnmp-php / lnmp-php* 缺失 composer 并通过 doctor --fix 自动补齐 ──
+doctor_composer_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2" BASH_BIN="$3"
+    CUR_U="$(id -un)"
+    CBOX="${TMP}/doctor_composer_box"
+    FAKEBIN="${CBOX}/fakebin"
+    STATE_DIR="${CBOX}/ctr_state"
+    mkdir -p \
+      "$FAKEBIN" \
+      "$STATE_DIR" \
+      "${CBOX}/etc/ssh" \
+      "${CBOX}/data/docker-lnmp/logs" \
+      "${CBOX}/data/docker-lnmp/caddy/sites" \
+      "${CBOX}/data/docker-lnmp/nginx/conf.d" \
+      "${CBOX}/usr/local/bin" \
+      "${CBOX}/usr/local/libexec"
+
+    cp "${ROOT}/scripts/lnmp-docker" "${CBOX}/usr/local/libexec/lnmp-docker"
+    cp "${ROOT}/scripts/lnmp-horizon" "${CBOX}/usr/local/libexec/lnmp-horizon"
+    chmod 0755 "${CBOX}/usr/local/libexec/lnmp-docker" "${CBOX}/usr/local/libexec/lnmp-horizon"
+    . "${ROOT}/lib/common.sh"
+    LNMP_BIN_DIR="${CBOX}/usr/local/bin" lnmp_install_cli_links "$ROOT" install >/dev/null
+
+    printf "Port 22022\n" > "${CBOX}/etc/ssh/sshd_config"
+    chmod 0600 "${CBOX}/etc/ssh/sshd_config"
+    cat > "${CBOX}/etc/lnmp-env.conf" <<EOF
+DEVOPS_USER=${CUR_U}
+LNMP_DATA_DIR=${CBOX}/data/docker-lnmp
+LNMP_SERVICES=php
+PHP_VERSION=8.5
+EXTRA_PHP_VERSIONS=8.2
+SSH_PORT=22022
+GH_PROXY=https://ghfast.top
+EOF
+    chmod 0640 "${CBOX}/etc/lnmp-env.conf"
+    cat > "${CBOX}/data/docker-lnmp/docker-compose.yml" <<EOF
+services:
+  php:
+    container_name: lnmp-php
+    volumes:
+      - php-confd:/usr/local/etc/php/conf.d
+EOF
+
+    # 初始状态：lnmp-php82 已有 composer，而 lnmp-php 容器重建后缺失 composer
+    : > "${STATE_DIR}/lnmp-php82.has_composer"
+
+    # Mock sshd / ss / firewall-cmd / docker 以支持离线 CLI init.sh doctor [--fix] --json
+    cat > "${FAKEBIN}/sshd" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" = "-t" ]]; then exit 0; fi
+if [[ "\${1:-}" = "-T" ]]; then printf "port 22022\n"; exit 0; fi
+exit 0
+EOF
+    cat > "${FAKEBIN}/ss" <<EOF
+#!/usr/bin/env bash
+printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nLISTEN 0 128 0.0.0.0:22022 0.0.0.0:*\n"
+EOF
+    cat > "${FAKEBIN}/systemctl" <<EOF
+#!/usr/bin/env bash
+exit 1
+EOF
+    cat > "${FAKEBIN}/ufw" <<EOF
+#!/usr/bin/env bash
+printf "Status: inactive\n"
+EOF
+    cat > "${FAKEBIN}/docker" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+sd="${STATE_DIR}"
+case "\${1:-}" in
+  info|--version)
+    exit 0
+    ;;
+  compose)
+    if [[ "\${2:-}" = "version" ]]; then
+      printf "Docker Compose version v2.29.0\n"
+      exit 0
+    fi
+    exit 0
+    ;;
+  ps)
+    printf "lnmp-php\nlnmp-php82\n"
+    exit 0
+    ;;
+  inspect)
+    printf "running|healthy\n"
+    exit 0
+    ;;
+  volume)
+    exit 0
+    ;;
+  exec)
+    shift
+    as_root=0
+    if [[ "\${1:-}" = "-u" && "\${2:-}" = "root" ]]; then
+      as_root=1
+      shift 2
+    fi
+    ctr="\${1:-}"; shift || true
+    if [[ "\$as_root" -eq 1 && "\${1:-}" = "sh" && "\${2:-}" = "-c" ]]; then
+      sc="\$3"
+      # 断言安装脚本不含 404 死链且包含同域 sha256sum 与阿里云回退
+      dead_u="getcomposer.org""/installer.sig"
+      [[ "\$sc" != *"\$dead_u"* ]] || exit 91
+      [[ "\$sc" == *"composer.phar.sha256sum"* ]] || exit 92
+      [[ "\$sc" == *"mirrors.aliyun.com/composer/composer.phar"* ]] || exit 93
+      printf "%s|%s|%s\n" "\$ctr" "\${5:-}" "\${6:-}" >> "\${sd}/install_calls.log"
+      : > "\${sd}/\${ctr}.has_composer"
+      exit 0
+    fi
+    if [[ "\${1:-}" = "composer" && "\${2:-}" = "--version" ]]; then
+      [[ -f "\${sd}/\${ctr}.has_composer" ]] || exit 1
+      printf "Composer version 2.8.4 2025-01-01\n"
+      exit 0
+    fi
+    if [[ "\${1:-}" = "sh" && "\${2:-}" = "-c" && "\${3:-}" == *"composer"* ]]; then
+      [[ -f "\${sd}/\${ctr}.has_composer" ]]
+      exit \$?
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+    chmod 0755 "${FAKEBIN}/sshd" "${FAKEBIN}/ss" "${FAKEBIN}/systemctl" "${FAKEBIN}/ufw" "${FAKEBIN}/docker"
+
+    j_before="$(
+      PATH="${FAKEBIN}:${PATH}" \
+        LNMP_DOCTOR_ROOT="$CBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+        LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+        "$BASH_BIN" "${ROOT}/init.sh" doctor --json
+    )"
+    j_fixed="$(
+      PATH="${FAKEBIN}:${PATH}" \
+        LNMP_DOCTOR_ROOT="$CBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+        LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+        "$BASH_BIN" "${ROOT}/init.sh" doctor --fix --json
+    )"
+    j_after="$(
+      PATH="${FAKEBIN}:${PATH}" \
+        LNMP_DOCTOR_ROOT="$CBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+        LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+        "$BASH_BIN" "${ROOT}/init.sh" doctor --json
+    )"
+
+    grep -qxF "lnmp-php|2|https://ghfast.top" "${STATE_DIR}/install_calls.log"
+    ! grep -q "^lnmp-php82|" "${STATE_DIR}/install_calls.log"
+
+    python3 - "$j_before" "$j_fixed" "$j_after" <<PY
+import json, sys
+jb, jf, ja = [json.loads(x) for x in sys.argv[1:4]]
+mb = {c["id"]: c for c in jb["checks"]}
+mf = {c["id"]: c for c in jf["checks"]}
+ma = {c["id"]: c for c in ja["checks"]}
+
+assert mb["composer_lnmp-php"]["status"] == "warn", mb["composer_lnmp-php"]
+assert "lnmp-init doctor --fix" in mb["composer_lnmp-php"]["fix_hint"], mb["composer_lnmp-php"]
+assert mb["composer_lnmp-php82"]["status"] == "ok", mb["composer_lnmp-php82"]
+
+assert mf["composer_lnmp-php"]["status"] == "fixed", mf["composer_lnmp-php"]
+assert mf["composer_lnmp-php82"]["status"] == "ok", mf["composer_lnmp-php82"]
+assert jf["fail"] == 0, jf
+
+assert ma["composer_lnmp-php"]["status"] == "ok", ma["composer_lnmp-php"]
+assert ma["composer_lnmp-php82"]["status"] == "ok", ma["composer_lnmp-php82"]
+assert ja["fail"] == 0 and ja["warn"] == 0, ja
+print("DOCTOR_COMPOSER_FIX_OK")
+PY
+  ' _ "$ROOT" "$TMP_ROOT" "$BASH_BIN"
+)"
+assert_eq "init.sh doctor warns on missing container composer and doctor --fix auto-installs cleanly" \
+  "$doctor_composer_probe" "DOCTOR_COMPOSER_FIX_OK"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

@@ -421,24 +421,8 @@ ensure_composer_in_lnmp_php() {
     info "在 ${cname} 内安装 Composer ${want_major}.x（PHP ${php_ver}）..."
   fi
   [[ "$(id -u)" -eq 0 ]] || die "${cname} 内缺少匹配的 Composer ${want_major}.x，非 root（webhook）环境无法动态安装，请先以 root 执行 deploy-site.sh update"
-  docker exec -u root -e "_COMPOSER_MAJOR=${want_major}" "$cname" sh -c '
-    set -e
-    inst=/tmp/composer-setup.php
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsSL https://getcomposer.org/installer -o "$inst"
-    elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$inst" https://getcomposer.org/installer
-    else
-      echo "容器内没有 curl 或 wget，无法下载 Composer 安装器" >&2
-      exit 1
-    fi
-    expected="$(php -r '\''echo hash_file("sha384", $argv[1]);'\'' -- "$inst")"
-    actual="$(curl -fsSL https://getcomposer.org/installer.sig 2>/dev/null || wget -qO- https://getcomposer.org/installer.sig)"
-    [ -n "$actual" ] && [ "$expected" = "$actual" ] || { echo "Composer 安装器签名校验失败" >&2; exit 1; }
-    php "$inst" --install-dir=/usr/local/bin --filename=composer --"${_COMPOSER_MAJOR}"
-    rm -f "$inst"
-  ' || die "${cname} 内安装 Composer 失败"
-  docker exec -u root "$cname" chmod 755 /usr/local/bin/composer 2>/dev/null || true
+  _install_composer_in_php_container "$cname" "$want_major" "${GH_PROXY:-}" \
+    || die "${cname} 内安装 Composer 失败"
   docker exec "$cname" sh -c 'command -v composer >/dev/null 2>&1' \
     || die "${cname} 内安装 Composer 后仍找不到 composer"
 }
