@@ -29,11 +29,29 @@ assert_eq() {
   fi
 }
 
+# ─── Domain & Subdir & Basic Validators ──────────────────────────────────────
 assert_ok "plain domain" _validate_domain "example.com"
-assert_ok "wildcard domain" _validate_domain "*.example.com"
+assert_ok "subdomain" _validate_domain "api.sub-1.example.com"
+assert_ok "punycode tld (.中国)" _validate_domain "example.xn--fiqs8s"
+assert_ok "punycode tld uppercase" _validate_domain "shop.XN--55QX5D"
+assert_fail "wildcard domain rejected" _validate_domain "*.example.com"
+assert_fail "single label rejected" _validate_domain "localhost"
+assert_fail "ipv4 rejected as domain" _validate_domain "127.0.0.1"
 assert_fail "path domain" _validate_domain "../etc/passwd"
 assert_fail "slash domain" _validate_domain "example.com/evil"
 assert_fail "empty domain" _validate_domain ""
+
+assert_ok "empty rel subdir" _validate_rel_subdir ""
+assert_ok "single rel subdir" _validate_rel_subdir "dist"
+assert_ok "multi-level rel subdir" _validate_rel_subdir "apps/web/dist"
+assert_ok "deep monorepo rel subdir" _validate_rel_subdir "packages/frontend/admin/build"
+assert_ok "trailing slash rel subdir" _validate_rel_subdir "dist/spa/"
+assert_fail "leading slash rel subdir" _validate_rel_subdir "/etc/passwd"
+assert_fail "double slash rel subdir" _validate_rel_subdir "apps//dist"
+assert_fail "dotdot rel subdir" _validate_rel_subdir "apps/../dist"
+assert_fail "dot segment rel subdir" _validate_rel_subdir "./dist"
+assert_fail ".git root rel subdir" _validate_rel_subdir ".git"
+assert_fail ".git nested rel subdir" _validate_rel_subdir "public/.git/hooks"
 
 assert_ok "git branch" _validate_git_ref "main"
 assert_ok "git tag" _validate_git_ref "v1.2.3"
@@ -52,15 +70,221 @@ assert_eq "slug strips dotdot" "$(_deploy_log_safe_slug "..")" "_"
 assert_eq "slug nested dotdot" "$(_deploy_log_safe_slug "foo..bar")" "foo_bar"
 assert_eq "slug lone dot" "$(_deploy_log_safe_slug ".")" "_invalid"
 
-redacted="$(_redact_cli_args "--mysql-pwd=secret --domain=example.com --redis-pwd hunter2 --env=DB_PASSWORD=s3cret")"
-[[ "$redacted" == *secret* ]] && { echo "FAIL: mysql password leaked in redact" >&2; fail=1; }
+# ─── Secret Redaction (CLI argv, CLI raw string, Log text) ───────────────────
+redacted="$(_redact_cli_args "--mysql-pwd=secret --domain=example.com --redis-pwd hunter2 --env=DB_PASSWORD=s3cret --webhook-notify-url=https://oapi.dingtalk.com/robot/send?access_token=topsecret")"
+[[ "$redacted" == *secret* ]] && { echo "FAIL: mysql/notify secret leaked in redact" >&2; fail=1; }
 [[ "$redacted" == *hunter2* ]] && { echo "FAIL: redis password leaked in redact" >&2; fail=1; }
 [[ "$redacted" == *s3cret* ]] && { echo "FAIL: --env secret leaked in redact" >&2; fail=1; }
 [[ "$redacted" == *example.com* ]] || { echo "FAIL: domain missing after redact" >&2; fail=1; }
-redacted="$(_redact_cli_argv --mysql-pwd "secret with space" --domain=example.com --env "DB_PASSWORD=s3cret value")"
+
+redacted_spaced="$(_redact_cli_args "--mysql-pwd=my s3cr3tW1 p4ssW2 --domain=a.com --ali-key k3yChunk1 k3yChunk2 --ali-secret s3cChunk1 s3cChunk2")"
+[[ "$redacted_spaced" == *s3cr3tW1* || "$redacted_spaced" == *p4ssW2* || "$redacted_spaced" == *k3yChunk* || "$redacted_spaced" == *s3cChunk* ]] && {
+  echo "FAIL: multi-word secret leaked in _redact_cli_args: ${redacted_spaced}" >&2
+  fail=1
+}
+[[ "$redacted_spaced" == *"--domain=a.com"* ]] || { echo "FAIL: --domain lost after spaced secret redact" >&2; fail=1; }
+
+redacted="$(_redact_cli_argv --mysql-pwd "secret with space" --domain=example.com --env "DB_PASSWORD=s3cret value" --webhook-notify-url "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=mykey123")"
 [[ "$redacted" == *secret* ]] && { echo "FAIL: spaced mysql password leaked in argv redact" >&2; fail=1; }
 [[ "$redacted" == *s3cret* ]] && { echo "FAIL: spaced --env secret leaked in argv redact" >&2; fail=1; }
+[[ "$redacted" == *mykey123* ]] && { echo "FAIL: webhook notify url leaked in argv redact" >&2; fail=1; }
 [[ "$redacted" == *example.com* ]] || { echo "FAIL: domain missing after argv redact" >&2; fail=1; }
+
+log_redacted="$(printf '%s\n' \
+  'Authorization: Bearer ghp_SUPERSECRETTOKEN123' \
+  'authorization: basic dXNlcjpwYXNz' \
+  'Authorization: rawtoken999' \
+  'DB_PASSWORD=my_db_pass' \
+  'https://oapi.dingtalk.com/robot/send?access_token=ding_tok_1&sign=s' \
+  'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom_key_2' \
+  | _redact_log_text)"
+for leaked in ghp_SUPERSECRETTOKEN123 dXNlcjpwYXNz rawtoken999 my_db_pass ding_tok_1 wecom_key_2; do
+  if [[ "$log_redacted" == *"$leaked"* ]]; then
+    echo "FAIL: _redact_log_text leaked ${leaked}: ${log_redacted}" >&2
+    fail=1
+  fi
+done
+
+# ─── _conf_get & _shell_unquote_bash (with and without python3) ──────────────
+_test_conf_unquote() {
+  local tmpf
+  tmpf="$(mktemp)"
+  {
+    printf '%s=%q\n' "NOTIFY_URL" "https://oapi.dingtalk.com/robot/send?access_token=123&sign=abc"
+    printf '%s=%s\n' "SHLEX_SQ" "'foo'\"'\"'bar'"
+    printf '%s=%s\n' "ESCAPED_SQ" "'foo'\\''bar'"
+    printf '%s=%s\n' "DQ_VAL" '"hello \"world\" \\ slash"'
+    printf '%s=%q\n' "SPACED_HOME" "/home/dev ops"
+  } > "$tmpf"
+  assert_eq "_conf_get printf %q url" "$(_conf_get "$tmpf" NOTIFY_URL)" "https://oapi.dingtalk.com/robot/send?access_token=123&sign=abc"
+  assert_eq "_conf_get shlex single-quote" "$(_conf_get "$tmpf" SHLEX_SQ)" "foo'bar"
+  assert_eq "_shell_unquote_bash printf %q url" \
+    "$(_shell_unquote_bash 'https://oapi.dingtalk.com/robot/send\?access_token=123\&sign=abc')" \
+    "https://oapi.dingtalk.com/robot/send?access_token=123&sign=abc"
+  assert_eq "_shell_unquote_bash shlex quote" "$(_shell_unquote_bash "'foo'\"'\"'bar'")" "foo'bar"
+  assert_eq "_shell_unquote_bash escaped sq" "$(_shell_unquote_bash "'foo'\\''bar'")" "foo'bar"
+  assert_eq "_shell_unquote_bash double quote" "$(_shell_unquote_bash '"hello \"world\" \\ slash"')" 'hello "world" \ slash'
+  assert_eq "_shell_unquote_bash ansic" "$(_shell_unquote_bash "\$'a\\tb\\'c'")" $'a\tb\'c'
+  assert_eq "_conf_get spaced home" "$(_conf_get "$tmpf" SPACED_HOME)" "/home/dev ops"
+  rm -f "$tmpf"
+}
+_test_conf_unquote
+
+# ─── _lib_cleanup_register preserves pre-existing EXIT traps ─────────────────
+_test_prev_exit_trap() {
+  local marker
+  marker="$(mktemp -u)"
+  (
+    _PREV_TRAP_MARKER="$marker"
+    trap 'printf ok > "${_PREV_TRAP_MARKER}"' EXIT
+    _LIB_CLEANUP_REGISTERED=0
+    _lib_cleanup_register
+  )
+  [[ -f "$marker" && "$(cat "$marker")" = "ok" ]] || return 1
+  rm -f "$marker"
+}
+assert_ok "previous EXIT trap preserved by _lib_cleanup_register" _test_prev_exit_trap
+
+# ─── Logging resilience & non-writable logs fallback ─────────────────────────
+_test_log_fallback_and_deleted_dir() {
+  local tmpd rc=0
+  tmpd="$(mktemp -d)"
+  mkdir -p "${tmpd}/logs" "${tmpd}/webhook/logs"
+  chmod 500 "${tmpd}/logs"
+  if [[ "$(id -u)" -ne 0 ]]; then
+    (
+      set -euo pipefail
+      DATA_DIR="$tmpd"
+      deploy_log_init "example.com"
+      [[ "$LOG_FILE" == "${tmpd}/webhook/logs/example.com/"*.log ]]
+    ) || rc=1
+    chmod 500 "${tmpd}/webhook/logs"
+    (
+      set -euo pipefail
+      DATA_DIR="$tmpd"
+      deploy_log_init "example.com"
+      [[ "$LOG_FILE" == "/tmp/lnmp-deploy-logs-$(id -u)/example.com/"*.log ]]
+      rm -rf "/tmp/lnmp-deploy-logs-$(id -u)"
+    ) || rc=1
+  fi
+  chmod 700 "${tmpd}/logs" "${tmpd}/webhook/logs"
+  # Deleting active domain log dir must NOT abort subsequent ok/info calls under set -euo pipefail
+  (
+    set -euo pipefail
+    DATA_DIR="$tmpd"
+    DEPLOY_LOG_TEE=1
+    deploy_log_bind_domain "rm.example.com" >/dev/null
+    rm -rf "${tmpd}/logs/rm.example.com"
+    ok "部署日志已删除" >/dev/null
+    info "继续清理备份" >/dev/null
+  ) || rc=1
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "deploy_log_init fallback and deleted LOG_FILE resilience" _test_log_fallback_and_deleted_dir
+
+# ─── Non-TTY EOF immediately dies instead of looping or auto-confirming 'y' ──
+_test_nontty_eof() {
+  assert_fail "confirm dies on non-TTY EOF even with default y" \
+    bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; . "$1"; confirm "危险操作？" "y" </dev/null' bash "${ROOT}/lib/common.sh"
+  assert_fail "prompt dies on non-TTY EOF" \
+    bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; . "$1"; prompt "输入" "def" </dev/null' bash "${ROOT}/lib/common.sh"
+  assert_fail "prompt_secret dies on non-TTY EOF" \
+    bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; . "$1"; prompt_secret "密钥" </dev/null' bash "${ROOT}/lib/common.sh"
+  assert_fail "menu_select dies on non-TTY EOF" \
+    bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; . "$1"; menu_select "菜单" "项1" "项2" </dev/null' bash "${ROOT}/lib/common.sh"
+  assert_ok "menu_select accepts valid newline choice on non-TTY stdin" \
+    bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; . "$1"; printf "2\n" | { menu_select "菜单" "项1" "项2" >/dev/null; [[ "$MENU_SELECT_RESULT" -eq 1 ]]; }' bash "${ROOT}/lib/common.sh"
+}
+_test_nontty_eof
+
+# ─── devops_bash_c escaping & XDG environment sanitization ───────────────────
+_test_devops_bash_c() {
+  local cur_user out
+  cur_user="$(id -un)"
+  out="$(
+    DEVOPS_USER="$cur_user" \
+    FNM_NODE_DIST_MIRROR="https://example.com/mirrors/node?token=abc&arch=x64" \
+    XDG_RUNTIME_DIR="/run/user/0" \
+    XDG_CONFIG_HOME="/root/.config" \
+    XDG_CACHE_HOME="/root/.cache" \
+    XDG_DATA_HOME="/root/.local/share" \
+    XDG_STATE_HOME="/root/.local/state" \
+    PM2_HOME="/root/.pm2" \
+    devops_bash_c 'printf "%s|%s|%s|%s" "$FNM_NODE_DIST_MIRROR" "${XDG_RUNTIME_DIR:-UNSET}" "${XDG_CACHE_HOME:-UNSET}" "${PM2_HOME:-UNSET}"'
+  )"
+  assert_eq "devops_bash_c mirror & XDG clean" "$out" "https://example.com/mirrors/node?token=abc&arch=x64|UNSET|UNSET|UNSET"
+}
+_test_devops_bash_c
+
+# ─── PHP container mirror script & subshell die propagation ──────────────────
+_test_php_mirror() {
+  assert_fail "invalid ALPINE_MIRROR dies instead of being swallowed" \
+    bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; ALPINE_MIRROR="https://bad/url"; _php_container_os_mirror "lnmp-php"' bash "${ROOT}/lib/common.sh"
+
+  local tmpapt script fakebin
+  tmpapt="$(mktemp -d)"
+  fakebin="$(mktemp -d)"
+  mkdir -p "${tmpapt}/sources.list.d"
+  cat > "${tmpapt}/sources.list" <<'EOF'
+deb http://deb.debian.org/debian bookworm main
+deb http://security.debian.org/debian-security bookworm-security main
+EOF
+  cat > "${tmpapt}/sources.list.d/debian.sources" <<'EOF'
+URIs: http://deb.debian.org/debian
+URIs: http://security.debian.org/debian-security
+EOF
+  script="$(_php_os_mirror_container_script)"
+
+  # 1) Unreachable intranet mirror -> falls back to https://mirrors.aliyun.com with single /debian-security
+  cat > "${fakebin}/curl" <<'EOF'
+#!/bin/sh
+exit 7
+EOF
+  chmod +x "${fakebin}/curl"
+  PATH="${fakebin}:/usr/bin:/bin" _MIRROR="mirrors.cloud.aliyuncs.com" _OS_RELEASE_FILE="/nonexistent" _APT_ETC_DIR="$tmpapt" sh -c "$script"
+  if grep -q '/debian-security/debian-security' "${tmpapt}/sources.list" "${tmpapt}/sources.list.d/debian.sources"; then
+    echo "FAIL: double /debian-security/debian-security generated" >&2
+    fail=1
+  fi
+  grep -q 'https://mirrors.aliyun.com/debian-security' "${tmpapt}/sources.list" || { echo "FAIL: fallback mirror missing" >&2; fail=1; }
+
+  # 2) Reachable intranet mirror -> uses http://mirrors.cloud.aliyuncs.com (and heals any https://mirrors.cloud.aliyuncs.com)
+  cat > "${tmpapt}/sources.list" <<'EOF'
+deb http://deb.debian.org/debian bookworm main
+deb http://security.debian.org/debian-security bookworm-security main
+EOF
+  cat > "${fakebin}/curl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod +x "${fakebin}/curl"
+  PATH="${fakebin}:/usr/bin:/bin" _MIRROR="mirrors.cloud.aliyuncs.com" _OS_RELEASE_FILE="/nonexistent" _APT_ETC_DIR="$tmpapt" sh -c "$script"
+  # Run twice to verify idempotency
+  PATH="${fakebin}:/usr/bin:/bin" _MIRROR="mirrors.cloud.aliyuncs.com" _OS_RELEASE_FILE="/nonexistent" _APT_ETC_DIR="$tmpapt" sh -c "$script"
+  grep -q 'http://mirrors.cloud.aliyuncs.com/debian-security' "${tmpapt}/sources.list" || { echo "FAIL: intranet http mirror missing" >&2; fail=1; }
+  if grep -q '/debian-security/debian-security' "${tmpapt}/sources.list"; then
+    echo "FAIL: non-idempotent double /debian-security" >&2
+    fail=1
+  fi
+  rm -rf "$tmpapt" "$fakebin"
+}
+_test_php_mirror
+
+# ─── Version compare octal safety & cron migration path safety ───────────────
+assert_ok "_lv_ge handles leading-zero 08/09 without octal error" _lv_ge "1.08" "1.07"
+assert_ok "_lv_ge handles 09 >= 09" _lv_ge "2026.09" "2026.09"
+assert_fail "_lv_ge 1.07 < 1.09" _lv_ge "1.07" "1.09"
+
+_rewritten_cron="$(_rewrite_devops_schedule_cron_text "* * * * * /usr/local/bin/docker exec -u 1000:1000 lnmp-php php artisan schedule:run >> /tmp/c.log 2>&1")"
+if [[ "$_rewritten_cron" == *"/usr/local/bin/sudo"* ]]; then
+  echo "FAIL: _rewrite_devops_schedule_cron_text produced /usr/local/bin/sudo: ${_rewritten_cron}" >&2
+  fail=1
+fi
+[[ "$_rewritten_cron" == *"sudo -n /usr/local/libexec/lnmp-docker exec"* ]] || {
+  echo "FAIL: _rewrite_devops_schedule_cron_text did not rewrite docker exec: ${_rewritten_cron}" >&2
+  fail=1
+}
 
 _cron_sample=$'* * * * * echo example # lnmp-site:example.com\n* * * * * echo cdn # lnmp-site:example.com.cdn.example.net\n* * * * * echo other # lnmp-site:myexample.com'
 assert_ok "cron marker exact" _cron_text_has_site "$_cron_sample" "example.com"
@@ -68,11 +292,12 @@ assert_fail "cron marker does not prefix-match longer domain" _cron_line_matches
 _cron_kept="$(_cron_text_without_site "$_cron_sample" "example.com")"
 [[ "$_cron_kept" == *"example.com.cdn.example.net"* ]] || { echo "FAIL: longer domain cron line was removed" >&2; fail=1; }
 [[ "$_cron_kept" == *"myexample.com"* ]] || { echo "FAIL: sibling domain cron line was removed" >&2; fail=1; }
-if printf '%s\n' "$_cron_kept" | grep -qxF '* * * * * echo example # lnmp-site:example.com'; then
+if grep -qxF '* * * * * echo example # lnmp-site:example.com' <<< "$_cron_kept"; then
   echo "FAIL: exact domain cron line remained" >&2
   fail=1
 fi
 
+# ─── Docker helper checks ────────────────────────────────────────────────────
 assert_ok "docker helper accepts artisan exec" \
   bash "${ROOT}/scripts/lnmp-docker" --check exec -u 33:33 -w /tmp lnmp-php php artisan --version
 assert_ok "docker helper accepts composer exec" \
@@ -107,8 +332,7 @@ assert_ok "space form still needs a value" _parse_flag_needs_value "--webhook-pu
 assert_ok "space form domain still needs a value" _parse_flag_needs_value "--domain"
 assert_fail "boolean flag needs no value" _parse_flag_needs_value "--yes"
 
-# webhook serve 以 devops 启动时，root 仓库会触发 git dubious ownership。
-# 旧实现最后一行 `[[ -n "$_lib_branch" ]] && ...` 在 set -e 下让函数返回 1，进程无日志退出。
+# ─── lib/load.sh: git failure probe, subdir isolation, *prefix/CRLF sha256 ───
 _lib_checkout_probe() {
   local fakebin checkout rc=0
   fakebin="$(mktemp -d)"
@@ -123,11 +347,181 @@ EOF
     set -euo pipefail
     . "$1"
     _lib_raw_base_from_checkout
+    [[ -n "$_LIB_RAW_BASE" ]]
   ' bash "${ROOT}/lib/load.sh" || rc=$?
   rm -rf "$fakebin" "$checkout"
   return "$rc"
 }
-assert_ok "git failure does not abort lib raw base probe" _lib_checkout_probe
+assert_ok "git failure does not abort lib raw base probe and sets fallback default" _lib_checkout_probe
+
+_test_load_sh_remote_subdirs_and_crlf() {
+  local tmpd srv fakebin sha1 sha2 rc=0
+  tmpd="$(mktemp -d)"
+  srv="${tmpd}/srv"
+  fakebin="${tmpd}/bin"
+  mkdir -p "${srv}/lib/init" "${srv}/lib/deploy" "${tmpd}/app" "$fakebin"
+  printf 'INIT_TOOLS_LOADED=1\n' > "${srv}/lib/init/tools.sh"
+  printf 'DEPLOY_TOOLS_LOADED=1\n' > "${srv}/lib/deploy/tools.sh"
+  if command -v sha256sum &>/dev/null; then
+    sha1="$(sha256sum "${srv}/lib/init/tools.sh" | awk '{print toupper($1)}')"
+    sha2="$(sha256sum "${srv}/lib/deploy/tools.sh" | awk '{print $1}')"
+  else
+    sha1="$(shasum -a 256 "${srv}/lib/init/tools.sh" | awk '{print toupper($1)}')"
+    sha2="$(shasum -a 256 "${srv}/lib/deploy/tools.sh" | awk '{print $1}')"
+  fi
+  # Write manifest with sha256sum -b '*' prefix, './' prefix, uppercase hash, and Windows CRLF
+  printf '%s *lib/init/tools.sh\r\n%s  ./lib/deploy/tools.sh\r\n' "$sha1" "$sha2" > "${tmpd}/sums.txt"
+  cat > "${fakebin}/curl" <<EOF
+#!/usr/bin/env bash
+out=""
+url=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+rel="\${url#https://gitee.com/sliiu/alibaba-cloud-ecs-deployment/raw/main/}"
+cp "${srv}/\${rel}" "\$out"
+EOF
+  chmod +x "${fakebin}/curl"
+  PATH="${fakebin}:${PATH}" SCRIPT_DIR="${tmpd}/app" ALLOW_REMOTE_LIB=1 _LIB_SHA256_FILE="${tmpd}/sums.txt" bash -c '
+    set -euo pipefail
+    . "$1"
+    _lib_raw_base_from_checkout
+    _source_lib lib/init/tools.sh
+    _source_lib lib/deploy/tools.sh
+    [[ "${INIT_TOOLS_LOADED:-0}" -eq 1 && "${DEPLOY_TOOLS_LOADED:-0}" -eq 1 ]]
+    [[ -f "${_LIB_TMPDIR}/lib/init/tools.sh" && -f "${_LIB_TMPDIR}/lib/deploy/tools.sh" ]]
+  ' bash "${ROOT}/lib/load.sh" || rc=$?
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "lib/load.sh preserves subdirs and parses *prefix/CRLF sha256 manifest" _test_load_sh_remote_subdirs_and_crlf
+
+# ─── bootstrap.sh: pipe/process-substitution rejection, branch/commit/chmod ──
+assert_fail "bootstrap rejects stdin pipe" bash -c 'cat "$1" | bash' bash "${ROOT}/bootstrap.sh"
+assert_fail "bootstrap rejects process substitution /dev/fd/*" bash -c 'bash <(cat "$1")' bash "${ROOT}/bootstrap.sh"
+
+_test_bootstrap_git_flows() {
+  local tmpd work up inst1 inst2 c1 c2 upper_c2 rc=0
+  tmpd="$(mktemp -d)"
+  work="${tmpd}/work"
+  up="${tmpd}/upstream.git"
+  mkdir -p "${work}/scripts"
+  git -C "$work" init -b main >/dev/null 2>&1 || { git -C "$work" init >/dev/null; git -C "$work" checkout -b main >/dev/null 2>&1; }
+  git -C "$work" config user.email "test@example.com"
+  git -C "$work" config user.name "Test"
+  printf '#!/bin/bash\necho v1\n' > "${work}/scripts/lnmp-docker"
+  chmod 755 "${work}/scripts/lnmp-docker"
+  git -C "$work" add .
+  git -C "$work" commit -m "c1" >/dev/null
+  c1="$(git -C "$work" rev-parse HEAD)"
+
+  git -C "$work" checkout -b dev >/dev/null 2>&1
+  echo "dev" > "${work}/README.md"
+  git -C "$work" add README.md
+  git -C "$work" commit -m "dev1" >/dev/null
+
+  git -C "$work" checkout main >/dev/null 2>&1
+  echo "v2" > "${work}/README.md"
+  git -C "$work" add README.md
+  git -C "$work" commit -m "c2" >/dev/null
+  c2="$(git -C "$work" rev-parse HEAD)"
+  git clone --bare "$work" "$up" >/dev/null 2>&1
+
+  # 1) Tip commit with uppercase SHA lands on tracking branch (not detached) so git pull --ff-only works
+  upper_c2="$(printf '%s' "$c2" | tr '[:lower:]' '[:upper:]')"
+  inst1="${tmpd}/inst1"
+  git clone --depth=1 --branch main "file://${up}" "$inst1" >/dev/null 2>&1
+  (
+    set -euo pipefail
+    _BOOTSTRAP_SOURCE_ONLY=1 . "${ROOT}/bootstrap.sh"
+    REPO_URL="file://${up}"
+    REPO_BRANCH="main"
+    REPO_COMMIT="$upper_c2"
+    _boot_require_commit
+    _boot_checkout_target "$inst1"
+    [[ "$(git -C "$inst1" rev-parse --abbrev-ref HEAD)" = "main" ]]
+    git -C "$inst1" pull --ff-only >/dev/null 2>&1
+    # Mode-only change on scripts/* is auto-restored by _boot_require_clean
+    chmod 644 "${inst1}/scripts/lnmp-docker"
+    _boot_require_clean "$inst1"
+    [[ -x "${inst1}/scripts/lnmp-docker" ]]
+  ) || rc=1
+
+  # 2) Historical commit checks out detached, then _boot_ff_update fast-forwards back onto branch
+  (
+    set -euo pipefail
+    _BOOTSTRAP_SOURCE_ONLY=1 . "${ROOT}/bootstrap.sh"
+    REPO_URL="file://${up}"
+    REPO_BRANCH="main"
+    REPO_COMMIT="$c1"
+    _boot_require_commit
+    _boot_checkout_target "$inst1"
+    [[ "$(git -C "$inst1" rev-parse HEAD)" = "$c1" ]]
+    _boot_ff_update "$inst1"
+    [[ "$(git -C "$inst1" rev-parse --abbrev-ref HEAD)" = "main" ]]
+    [[ "$(git -C "$inst1" rev-parse HEAD)" = "$c2" ]]
+  ) || rc=1
+
+  # 3) Shallow single-branch clone switched to non-default branch updates cleanly via explicit refspec
+  inst2="${tmpd}/inst2"
+  git clone --depth=1 "file://${up}" "$inst2" >/dev/null 2>&1
+  git -C "$inst2" checkout -B dev >/dev/null 2>&1
+  # Reset dev back one commit so fast-forward to origin/dev actually exercises fetch+merge
+  git -C "$inst2" fetch --depth=1 origin "$c1" >/dev/null 2>&1 || git -C "$inst2" fetch origin "$c1" >/dev/null 2>&1
+  git -C "$inst2" reset --hard "$c1" >/dev/null 2>&1
+  (
+    set -euo pipefail
+    _BOOTSTRAP_SOURCE_ONLY=1 . "${ROOT}/bootstrap.sh"
+    REPO_URL="file://${up}"
+    REPO_BRANCH="dev"
+    _boot_ff_update "$inst2"
+    [[ "$(git -C "$inst2" rev-parse --abbrev-ref HEAD)" = "dev" ]]
+    [[ -f "${inst2}/README.md" && "$(cat "${inst2}/README.md")" = "dev" ]]
+  ) || rc=1
+
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "bootstrap git branch/commit/chmod/shallow-refspec flows" _test_bootstrap_git_flows
+
+# ─── scripts/check-shell.sh: saferm heredoc extraction & strict checks ───────
+_test_check_shell_saferm_extract() {
+  local tmpd bad_saferm good_saferm rc=0
+  tmpd="$(mktemp -d)"
+  mkdir -p "${tmpd}/lib/init"
+  bad_saferm="${tmpd}/lib/init/saferm.sh"
+  cat > "$bad_saferm" <<'EOF'
+# shellcheck shell=bash
+install_saferm() {
+  cat > /usr/local/bin/saferm <<'SAFEEOF'
+#!/bin/bash
+unused_var="bad"
+echo "hi"
+SAFEEOF
+}
+EOF
+  if bash "${ROOT}/scripts/check-shell.sh" "$bad_saferm" >/dev/null 2>&1; then
+    rc=1
+  fi
+  good_saferm="${tmpd}/lib/init/saferm.sh"
+  cat > "$good_saferm" <<'EOF'
+# shellcheck shell=bash
+install_saferm() {
+  cat > /usr/local/bin/saferm <<'SAFEEOF'
+#!/bin/bash
+echo "clean saferm"
+SAFEEOF
+}
+EOF
+  bash "${ROOT}/scripts/check-shell.sh" "$good_saferm" >/dev/null 2>&1 || rc=1
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "check-shell.sh extracts and lints embedded saferm heredoc" _test_check_shell_saferm_extract
 
 assert_ok "secret eq same" _secret_eq "abc" "abc"
 assert_fail "secret eq diff" _secret_eq "abc" "abd"

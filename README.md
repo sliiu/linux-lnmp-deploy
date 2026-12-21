@@ -16,9 +16,9 @@
 
 ## 快速使用
 
-`init.sh` / `deploy-site.sh` 会按顺序 `source` 仓库内 `**lib/**/*.sh`**（共享逻辑在 `**lib/common.sh**`）。请将入口脚本与同级的 `**lib/**` 目录一并保留（`bootstrap.sh` / `git clone` 即可获得完整 tree）。
+`init.sh` / `deploy-site.sh` 依赖同级的 `**lib/load.sh**`，并按顺序 `source` 仓库内 `**lib/**/*.sh`**（共享逻辑在 `**lib/common.sh**`）。请将入口脚本与同级的 `**lib/**`、`scripts/` 目录一并保留（`bootstrap.sh` / `git clone` 即可获得完整 tree；需要放入 `/usr/local/bin` 时请用 `ln -sf` 软链接，见下文）。
 
-若某台机器上**只有入口脚本**、本地缺少个别 `lib` 文件，默认拒绝远程下载。只有同时设置 `**ALLOW_REMOTE_LIB=1**` 和 `**_LIB_SHA256_FILE**`（sha256 清单）时，才会用 **curl** 或 **wget** 从 `**_LIB_RAW_BASE**` 下载并校验后再继续。
+若本地保留了 `lib/load.sh` 但缺少其余 `lib/**/*.sh` 文件，默认拒绝远程下载。只有同时设置 `**ALLOW_REMOTE_LIB=1**` 和 `**_LIB_SHA256_FILE**`（sha256 清单，兼容 `sha256sum -b` `*` 前缀与 CRLF）时，才会用 **curl** 或 **wget** 从 `**_LIB_RAW_BASE**`（仓库内按 `origin` 自动推导 GitHub / Gitee raw 地址，非 `.git` 环境默认指向 Gitee `REPO_BRANCH`）下载到带相对子目录结构的临时目录并校验后再继续。
 
 可选环境变量（与脚本内默认值一致时可省略）：`**_LIB_RAW_BASE**`、`INSTALL_DIR`、`REPO_URL`、`REPO_BRANCH`。
 
@@ -44,7 +44,7 @@ sha256sum /tmp/lnmp-bootstrap.sh
 sudo BOOTSTRAP_SHA256='<发布的sha256>' REPO_COMMIT='<40位提交SHA>' bash /tmp/lnmp-bootstrap.sh init.sh
 ```
 
-若 `bootstrap.sh` 已在 git 工作树中运行，它会先对该仓库执行快进更新（`fetch` + `merge --ff-only`），再执行本地 `init.sh` / `deploy-site.sh`。工作树有未提交改动、当前分支不是 `REPO_BRANCH`、或无法快进时，更新会失败并退出。若需要由仓库外的 bootstrap 从远程 clone 或更新 `/opt/alibaba-cloud-ecs-deployment`，必须设置 `REPO_COMMIT` 为 40 位提交 SHA，clone 后再 checkout 该提交。站点部署参数原样透传给 `deploy-site.sh`。
+若 `bootstrap.sh` 已在 git 工作树中运行，它会先对该仓库执行快进更新（`fetch` 完整分支 refspec + `merge --ff-only`；若此前处于游离 HEAD 且可快进则自动切回 `REPO_BRANCH` 跟踪分支），再执行本地 `init.sh` / `deploy-site.sh`。工作树有未提交内容改动、当前分支不是 `REPO_BRANCH`、或无法快进时，更新会失败并退出（`bootstrap.sh` / `init.sh` / `deploy-site.sh` / `scripts/*` 的纯权限位变更会自动还原）。若需要由仓库外的 bootstrap 从远程 clone 或更新 `/opt/alibaba-cloud-ecs-deployment`，必须设置 `REPO_COMMIT` 为 40 位提交 SHA（大小写均可）：当该提交即为 `origin/$REPO_BRANCH` 最新提交时会直接落到跟踪分支（后续可直接 `git pull --ff-only`），仅当指定历史旧提交时才使用 `--detach` 固定在该提交。禁止 `curl | bash` 或 `bash <(curl ...)` 管道/进程替换直跑。站点部署参数原样透传给 `deploy-site.sh`。
 
 可通过环境变量覆盖：
 
@@ -134,13 +134,13 @@ source `/etc/lnmp-env.conf`：`CONTAINER_WWW` 由 `init.sh` 写入该文件；�
    - **仅 PM2 网关**（SlimPPT API 等）：选 **「PM2 网关栈」**（Docker + caddy + PM2；postgres/redis 可选，可用第三方）
    - **Laravel 全栈**：选 **「全新安装」** 并勾选 LNMP + 按需 PM2
    - **安装单个组件 → PM2 (Node.js)**：在已有 Docker 与 Web 入口（`lnmp-php` 或 `lnmp-caddy`）的机器上单独补 PM2
-3. **非交互 — PM2 网关最小栈**（无 php/mysql）：
+3. **非交互 — PM2 网关最小栈**（无 php/mysql；支持 `--flag=value` 与 `--flag value`）：
   ```bash
-  sudo ./init.sh install docker --docker-mirrors=https://docker.m.daocloud.io
-  sudo ./init.sh install devops
-  sudo ./init.sh install caddy --acme-email=you@example.com
-  sudo ./init.sh install pm2 --node-version=20
-  # 本机需要时再装：install postgres / install redis
+  sudo ./init.sh install docker --docker-mirrors=https://docker.m.daocloud.io --yes
+  sudo ./init.sh install devops --devops-pwd='你的devops密码' --yes
+  sudo ./init.sh install caddy --acme-email=you@example.com --yes
+  sudo ./init.sh install pm2 --node-version=20 --yes
+  # 本机需要时再装：install postgres --postgres-pwd='...' / install redis --redis-password='...'
   ```
 4. **查看状态**：
   ```bash
@@ -148,27 +148,29 @@ source `/etc/lnmp-env.conf`：`CONTAINER_WWW` 由 `init.sh` 写入该文件；�
   ```
 5. **非交互安装示例**（Laravel 全栈等，需自行保证参数完整）：
   ```bash
-   sudo ./init.sh install docker --docker-mirrors=https://docker.m.daocloud.io
-   sudo ./init.sh install lnmp --php-version=8.3 --mysql-pwd='你的root密码' --acme-email=you@example.com
-   sudo ./init.sh install ssh --ssh-port=22 --root-login=key
-   sudo ./init.sh install pm2 --node-version=22   # Node.js 站点：fnm + pm2（依赖 devops 用户）
-   sudo ./init.sh install saferm   # 可选：安装安全删除到 /usr/local/bin/saferm
+   sudo ./init.sh install docker --docker-mirrors=https://docker.m.daocloud.io --yes
+   sudo ./init.sh install devops --devops-pwd='你的devops密码' --yes
+   sudo ./init.sh install lnmp --php-version=8.3 --mysql-pwd='你的root密码' --redis-password='你的redis密码' --acme-email=you@example.com --yes
+   sudo ./init.sh install ssh --ssh-port=22 --root-login=key --yes
+   sudo ./init.sh install pm2 --node-version=22 --yes   # Node.js 站点：fnm + pm2（依赖 devops 用户）
+   sudo ./init.sh install saferm --yes   # 可选：安装安全删除到 /usr/local/bin/saferm
   ```
-6. **更新 LNMP 容器镜像**（按 `/etc/lnmp-env.conf` 中的镜像名拉取并重建；`update` 会重写
-  `docker-compose.yml` 后执行 `pull` + `up --force-recreate`）：
+6. **更新 LNMP / Java 容器镜像**（按 `/etc/lnmp-env.conf` 中的镜像名拉取并重建；`update lnmp` 会重写
+  `docker-compose.yml` 后执行 `pull` + `up --force-recreate`，`update java` 重新拉取 Java 构建/运行镜像）：
   ```bash
   sudo ./init.sh update lnmp
+  sudo ./init.sh update java
   ```
 
 ### LNMP 版本与镜像（init.sh）
 
-- **交互向导**：全新安装 / PM2 网关 / 「LNMP 全部」**不问**镜像、Alpine 源、PHP 版本/扩展、GitHub 代理、Docker 源、devops 用户名、Node 版本（沿用 `/etc/lnmp-env.conf`：PHP **8.3**、Node **22**、Alpine **阿里云**、未配置时代理 **ghfast.top**、镜像源 **DaoCloud + 阿里云**）。只问 MySQL/Postgres 密码与 ACME 邮箱。改镜像/版本请用 **「更新配置」**。安装**单个**容器时仍可选预设或自定义 `镜像:TAG`。
+- **交互向导**：全新安装 / PM2 网关 / 「LNMP 全部」会按所选模块依次确认 devops 账户与 SSH 公钥、GitHub 代理、Docker 镜像源、LNMP 组件与镜像预设（PHP 默认 **8.3**、Node 默认 **22**、PHP 系统源默认阿里云内网 `mirrors.cloud.aliyuncs.com` 且不可达时自动回退公网 `mirrors.aliyun.com`；直接按回车即可采用默认值），以及已勾选数据库/Redis 的密码与 ACME 邮箱。若需完全跳过问询按既有 `/etc/lnmp-env.conf` 重装，请选 **「一键重装 LNMP」**；单独调整某项配置请用 **「更新配置」**。
 - **全新安装回车默认**：模块 **Docker + FrankenPHP 栈**；LNMP 组件 **php**（含 Caddy；mysql/postgres/redis/acme 回车不装）。
-- **非交互**：除 `**--php-version=`**、`**--php-ext=**` 外，还可指定
+- **非交互**：支持 `--yes`（非交互跳过确认，缺必填项直接报错）、`**--devops-pwd=**`、`**--php-version=`**、`**--php-ext=**`，以及
 `**--caddy-image=**`、`**--mysql-image=**`、`**--postgres-image=**`、`**--redis-image=**`、`**--acme-image=**`、
-`**--phpmyadmin-image=**`、`**--phpmyadmin-bind=**`、`**--phpmyadmin-port=**`、`**--redis-pwd=**`，以及 Java 的
+`**--phpmyadmin-image=**`、`**--phpmyadmin-bind=**`、`**--phpmyadmin-port=**`、`**--redis-pwd=**`（或等价别名 `**--redis-password=**`），以及 Java 的
 `**--java-image=**`、`**--java-jdk-image=**`、`**--maven-image=**`、`**--gradle-image=**`（镜像值须为
-Docker Hub 等可拉取的镜像引用，与 `docker-compose` 中 `image:` 一致）。`**--nginx-image=**` 是兼容别名，写入 `CADDY_IMAGE`。
+Docker Hub 等可拉取的镜像引用，与 `docker-compose` 中 `image:` 一致）。`**--nginx-image=**` 是兼容别名，写入 `CADDY_IMAGE`。所有参数均支持 `--flag=value` 或 `--flag value` 空格传参。
 - **组件安装**：`install php`（FrankenPHP）、`install caddy`（无 PHP 时的 Web 入口）、`install postgres`、`install phpmyadmin`、`install node`。
 - `**sudo ./init.sh status**`：在 LNMP 区域会按已启用服务打印当前配置的镜像与 PHP 版本。
 - **菜单「更新配置」**：含 **LNMP 组件镜像**；若本机已有 `docker-compose.yml`，改完后会执行与
@@ -191,7 +193,7 @@ sudo ./init.sh uninstall pm2
 
 - **前提**：`install pm2` 若 `devops` 用户不存在会先创建；全新安装 / PM2 网关勾选 **PM2** 时用 Node **22**（改版本走「更新配置」）。
 - **配置写入**：`NODE_VERSION`、`FNM_NODE_DIST_MIRROR`、`NPM_REGISTRY` 会写入 `/etc/lnmp-env.conf`；`devops` 的 `~/.bashrc` 写入 fnm env 块（login shell 经 `~/.bash_profile` 加载）。
-- **镜像**：Node 二进制默认从 `FNM_NODE_DIST_MIRROR` 拉取；npm 走 `NPM_REGISTRY`（空 = 官方，安装时 `npm config set/delete` 写入 devops `~/.npmrc`）。出厂默认在 `init.sh` 顶部的 `FNM_NODE_DIST_MIRROR_DEFAULT` / `NPM_REGISTRY_DEFAULT`（国内均为 npmmirror）；CLI `--node-mirror` / `--npm-registry`（`-` 或空 = 官方）与交互「更新配置」可覆盖。
+- **镜像**：Node 二进制默认从 `FNM_NODE_DIST_MIRROR` 拉取；npm 走 `NPM_REGISTRY`（空 = 官方，安装时 `npm config set/delete` 写入 devops `~/.npmrc`）。出厂默认在 `init.sh` 顶部的 `FNM_NODE_DIST_MIRROR_DEFAULT` / `NPM_REGISTRY_DEFAULT`（国内均为 npmmirror）；CLI `--node-mirror=`（传 `-` 或留空重置回官方 Node 源）与 `--npm-registry=`（`-` 或空 = 官方 `registry.npmjs.org`）可覆盖，交互「更新配置」也可修改 Node.js 版本与 `npm registry`。
 - **状态**：`sudo ./init.sh status` 显示 Node / pm2 版本、Node 镜像源、npm registry；交互菜单 **「查看状态」** 同理。
 - **GitHub**：下载 fnm 可走 `**--gh-proxy=**`（与 zsh / lnmp 相同）。
 
@@ -325,8 +327,7 @@ sudo ./init.sh account resync-allow  # 按 lnmp-env 重建 AllowUsers（覆盖�
 - 修改 **SSH 端口** 前确认防火墙/安全组已放行新端口，避免锁死。
 - **install ssh** 会关闭密码登录、启用密钥；务必先保证 **AllowUsers** 中用户能密钥登录（列表来自当前 `DEVOPS_USER` / `WHEEL_USER` / 等保配置，见上节）。
 - **等保**流程会创建三权账户并可选择将普通用户设为 `DEVOPS_USER`。
-- `deploy-site.sh` 需存在于 `**/usr/local/bin/deploy-site.sh`** 且 devops 的 sudoers 才生效
-（脚本里写的是该路径）。
+- `/etc/sudoers.d/devops-deploy` 仅对 `%lnmp-deploy` 运维组授予 `NOPASSWD: /usr/local/bin/deploy-site.sh`（`DEVOPS_USER` 不在该组内）；推荐通过 `ln -sf` 将仓库脚本软链接到 `/usr/local/bin/deploy-site.sh`（见下文「安装到系统路径」）。
 
 ---
 
@@ -373,7 +374,7 @@ sudo ./init.sh account resync-allow  # 按 lnmp-env 重建 AllowUsers（覆盖�
 
 #### SSL：`--dns` 与主流 DNS
 
-- `**webroot**`：HTTP-01，由 **Caddy 自动 HTTPS** 完成，需域名指向本机且本机 80 可达；无额外密钥参数（默认）。不走 `lnmp-acme`。
+- `**webroot**`：HTTP-01，由 **Caddy 自动 HTTPS** 完成，需域名指向本机且本机 80 可达；无额外密钥参数（默认）。不走 `lnmp-acme`。在阿里云 VPC（网卡仅绑私网 IP、通过 EIP/NAT 映射）或接入 CDN/SLB 场景下，解析 IP 不在本机网卡时仅告警并继续交由 Caddy 签发校验，也可显式加 `**--skip-dns-check**` 跳过 DNS 解析预检。
 - **DNS-01**（下面的 `dns_*`）：由 `lnmp-acme` / acme.sh 签发，不要求域名解析到本机。acme.sh 用 API 写入 `_acme-challenge.<域名>` TXT；没有 A 记录也可以签发，A 记录可以之后再加。
 - `**dns_cf**`（Cloudflare）：`--cf-token` → `CF_Token`。Token 传给 `acme.sh --dns dns_cf`，由 Cloudflare API 创建挑战 TXT。
 - `**dns_ali**`（阿里云解析）：`--ali-key` / `--ali-secret` → `Ali_Key` / `Ali_Secret`。
@@ -389,12 +390,11 @@ sudo ./init.sh account resync-allow  # 按 lnmp-env 重建 AllowUsers（覆盖�
 
 ### 安装到系统路径（与 init 中 sudoers 一致）
 
-脚本以自身所在目录查找 `**lib/**` 和 `**scripts/**`；复制到 `**/usr/local/bin**` 时须**同时复制同级的 `lib` 与 `scripts` 目录**。默认拒绝远程下载缺失的 lib；只有同时设置 `ALLOW_REMOTE_LIB=1`、`_LIB_SHA256_FILE` 和 `_LIB_RAW_BASE` 才会在线拉取并校验。
+`init.sh` 与 `deploy-site.sh` 会自动通过 `readlink -f` 解析软链接真实目录来加载同级的 `**lib/**` 与 `**scripts/**`。推荐使用 `**ln -sf**` 软链接到 `**/usr/local/bin**`，这样后续在 `/opt/alibaba-cloud-ecs-deployment` 执行 `git pull` 或 `bootstrap.sh` 升级时会自动同步生效，无需重复拷贝：
 
 ```bash
-sudo cp deploy-site.sh /usr/local/bin/deploy-site.sh
-sudo cp -r lib scripts /usr/local/bin/
-sudo chmod +x /usr/local/bin/deploy-site.sh /usr/local/bin/scripts/lnmp-docker /usr/local/bin/scripts/lnmp-horizon
+sudo ln -sf /opt/alibaba-cloud-ecs-deployment/deploy-site.sh /usr/local/bin/deploy-site.sh
+sudo ln -sf /opt/alibaba-cloud-ecs-deployment/init.sh /usr/local/bin/init.sh
 ```
 
 ### 子命令
@@ -405,7 +405,7 @@ sudo chmod +x /usr/local/bin/deploy-site.sh /usr/local/bin/scripts/lnmp-docker /
 **optimize**、有 Horizon 配置则重启；前端：检查静态目录、**Caddy reload**；**pm2**：依赖安装、build、**pm2 reload** 并刷新 Caddy 反代；**spring**：按构建标记在容器里重新打包、重建应用容器并刷新 Caddy。自动化可加 `**--run-migrate=y|n`**（及同类 y/n）避免交互。`**--webhook`** / `**--webhook-only**` 可写/只写 webhook 配置（交互 **update 不再追问**是否启用 webhook）。
 - `**webhook**`：`enable` / `disable` / `setup` / `list` 等。`setup` 已有 `listener.env` 时第一项为 **保持当前**（仍可改异常通知 URL）；首次默认 **Caddy 反代**，路径 `/hooks`，bind 时默认 **127.0.0.1:9080**，需要外网直连时再显式设为 `0.0.0.0`。Release 未指定附件名则取第一个 asset。
 - `**rollback**`：回退到 webhook 部署前快照；确认默认 **N**。
-- `**remove**`：删除 Caddy 站点配置、SSL 目录、**.sse-prefixes**、crontab/Horizon、**PM2 进程**与 `**.pm2-port**`、**Spring 容器**与 `**.spring-***`、站点数据库、Webhook 历史、部署日志与备份，以及可选删除代码目录。不删 Java 镜像。
+- `**remove**`：删除 Caddy 站点配置、SSL 目录、**.sse-prefixes**、crontab/Horizon、**PM2 进程**与 `**.pm2-port**`、**Spring 容器**与 `**.spring-***`、Webhook 历史、部署日志与备份。交互模式下数据库与代码目录默认选 **N（保留）**；非交互 `**--yes**` 同样**默认保留数据库与代码目录**，仅在显式传入 `**--drop-db**`（删库前会检查其他站点 `.env` 是否共享该库）或 `**--purge-code**` 时才删除。不删 Java 镜像。
 - `**list`**：列出 `caddy/sites` 下站点及类型、SSL、Cron、部署状态等；PM2 显示宿主机端口，Spring 显示容器内端口和容器是否在跑。
 - `**status**`：`**--domain=<域名>**` 检查该站证书、容器、**PM2 进程**或 **Spring 容器**、日志等；`**--all**` 遍历 `caddy/sites` 全部站点（概要）。
 - `**ssl**`：对已有站点重新签发/续期证书。
@@ -414,7 +414,7 @@ sudo chmod +x /usr/local/bin/deploy-site.sh /usr/local/bin/scripts/lnmp-docker /
 ### 交互约定（deploy-site.sh）
 
 - 选单：**回车 = 第 1 项（推荐）**；非法输入重问。
-- **add**：只问决策项（域名、类型、仓库、数据库名/密码/动作、队列、SSL）。Laravel 默认启用数据库。**不问** Git 分支（用仓库默认）、`DB_HOST`（按 mysql/postgres 容器名）、`APP_NAME`、自定义 ENV、前端子目录、PM2 端口/命令。本机 `lnmp-redis` 已启用密码时，Laravel 会使用 `/etc/lnmp-secrets.conf` 里的 `REDIS_PASSWORD`。SSL 先问是否用 `ACME_SSL_DNS_DEFAULT`（默认 webroot）。
+- **add**：按站点类型依次询问域名、类型、代码来源（Git 仓库与分支，回车=默认分支；frontend/pm2 可选 Webhook Release）及类型专属项：Laravel（存在多 PHP 容器时选版本、数据库开关/库名/密码/建库迁移动作、无本机 Redis 时可选第三方、队列/定时任务、`APP_NAME`；`DB_HOST` 按 mysql/postgres 容器自动设置，本机 `lnmp-redis` 已启用密码时自动读取 `REDIS_PASSWORD`）、frontend（子目录，支持 `apps/web/dist` 等多级相对目录，回车=存在 `dist/` 用 `dist` 否则站点根）、pm2（端口与启动命令回车=自动分配/检测，以及是否 build）、spring（容器内端口、jar 路径、是否构建、`SPRING_PROFILES_ACTIVE`），最后选择 SSL 模式（先问是否沿用 `ACME_SSL_DNS_DEFAULT`，默认 webroot）。传入 `--yes` 时跳过交互确认。
 - **update**：Laravel 默认执行 migrate（`--run-migrate=n` 跳过）。
 - **frontend / pm2**：回车默认 **Git clone**；第二项才是 Webhook Release（不 clone）。
 - 站点类型含 **proxy**（仅反代，须填上游）。
@@ -453,6 +453,8 @@ sudo /usr/local/bin/deploy-site.sh status --domain=api.example.com
 sudo /usr/local/bin/deploy-site.sh ssl --domain=api.example.com --force-ssl
 
 sudo /usr/local/bin/deploy-site.sh remove --domain=api.example.com --yes
+# 同时删除站点数据库与代码目录时显式加上 --drop-db / --purge-code：
+# sudo /usr/local/bin/deploy-site.sh remove --domain=api.example.com --yes --drop-db --purge-code
 ```
 
 前端站点示例：
@@ -531,13 +533,13 @@ Spring 容器和 Caddy、MySQL、Postgres、Redis 在同一个 Docker 网络上�
 `**--need-db**`（默认 y）、`**--db-name**`、`**--db-password**`、
 `**--create-db**`、`**--run-migrate**`、`**--run-seed**`（默认 y）、`**--add-crontab**`、
 `**--need-horizon**`（默认 y）
-- `**--frontend-root**`：相对站点目录；留空则按是否存在 `**dist/**` 自动选择（见上文）
+- `**--frontend-root**`：相对站点目录（支持 `dist`、`apps/web/dist` 等多级子目录，禁止 `..` 与 `.git`）；留空则按是否存在 `**dist/**` 自动选择（见上文）
 - `**--proxy-pass**`：`--type=proxy` 的上游 URL
 - `**webhook**`：`**--webhook=release|tag**`、`**--webhook-only**`、`**--webhook-proxy-domain**`、`**--webhook-notify-url**` 等（见 `--help`）
 - `**rollback**`：`**--rollback-to**` / `**--rollback-index**`
 - 自定义环境：`**--env=KEY=VALUE**`（可多次）
-- SSL：`**--dns**`（见上文 DNS 列表）、各云密钥、`**--force-ssl**`、`**--ssl-staging**`
-- `**remove**`：`**--yes**` 跳过部分确认
+- SSL：`**--dns**`（见上文 DNS 列表）、各云密钥、`**--force-ssl**`、`**--ssl-staging**`、`**--skip-dns-check**`
+- `**remove**`：`**--yes**` 跳过确认（默认保留数据库与代码目录）、`**--drop-db**` 删除站点数据库、`**--purge-code**` 删除站点代码目录
 
 完整列表见：`sudo /usr/local/bin/deploy-site.sh --help`（未安装到该路径时改为
 `sudo ./deploy-site.sh --help`）
@@ -567,8 +569,7 @@ Spring 容器和 Caddy、MySQL、Postgres、Redis 在同一个 Docker 网络上�
 2. `cd /opt/alibaba-cloud-ecs-deployment && sudo bash init.sh`（若已是 root 可省略 `sudo`），完成
   Docker、LNMP、devops、SSH、防火墙、ACME 邮箱等；**Node.js 站点**另勾选或执行 `install pm2`；**Spring 站点**另执行 `install java`。
 3. 若使用 Git：为 devops 配置 SSH 公钥，保证能 clone/pull 私有仓库。
-4. `sudo bash deploy-site.sh add`（或带全参数）添加站点（Laravel / frontend / **pm2** / **spring** / **proxy**）；浏览器访问 `https://域名` 验证。
-  `**deploy-site.sh` 移到其它目录执行时须有同级 `**lib/**`（或与「安装到系统路径」一节相同做法）；否则依赖 curl/wget 从 `**_LIB_RAW_BASE**` 拉取缺失文件。
+4. `sudo bash deploy-site.sh add`（或通过 `sudo ln -sf /opt/alibaba-cloud-ecs-deployment/deploy-site.sh /usr/local/bin/deploy-site.sh` 软链接后调用）添加站点（Laravel / frontend / **pm2** / **spring** / **proxy**）；浏览器访问 `https://域名` 验证。
 
 ---
 

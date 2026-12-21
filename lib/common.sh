@@ -17,7 +17,7 @@ _deploy_log_safe_slug() {
 
 _redact_cli_secret_flag() {
   case "$1" in
-    --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--db-pwd|--db-password|--webhook-secret|--github-token|--gitee-token|--ssl-dns-token|--cf-token|--ali-key|--ali-secret|--aws-secret-key|--tencent-secret-key|--gd-secret|--dp-key|--webhook-github-token|--webhook-gitee-token|--aws-access-key|--tencent-secret-id|--gd-key|--env)
+    --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--db-pwd|--db-password|--webhook-secret|--webhook-notify-url|--github-token|--gitee-token|--ssl-dns-token|--cf-token|--ali-key|--ali-secret|--aws-secret-key|--tencent-secret-key|--gd-secret|--dp-key|--webhook-github-token|--webhook-gitee-token|--aws-access-key|--tencent-secret-id|--gd-key|--env)
       return 0
       ;;
   esac
@@ -25,11 +25,17 @@ _redact_cli_secret_flag() {
 }
 
 _redact_cli_argv() {
-  local out="" tok key skip_next=0 env_kv env_key
+  local out="" tok key skip_next=0 skip_env=0 env_kv env_key
   for tok in "$@"; do
     if [[ "$skip_next" -eq 1 ]]; then
-      out+="*** "
+      if [[ "$skip_env" -eq 1 && "$tok" == *=* ]]; then
+        env_key="${tok%%=*}"
+        out+="${env_key}=*** "
+      else
+        out+="*** "
+      fi
       skip_next=0
+      skip_env=0
       continue
     fi
     case "$tok" in
@@ -38,8 +44,12 @@ _redact_cli_argv() {
         if _redact_cli_secret_flag "$key"; then
           if [[ "$key" = "--env" ]]; then
             env_kv="${tok#--env=}"
-            env_key="${env_kv%%=*}"
-            out+="--env=${env_key}=*** "
+            if [[ "$env_kv" == *=* ]]; then
+              env_key="${env_kv%%=*}"
+              out+="--env=${env_key}=*** "
+            else
+              out+="--env=*** "
+            fi
           else
             out+="${key}=*** "
           fi
@@ -50,6 +60,7 @@ _redact_cli_argv() {
     if _redact_cli_secret_flag "$tok"; then
       out+="${tok} "
       skip_next=1
+      [[ "$tok" = "--env" ]] && skip_env=1 || skip_env=0
       continue
     fi
     out+="${tok} "
@@ -59,32 +70,89 @@ _redact_cli_argv() {
 
 _redact_cli_args() {
   local raw="${1:-}"
-  raw="$(printf '%s' "$raw" | sed -E \
-    -e 's/(--(mysql-pwd|postgres-pwd|redis-pwd|redis-password|db-pwd|db-password|webhook-secret|github-token|gitee-token|ssl-dns-token|cf-token|ali-key|ali-secret|aws-secret-key|tencent-secret-key|gd-secret|dp-key|webhook-github-token|webhook-gitee-token|aws-access-key|tencent-secret-id|gd-key)=)[^[:space:]]+/\1***/g' \
-    -e 's/(--(mysql-pwd|postgres-pwd|redis-pwd|redis-password|db-pwd|db-password|webhook-secret|github-token|gitee-token|ssl-dns-token|cf-token|ali-key|ali-secret|aws-secret-key|tencent-secret-key|gd-secret|dp-key|webhook-github-token|webhook-gitee-token|aws-access-key|tencent-secret-id|gd-key|env))[[:space:]]+[^[:space:]]+/\1 ***/g' \
-    -e 's/(--env=[A-Za-z_][A-Za-z0-9_]*=)[^[:space:]]+/\1***/g')"
-  printf '%s' "$raw"
+  [[ -n "$raw" ]] || return 0
+  local -a words=()
+  read -r -a words <<< "$raw"
+  local out="" tok key env_kv env_key need_val=0 need_env=0 swallow_cont=0
+  for tok in "${words[@]}"; do
+    if [[ "$need_val" -eq 1 ]]; then
+      if [[ "$need_env" -eq 1 && "$tok" == *=* ]]; then
+        env_key="${tok%%=*}"
+        out+="${env_key}=*** "
+      else
+        out+="*** "
+      fi
+      need_val=0
+      need_env=0
+      swallow_cont=1
+      continue
+    fi
+    if [[ "$swallow_cont" -eq 1 ]]; then
+      case "$tok" in
+        -*|add|update|remove|list|status|ssl|webhook|rollback|install|uninstall|account)
+          swallow_cont=0
+          ;;
+        *)
+          continue
+          ;;
+      esac
+    fi
+    case "$tok" in
+      --*=*)
+        key="${tok%%=*}"
+        if _redact_cli_secret_flag "$key"; then
+          if [[ "$key" = "--env" ]]; then
+            env_kv="${tok#--env=}"
+            if [[ "$env_kv" == *=* ]]; then
+              env_key="${env_kv%%=*}"
+              out+="--env=${env_key}=*** "
+            else
+              out+="--env=*** "
+            fi
+          else
+            out+="${key}=*** "
+          fi
+          swallow_cont=1
+          continue
+        fi
+        ;;
+    esac
+    if _redact_cli_secret_flag "$tok"; then
+      out+="${tok} "
+      need_val=1
+      [[ "$tok" = "--env" ]] && need_env=1 || need_env=0
+      continue
+    fi
+    out+="${tok} "
+  done
+  printf '%s' "${out% }"
 }
 
 _validate_domain() {
   local d="${1:-}"
-  [[ -n "$d" ]] || return 1
-  [[ "$d" != *"/"* && "$d" != *".."* && "$d" != *" "* ]] || return 1
-  [[ "$d" =~ ^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] && return 0
-  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] && return 0
-  return 1
+  [[ -n "$d" && ${#d} -le 253 ]] || return 1
+  [[ "$d" != *"/"* && "$d" != *".."* && "$d" != *" "* && "$d" != *"*"* ]] || return 1
+  [[ "$d" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+([A-Za-z]{2,63}|[Xx][Nn]--[A-Za-z0-9-]{1,58}[A-Za-z0-9])$ ]]
 }
 
 require_domain() {
   local d="${1:-}"
-  _validate_domain "$d" || die "无效域名: ${d}（仅允许主机名，禁止路径与 ..）"
+  _validate_domain "$d" || die "无效域名: ${d}（仅允许标准多级域名，禁止通配符 *、单标签名、路径与 ..）"
 }
 
 _validate_rel_subdir() {
-  local s="${1:-}"
+  local s="${1:-}" seg
   [[ -z "$s" ]] && return 0
-  [[ "$s" != /* && "$s" != *".."* && "$s" != *"/"*"/"* ]] || return 1
+  [[ "$s" != /* && "$s" != *"//"* ]] || return 1
+  s="${s%/}"
+  [[ -n "$s" ]] || return 1
   [[ "$s" =~ ^[A-Za-z0-9._/-]+$ ]] || return 1
+  local IFS='/'
+  local -a parts=()
+  read -r -a parts <<< "$s"
+  for seg in "${parts[@]}"; do
+    [[ -n "$seg" && "$seg" != "." && "$seg" != ".." && "$seg" != ".git" ]] || return 1
+  done
   return 0
 }
 
@@ -137,18 +205,109 @@ _shell_quote() {
   printf '%q' "$1"
 }
 
+_shell_unquote_bash() {
+  local s="${1:-}" out="" mode="none" len i ch nxt
+  s="${s%$'\r'}"
+  len=${#s}
+  for ((i = 0; i < len; i++)); do
+    ch="${s:i:1}"
+    case "$mode" in
+      none)
+        if [[ "$ch" = '$' && $((i + 1)) -lt $len && "${s:i+1:1}" = "'" ]]; then
+          mode="ansic"
+          i=$((i + 1))
+        elif [[ "$ch" = "'" ]]; then
+          mode="sq"
+        elif [[ "$ch" = '"' ]]; then
+          mode="dq"
+        elif [[ "$ch" = '\' ]]; then
+          if ((i + 1 < len)); then
+            i=$((i + 1))
+            out+="${s:i:1}"
+          fi
+        else
+          out+="$ch"
+        fi
+        ;;
+      sq)
+        if [[ "$ch" = "'" ]]; then
+          mode="none"
+        else
+          out+="$ch"
+        fi
+        ;;
+      dq)
+        if [[ "$ch" = '"' ]]; then
+          mode="none"
+        elif [[ "$ch" = '\' && $((i + 1)) -lt $len ]]; then
+          nxt="${s:i+1:1}"
+          case "$nxt" in
+            '"'|'\'|'$'|'`')
+              out+="$nxt"
+              i=$((i + 1))
+              ;;
+            *)
+              out+="$ch"
+              ;;
+          esac
+        else
+          out+="$ch"
+        fi
+        ;;
+      ansic)
+        if [[ "$ch" = "'" ]]; then
+          mode="none"
+        elif [[ "$ch" = '\' && $((i + 1)) -lt $len ]]; then
+          i=$((i + 1))
+          nxt="${s:i:1}"
+          case "$nxt" in
+            n) out+=$'\n' ;;
+            r) out+=$'\r' ;;
+            t) out+=$'\t' ;;
+            '\') out+='\' ;;
+            "'") out+="'" ;;
+            '"') out+='"' ;;
+            *) out+="$nxt" ;;
+          esac
+        else
+          out+="$ch"
+        fi
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+_shell_unquote_value() {
+  local raw="${1:-}"
+  raw="${raw%$'\r'}"
+  [[ -n "$raw" ]] || return 0
+  if [[ "$raw" == "$'"*"'" ]] || ! command -v python3 >/dev/null 2>&1; then
+    _shell_unquote_bash "$raw"
+    return 0
+  fi
+  python3 -c 'import shlex, sys
+s = sys.argv[1]
+try:
+    xs = shlex.split(s, posix=True)
+    print(xs[0] if xs else "", end="")
+except ValueError:
+    sys.exit(1)
+' "$raw" 2>/dev/null || _shell_unquote_bash "$raw"
+}
+
 _conf_get() {
-  local file="$1" key="$2" line
-  [[ -f "$file" ]] || return 1
-  line="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -1 || true)"
+  local file="$1" key="$2" line="" cur
+  [[ -f "$file" && -r "$file" ]] || return 1
+  while IFS= read -r cur || [[ -n "$cur" ]]; do
+    cur="${cur%$'\r'}"
+    if [[ "$cur" == "${key}="* ]]; then
+      line="$cur"
+    fi
+  done < "$file"
   [[ -n "$line" ]] || return 1
   local raw="${line#*=}"
-  if declare -F _webhook_unquote_env_value >/dev/null 2>&1; then
-    raw="$(_webhook_unquote_env_value "$raw")"
-  elif [[ "$raw" == \'*\' || "$raw" == \"*\" ]]; then
-    raw="${raw:1:${#raw}-2}"
-  fi
-  printf '%s' "$raw"
+  _shell_unquote_value "$raw"
 }
 
 _secret_eq() {
@@ -170,7 +329,19 @@ sys.exit(0 if hmac.compare_digest(left, right) else 1)'
 }
 
 _redact_log_text() {
-  sed -E 's/((password|passwd|pwd|secret|token|authorization)[=:][[:space:]]*)[^[:space:]]+/\1***/Ig'
+  sed -E \
+    -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][=:][[:space:]]*(([Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc]|[Tt][Oo][Kk][Ee][Nn]|[Dd][Ii][Gg][Ee][Ss][Tt])[[:space:]]+)?)[^[:space:]"'\'']+/\1***/g' \
+    -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Pp][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn])[=:][[:space:]]*)[^[:space:]&"'\'']+/\1***/g' \
+    -e 's/((webhook\/send\?key|robot\/send\?access_token)=)[^[:space:]&"'\'']+/\1***/g'
+}
+
+_lib_extract_trap_cmd() {
+  local spec="${1:-}"
+  [[ -n "$spec" ]] || return 0
+  spec="${spec#trap -- }"
+  spec="${spec% EXIT}"
+  spec="${spec% SIGEXIT}"
+  _shell_unquote_bash "$spec"
 }
 
 _lib_cleanup_register() {
@@ -183,7 +354,7 @@ _lib_cleanup_register() {
 }
 
 _lib_cleanup_run() {
-  local rc
+  local rc prev_cmd
   rc=$?
   if [[ $rc -ne 0 && "${_CMD_UPDATE_RESTORE:-0}" = "1" ]] && declare -F _cmd_update_restore_backup >/dev/null 2>&1; then
     _cmd_update_restore_backup || warn "更新失败后恢复站点备份失败"
@@ -204,24 +375,40 @@ _lib_cleanup_run() {
     _webhook_release_delivery_lock
   fi
   if [[ -n "${_LIB_EXIT_PREV:-}" ]]; then
-    eval "${_LIB_EXIT_PREV#trap -- }" 2>/dev/null || true
+    prev_cmd="$(_lib_extract_trap_cmd "${_LIB_EXIT_PREV}")"
+    if [[ -n "$prev_cmd" && "$prev_cmd" != "_lib_cleanup_run" ]]; then
+      eval "$prev_cmd" 2>/dev/null || true
+    fi
   fi
+  return "$rc"
 }
 
-# 日志：${DATA_DIR}/logs/<域名>/YYYY-MM-DD.log；无域名时用 _global/YYYY-MM-DD.log
+# 日志：优先 ${DATA_DIR}/logs/<域名>/YYYY-MM-DD.log；非 root 无写权限时回退 ${DATA_DIR}/webhook/logs，再回退 /tmp
 deploy_log_init() {
-  local domain="${1:-}" slug base="${DATA_DIR:-/data/docker-lnmp}/logs" day
+  local domain="${1:-}" slug sub day cand sub_dir candidate_file picked="" tmp_fallback
+  local data_root="${DATA_DIR:-/data/docker-lnmp}"
+  tmp_fallback="/tmp/lnmp-deploy-logs-$(id -u)"
   day="$(date '+%Y-%m-%d')"
   if [[ -n "$domain" ]]; then
     slug="$(_deploy_log_safe_slug "$domain")"
-    mkdir -p "${base}/${slug}"
-    LOG_FILE="${base}/${slug}/${day}.log"
+    sub="$slug"
     _deploy_log_bound_domain="$domain"
   else
-    mkdir -p "${base}/_global"
-    LOG_FILE="${base}/_global/${day}.log"
+    sub="_global"
     _deploy_log_bound_domain=""
   fi
+  for cand in "${data_root}/logs" "${data_root}/webhook/logs" "$tmp_fallback"; do
+    sub_dir="${cand}/${sub}"
+    candidate_file="${sub_dir}/${day}.log"
+    if [[ "$cand" = "$tmp_fallback" ]]; then
+      ( umask 077; mkdir -p "$cand" ) 2>/dev/null || true
+    fi
+    if mkdir -p "$sub_dir" 2>/dev/null && { : >> "$candidate_file"; } 2>/dev/null; then
+      picked="$candidate_file"
+      break
+    fi
+  done
+  LOG_FILE="$picked"
   export LOG_FILE
 }
 
@@ -236,14 +423,24 @@ deploy_log_bind_domain() {
 deploy_log_session_start() {
   local cmd="${1:-deploy-site}" args="${2:-}"
   args="$(_redact_cli_args "$args")"
-  info "===== $(date '+%Y-%m-%d %H:%M:%S') START ${cmd} ${args} pid=$$ log=${LOG_FILE} ====="
-  [[ -n "${LOG_FILE:-}" ]] && chmod 600 "$LOG_FILE" 2>/dev/null || true
+  info "===== $(date '+%Y-%m-%d %H:%M:%S') START ${cmd} ${args} pid=$$ log=${LOG_FILE:-} ====="
+  if [[ -n "${LOG_FILE:-}" ]]; then
+    { chmod 600 "$LOG_FILE"; } 2>/dev/null || true
+  fi
+}
+
+_deploy_log_append() {
+  local text="$1" dir
+  [[ "${DEPLOY_LOG_TEE:-0}" = "1" && -n "${LOG_FILE:-}" ]] || return 0
+  dir="$(dirname "$LOG_FILE")"
+  {
+    [[ -d "$dir" ]] || mkdir -p "$dir"
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$text" >> "$LOG_FILE"
+  } 2>/dev/null || true
 }
 
 _deploy_log_out() {
-  if [[ "${DEPLOY_LOG_TEE:-0}" = "1" && -n "${LOG_FILE:-}" ]]; then
-    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
-  fi
+  _deploy_log_append "$1"
   printf '%s\n' "$1"
 }
 
@@ -291,9 +488,7 @@ ops_notify_exception() {
 }
 
 die() {
-  if [[ "${DEPLOY_LOG_TEE:-0}" = "1" && -n "${LOG_FILE:-}" ]]; then
-    printf '[%s] ✗ %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
-  fi
+  _deploy_log_append "✗ $*"
   printf '✗ %s\n' "$*" >&2
   if [[ "${_ops_notified:-0}" != "1" ]] && ! interactive_tty_ok; then
     ops_notify_exception "部署异常" "$*"
@@ -306,6 +501,7 @@ warn() { _deploy_log_out "  ! $*"; }
 hr()   { _deploy_log_out "══════════════════════════════════════════════"; }
 
 interactive_tty_ok() {
+  [[ "${LNMP_FORCE_NO_TTY:-0}" != "1" ]] || return 1
   [[ -e /dev/tty ]] && { : >/dev/tty; } 2>/dev/null
 }
 
@@ -333,7 +529,8 @@ confirm() {
     read -r ans </dev/tty 2>/dev/null || ans=""
     printf '\n' >/dev/tty
   else
-    read -rp "  ${msg} ${prompt_str}: " ans || ans=""
+    printf '  %s %s: ' "${msg}" "${prompt_str}"
+    read -r ans || die "非交互环境读取确认输入遇到 EOF: ${msg}"
   fi
   ans=${ans:-$default}
   [[ "$ans" =~ ^[yY]$ ]]
@@ -360,8 +557,10 @@ prompt() {
       info "${msg}"
     fi
     echo ""
-    read -rp "  请输入: " var || var=""
+    printf '  请输入: '
+    read -r var || die "非交互环境读取输入遇到 EOF: ${msg}"
   fi
+  # shellcheck disable=SC2034
   PROMPT_RESULT="${var:-$default}"
 }
 
@@ -395,12 +594,15 @@ prompt_secret() {
   info "${msg}"
   echo ""
   if interactive_tty_ok; then
-    read -rsp "  请输入: " var </dev/tty || var=""
+    printf '  请输入: ' >/dev/tty
+    read -rs var </dev/tty || var=""
     echo "" >/dev/tty 2>/dev/null || echo ""
   else
-    read -rsp "  请输入: " var || var=""
+    printf '  请输入: '
+    read -rs var || die "非交互环境读取密钥输入遇到 EOF: ${msg}"
     echo ""
   fi
+  # shellcheck disable=SC2034
   PROMPT_RESULT="$var"
 }
 
@@ -434,7 +636,8 @@ menu_select() {
       read -r raw </dev/tty 2>/dev/null || raw=""
       printf '\n' >/dev/tty
     else
-      read -rp "  选择 [1-${n}] (回车=第1项): " raw || raw=""
+      printf '  选择 [1-%s] (回车=第1项): ' "$n"
+      read -r raw || die "非交互环境菜单选择遇到 EOF: ${title}"
     fi
     if [[ -z "$raw" ]]; then
       choice=0
@@ -450,24 +653,38 @@ menu_select() {
       warn "无效输入，请输入 1-${n}"
     fi
   done
+  # shellcheck disable=SC2034
   MENU_SELECT_RESULT=$choice
+}
+
+_lookup_user_home() {
+  local user="$1" h=""
+  if command -v getent >/dev/null 2>&1; then
+    h="$(getent passwd "$user" 2>/dev/null | cut -d: -f6 || true)"
+  fi
+  if [[ -z "$h" ]] && command -v python3 >/dev/null 2>&1; then
+    h="$(python3 -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$user" 2>/dev/null || true)"
+  fi
+  [[ -n "$h" ]] || return 1
+  printf '%s' "$h"
 }
 
 devops_bash_c() {
   local _fnm="${FNM_BIN_DIR:-/usr/local/fnm}"
-  local _home _uid _gid _script
-  _home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
-  [[ -n "$_home" ]] || return 1
+  local _home _uid _gid _mirror _script
+  _home="$(_lookup_user_home "${DEVOPS_USER}")" || return 1
   _uid="$(id -u "${DEVOPS_USER}")"
   _gid="$(id -g "${DEVOPS_USER}")"
+  _mirror="${FNM_NODE_DIST_MIRROR:-${FNM_NODE_DIST_MIRROR_DEFAULT:-https://npmmirror.com/mirrors/node}}"
   _script="
-export HOME=\"$(_shell_quote "${_home}")\"
-export USER=\"$(_shell_quote "${DEVOPS_USER}")\"
-export LOGNAME=\"$(_shell_quote "${DEVOPS_USER}")\"
+unset XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME PM2_HOME NPM_CONFIG_PREFIX NPM_CONFIG_CACHE npm_config_prefix npm_config_cache
+export HOME=$(_shell_quote "${_home}")
+export USER=$(_shell_quote "${DEVOPS_USER}")
+export LOGNAME=$(_shell_quote "${DEVOPS_USER}")
 export FNM_DIR=\"\$HOME/.local/share/fnm\"
-export FNM_NODE_DIST_MIRROR=\"$(_shell_quote "${FNM_NODE_DIST_MIRROR:-${FNM_NODE_DIST_MIRROR_DEFAULT:-https://npmmirror.com/mirrors/node}}")\"
-export PATH=\"${_fnm}:\$HOME/.local/share/fnm/aliases/default/bin:\$PATH\"
-mkdir -p \"\$HOME/.local/share/fnm\" \"\$HOME/.local/state/fnm_multishells\"
+export FNM_NODE_DIST_MIRROR=$(_shell_quote "${_mirror}")
+export PATH=$(_shell_quote "${_fnm}"):\"\$HOME/.local/share/fnm/aliases/default/bin:\$PATH\"
+mkdir -p \"\$HOME/.local/share/fnm\" \"\$HOME/.local/state/fnm_multishells\" 2>/dev/null || true
 if command -v fnm >/dev/null 2>&1; then
   eval \"\$(fnm env --shell bash)\"
   fnm use default >/dev/null 2>&1 || fnm use $(_shell_quote "${NODE_VERSION:-22}") >/dev/null 2>&1 || true
@@ -475,11 +692,19 @@ fi
 $1
 "
   if [[ "$(id -un)" = "${DEVOPS_USER}" ]]; then
-    /bin/bash -c "${_script}"
+    env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u PM2_HOME \
+      HOME="${_home}" USER="${DEVOPS_USER}" LOGNAME="${DEVOPS_USER}" \
+      /bin/bash -c "${_script}"
   elif command -v setpriv >/dev/null 2>&1; then
-    setpriv --reuid="${_uid}" --regid="${_gid}" --init-groups -- /bin/bash -c "${_script}"
+    setpriv --reuid="${_uid}" --regid="${_gid}" --init-groups -- \
+      env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u PM2_HOME \
+      HOME="${_home}" USER="${DEVOPS_USER}" LOGNAME="${DEVOPS_USER}" \
+      /bin/bash -c "${_script}"
   elif command -v runuser >/dev/null 2>&1; then
-    runuser -u "${DEVOPS_USER}" -- /bin/bash -c "${_script}"
+    runuser -u "${DEVOPS_USER}" -- \
+      env -u XDG_RUNTIME_DIR -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u PM2_HOME \
+      HOME="${_home}" USER="${DEVOPS_USER}" LOGNAME="${DEVOPS_USER}" \
+      /bin/bash -c "${_script}"
   else
     su "${DEVOPS_USER}" -s /bin/bash -c "${_script}"
   fi
@@ -526,7 +751,7 @@ _php_ext_restart_satisfied() {
   started="$(docker inspect -f '{{.State.StartedAt}}' "$cname" 2>/dev/null)" || return 1
   started_epoch="$(_php_iso_to_epoch "$started")" || return 1
   pending_epoch="$(_php_file_mtime "$pending")" || return 1
-  if [[ "$started_epoch" -gt "$pending_epoch" ]]; then
+  if [[ "$started_epoch" -ge "$pending_epoch" ]]; then
     rm -f "$pending"
     return 0
   fi
@@ -574,27 +799,66 @@ _php_apt_wait() {
 }
 
 _php_os_mirror_host() {
-  local h="${ALPINE_MIRROR:-}"
+  local h="${1:-${ALPINE_MIRROR:-}}"
   [[ -n "$h" ]] || return 1
   [[ "$h" =~ ^[A-Za-z0-9.-]+$ ]] || die "无效 PHP 系统源主机名: ${h}"
   printf '%s' "$h"
 }
 
+# 生成容器内换源脚本（便于单测直接验证 Alpine / Debian security 源替换与阿里云内网源 HTTP 探测回退）
+_php_os_mirror_container_script() {
+  cat <<'EOS'
+_mirror="${_MIRROR}"
+_scheme="https"
+if [ "$_mirror" = "mirrors.cloud.aliyuncs.com" ]; then
+  _reachable=0
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSI --connect-timeout 2 --max-time 4 "http://mirrors.cloud.aliyuncs.com/" >/dev/null 2>&1 && _reachable=1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --spider --timeout=3 "http://mirrors.cloud.aliyuncs.com/" >/dev/null 2>&1 && _reachable=1
+  elif command -v php >/dev/null 2>&1; then
+    php -r '$fp=@fsockopen("mirrors.cloud.aliyuncs.com",80,$e,$s,2); if($fp){fclose($fp);exit(0);} exit(1);' >/dev/null 2>&1 && _reachable=1
+  fi
+  if [ "$_reachable" -eq 1 ]; then
+    _scheme="http"
+  else
+    _mirror="mirrors.aliyun.com"
+    _scheme="https"
+  fi
+fi
+_base="${_scheme}://${_mirror}"
+if [ -f "${_OS_RELEASE_FILE:-/etc/os-release}" ] && grep -qi alpine "${_OS_RELEASE_FILE:-/etc/os-release}" 2>/dev/null; then
+  _apk_file="${_APK_REPOS_FILE:-/etc/apk/repositories}"
+  if [ -f "$_apk_file" ]; then
+    sed -E \
+      -e "s#https?://dl-cdn\.alpinelinux\.org/alpine#${_base}/alpine#g" \
+      -e "s#https?://mirrors\.cloud\.aliyuncs\.com/alpine#${_base}/alpine#g" \
+      "$_apk_file" > "${_apk_file}.lnmp-tmp" && mv "${_apk_file}.lnmp-tmp" "$_apk_file"
+  fi
+else
+  _apt_root="${_APT_ETC_DIR:-/etc/apt}"
+  for f in "${_apt_root}/sources.list" "${_apt_root}/sources.list.d/"*.list "${_apt_root}/sources.list.d/"*.sources; do
+    [ -f "$f" ] || continue
+    sed -E \
+      -e "s#https?://deb\.debian\.org#${_base}#g" \
+      -e "s#https?://security\.debian\.org/debian-security#${_base}/debian-security#g" \
+      -e "s#https?://security\.debian\.org(/|$|[[:space:]])#${_base}/debian-security\1#g" \
+      -e "s#https://mirrors\.cloud\.aliyuncs\.com#${_base}#g" \
+      -e "s#/debian-security/debian-security#/debian-security#g" \
+      "$f" > "${f}.lnmp-tmp" && mv "${f}.lnmp-tmp" "$f"
+  done
+fi
+EOS
+}
+
 _php_container_os_mirror() {
-  local cname="$1" host
-  host="$(_php_os_mirror_host)" || return 0
-  info "容器 ${cname} 使用软件源 ${host}"
-  docker exec -u root -e "_MIRROR=${host}" "$cname" sh -c '
-    if grep -qi alpine /etc/os-release 2>/dev/null; then
-        sed -i "s#https\?://dl-cdn.alpinelinux.org/alpine#https://${_MIRROR}/alpine#g" /etc/apk/repositories 2>/dev/null || true
-    else
-      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-        [ -f "$f" ] || continue
-        sed -i "s#https\?://deb.debian.org#https://${_MIRROR}#g" "$f"
-        sed -i "s#https\?://security.debian.org#https://${_MIRROR}/debian-security#g" "$f"
-      done
-    fi
-  '
+  local cname="$1" raw_host="${ALPINE_MIRROR:-}" script
+  [[ -n "$raw_host" ]] || return 0
+  # 在当前 shell 校验，禁止在 $(...) || return 0 子 shell 中调用 die 导致错误码被吞
+  _php_os_mirror_host "$raw_host" >/dev/null
+  info "容器 ${cname} 使用软件源 ${raw_host}"
+  script="$(_php_os_mirror_container_script)"
+  docker exec -u root -e "_MIRROR=${raw_host}" "$cname" sh -c "$script"
 }
 
 _docker_name_running() {
@@ -653,7 +917,7 @@ _php_franken_ok() {
   _lv_ge "$v" "8.2" && _lv_ge "8.5" "$v"
 }
 
-# 主.次版本号比较：_lv_ge "5.7" "5.6" → 0
+# 主.次版本号比较（强制十进制避免 08/09 八进制报错）：_lv_ge "5.7" "5.6" → 0
 _lv_ge() {
   local a="$1" b="$2" a1 a2 b1 b2
   a1="${a%%.*}"; a2="${a#*.}"; [[ "$a2" = "$a" ]] && a2=0
@@ -661,8 +925,11 @@ _lv_ge() {
   a1="${a1//[^0-9]/}"; a2="${a2%%.*}"; a2="${a2//[^0-9]/}"
   b1="${b1//[^0-9]/}"; b2="${b2%%.*}"; b2="${b2//[^0-9]/}"
   : "${a1:=0}"; : "${a2:=0}"; : "${b1:=0}"; : "${b2:=0}"
-  if [[ $a1 -ne $b1 ]]; then [[ $a1 -gt $b1 ]]; return $?; fi
-  [[ $a2 -ge $b2 ]]
+  if (( 10#$a1 != 10#$b1 )); then
+    (( 10#$a1 > 10#$b1 ))
+    return $?
+  fi
+  (( 10#$a2 >= 10#$b2 ))
 }
 
 _ensure_lnmp_docker_helper_root() {
@@ -675,7 +942,7 @@ _ensure_lnmp_docker_helper_root() {
   elif [[ ! -x /usr/local/libexec/lnmp-docker ]]; then
     return 1
   fi
-  sudo_tmp="$(mktemp)" || return 1
+  sudo_tmp="$( ( umask 077; mktemp ) )" || return 1
   printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER:-devops}" > "$sudo_tmp"
   chmod 440 "$sudo_tmp"
   command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
@@ -684,35 +951,43 @@ _ensure_lnmp_docker_helper_root() {
   chmod 440 /etc/sudoers.d/lnmp-docker
 }
 
+_rewrite_devops_schedule_cron_text() {
+  local existing="$1" rewritten="" line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == *"schedule:run"* && "$line" != *"lnmp-docker"* ]]; then
+      if [[ "$line" =~ ^(.*[[:space:]])?(/[^[:space:]]*/)?docker[[:space:]]+exec([[:space:]].*)$ ]]; then
+        line="${BASH_REMATCH[1]}sudo -n /usr/local/libexec/lnmp-docker exec${BASH_REMATCH[3]}"
+      fi
+    fi
+    rewritten="${rewritten}${line}"$'\n'
+  done <<< "$existing"
+  printf '%s' "$rewritten"
+}
+
 _migrate_devops_schedule_cron() {
-  local existing rewritten line changed=0
+  local existing rewritten
   [[ "$(id -u)" -eq 0 ]] || return 0
   id "${DEVOPS_USER:-devops}" &>/dev/null || return 0
   command -v crontab >/dev/null 2>&1 || return 0
   existing="$(crontab -u "${DEVOPS_USER:-devops}" -l 2>/dev/null || true)"
   [[ -n "$existing" ]] || return 0
-  rewritten=""
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" == *"docker exec"* && "$line" == *"schedule:run"* && "$line" != *"lnmp-docker"* ]]; then
-      line="${line/docker exec/sudo -n /usr/local/libexec/lnmp-docker exec}"
-      changed=1
-    fi
-    rewritten="${rewritten}${line}"$'\n'
-  done <<< "$existing"
-  [[ "$changed" -eq 1 ]] || return 0
+  rewritten="$(_rewrite_devops_schedule_cron_text "$existing")"
+  [[ "${rewritten%$'\n'}" != "$existing" ]] || return 0
   printf '%s' "$rewritten" | crontab -u "${DEVOPS_USER:-devops}" -
 }
 
 _drop_devops_docker_group() {
-  local u in_docker=0
+  local u groups_str cron_existing in_docker=0
   if getent group docker >/dev/null 2>&1; then
     for u in "${DEVOPS_USER:-devops}" "${WHEEL_USER:-}"; do
       [[ -n "$u" ]] || continue
-      id -nG "$u" 2>/dev/null | grep -qw docker && in_docker=1
+      groups_str=" $(id -nG "$u" 2>/dev/null || true) "
+      [[ "$groups_str" == *" docker "* ]] && in_docker=1
     done
   fi
   if [[ "$(id -u)" -eq 0 ]]; then
-    if [[ "$in_docker" -eq 1 ]] || crontab -u "${DEVOPS_USER:-devops}" -l 2>/dev/null | grep -q 'docker exec.*schedule:run'; then
+    cron_existing="$(crontab -u "${DEVOPS_USER:-devops}" -l 2>/dev/null || true)"
+    if [[ "$in_docker" -eq 1 ]] || grep -q 'docker[[:space:]]\{1,\}exec.*schedule:run' <<< "$cron_existing"; then
       _ensure_lnmp_docker_helper_root || return 0
       _migrate_devops_schedule_cron || true
     fi
@@ -745,7 +1020,7 @@ _cron_line_matches_site() {
     return 0
   fi
   if [[ -n "$cron_log" ]]; then
-    [[ "$line" == *">> ${cron_log}" || "$line" == *">> ${cron_log} "* ]] && return 0
+    [[ "$line" == *">> ${cron_log}" || "$line" == *">> ${cron_log} "* || "$line" == *">> \"${cron_log}\"" || "$line" == *">> \"${cron_log}\" "* ]] && return 0
   fi
   if [[ -n "$art" ]]; then
     [[ "$line" == *" ${art} "* || "$line" == *" ${art}" ]] && return 0
