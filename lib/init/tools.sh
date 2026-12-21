@@ -1,12 +1,21 @@
 # shellcheck shell=bash
 # printf -v 写入命名变量，避免 stdout 被 tee 记入日志（兼容 bash 3.2）
 prompt_secret_confirm_into() {
-  local msg="$1" _var="$2" p1 p2
+  local msg="$1" _var="$2" p1="" p2=""
   [[ "$_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || die "内部错误: 无效变量名"
+  interactive_tty_ok || die "缺少交互终端，无法录入 ${msg}（请通过命令行参数传入或使用 ssh -t）"
   while true; do
-    read -rsp "  ${msg}: " p1 </dev/tty; echo >/dev/tty
+    if ! read -rsp "  ${msg}: " p1 </dev/tty; then
+      echo >/dev/tty 2>/dev/null || true
+      die "输入已中断 (EOF): ${msg}"
+    fi
+    echo >/dev/tty
     if [[ -z "$p1" ]]; then echo "  ! 不能为空" >/dev/tty; continue; fi
-    read -rsp "  再次确认: " p2 </dev/tty; echo >/dev/tty
+    if ! read -rsp "  再次确认: " p2 </dev/tty; then
+      echo >/dev/tty 2>/dev/null || true
+      die "输入已中断 (EOF): ${msg}"
+    fi
+    echo >/dev/tty
     if [[ "$p1" = "$p2" ]]; then printf -v "$_var" '%s' "$p1"; return 0; fi
     echo "  ! 两次输入不一致" >/dev/tty
   done
@@ -17,7 +26,7 @@ prompt_secret_confirm_into() {
 menu_multi() {
   local title="$1"; shift
   local -a items=("$@")
-  local default_spec="${MENU_MULTI_DEFAULT:-all}" input hint
+  local default_spec="${MENU_MULTI_DEFAULT:-all}" input="" hint
   MENU_MULTI_DEFAULT=""
   case "$default_spec" in
     keep) hint="回车=保持当前" ;;
@@ -34,7 +43,10 @@ menu_multi() {
     done
     _ui_tty ""
     printf '  选择: ' >/dev/tty
-    read -r input </dev/tty 2>/dev/null || input=""
+    if ! read -r input </dev/tty 2>/dev/null; then
+      printf '\n' >/dev/tty 2>/dev/null || true
+      die "交互输入已关闭 (EOF)"
+    fi
     printf '\n' >/dev/tty
   else
     echo ""
@@ -45,7 +57,10 @@ menu_multi() {
       info "    $((i + 1))) ${items[$i]}"
     done
     echo ""
-    read -rp "  选择: " input || input=""
+    printf '  选择: '
+    if ! read -r input; then
+      die "非交互环境且标准输入已关闭 (EOF)"
+    fi
   fi
   input=$(echo "$input" | tr -d ' ')
   if [[ "$input" = "all" ]]; then
@@ -62,23 +77,24 @@ menu_multi() {
         local -a result=()
         local p idx
         IFS=',' read -ra parts <<< "$default_spec"
-        for p in "${parts[@]}"; do
+        for p in ${_ms_dummy:-} ${parts[@]+"${parts[@]}"}; do
           [[ "$p" =~ ^[1-9][0-9]*$ ]] || continue
           idx=$((p - 1))
           if [[ $idx -ge 0 && $idx -lt ${#items[@]} ]]; then result+=("$idx"); fi
         done
-        MENU_MULTI_RESULT="${result[*]}"
+        MENU_MULTI_RESULT="${result[*]+"${result[*]}"}"
         ;;
     esac
   else
     local -a result=()
     IFS=',' read -ra parts <<< "$input"
-    for p in "${parts[@]}"; do
-        [[ "$p" =~ ^[1-9][0-9]*$ ]] || continue
-        local idx=$((p - 1))
+    for p in ${parts[@]+"${parts[@]}"}; do
+      [[ "$p" =~ ^[1-9][0-9]*$ ]] || continue
+      local idx=$((p - 1))
       if [[ $idx -ge 0 && $idx -lt ${#items[@]} ]]; then result+=("$idx"); fi
     done
-    MENU_MULTI_RESULT="${result[*]}"
+    # shellcheck disable=SC2034
+    MENU_MULTI_RESULT="${result[*]+"${result[*]}"}"
   fi
 }
 
@@ -148,6 +164,20 @@ run_pkg() {
   fi
 }
 
+# 将必需基础包与可选包（EL8/9 无 EPEL 时可能缺失的 supervisor/screen）拆开安装，
+# 避免 dnf strict=True 因单个可选包缺失回滚整批 git/acl/xz 安装
+install_base_packages() {
+  local xz_pkg="xz"
+  if command -v apt-get &>/dev/null && ! command -v dnf &>/dev/null && ! command -v yum &>/dev/null; then
+    xz_pkg="xz-utils"
+  fi
+  run_pkg install -y curl wget git acl tar "$xz_pkg" || die "安装基础依赖包 (curl/wget/git/acl/tar/${xz_pkg}) 失败"
+  local opt_pkg
+  for opt_pkg in screen supervisor; do
+    run_pkg install -y "$opt_pkg" >/dev/null 2>&1 || true
+  done
+}
+
 ensure_supervisor_service() {
   command -v systemctl &>/dev/null || return 0
   if systemctl cat supervisord.service &>/dev/null; then
@@ -170,4 +200,3 @@ check_passwd_strength() {
   [[ "$p" =~ [^a-zA-Z0-9] ]] && ((n++)) || true
   [[ $n -ge 3 ]]
 }
-

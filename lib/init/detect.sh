@@ -31,17 +31,34 @@ container_any() {
   _container_name_listed "$names" "$n"
 }
 
+_docker_compose_v2_standalone_ok() {
+  command -v docker-compose &>/dev/null || return 1
+  local ver
+  ver="$(docker-compose version --short 2>/dev/null || docker-compose version 2>/dev/null || true)"
+  [[ "$ver" =~ (^|[[:space:]])v?2\. ]]
+}
+
 compose_cmd() {
   if docker compose version &>/dev/null; then
     docker compose "$@"
-  elif command -v docker-compose &>/dev/null; then
+  elif _docker_compose_v2_standalone_ok; then
     docker-compose "$@"
   else
-    die "Docker Compose 未安装"
+    die "Docker Compose v2 未安装（不支持旧版 docker-compose v1）"
   fi
 }
 
 has_service() {
-  [[ ",$LNMP_SERVICES," = *",$1,"* ]]
+  [[ ",${LNMP_SERVICES:-}," = *",$1,"* ]]
 }
 
+_php_service_deployed() {
+  if container_any "php"; then
+    return 0
+  fi
+  if has_service "php" && [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE}" ]] \
+     && grep -q 'container_name:[[:space:]]*lnmp-php' "${COMPOSE_FILE}" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
