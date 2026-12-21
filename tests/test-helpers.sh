@@ -744,6 +744,35 @@ _test_entrypoint_logging_and_new_libs() {
 }
 assert_ok "deploy_log_bootstrap_entrypoint modes/--json silence and _source_lib new modules" _test_entrypoint_logging_and_new_libs
 
+# ─── _ensure_lnmp_docker_helper_root writes both lnmp-docker & lnmp-horizon ──
+_test_helper_root_dual_sudoers() {
+  local tmpd fakebin rc=0
+  tmpd="$(mktemp -d)"
+  fakebin="${tmpd}/bin"
+  mkdir -p "${tmpd}/libexec" "${tmpd}/sudoers.d" "$fakebin"
+  cat > "${fakebin}/visudo" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod +x "${fakebin}/visudo"
+  (
+    set -euo pipefail
+    PATH="${fakebin}:${PATH}"
+    SCRIPT_DIR="$ROOT"
+    DEVOPS_USER="devops"
+    LNMP_LIBEXEC_DIR="${tmpd}/libexec"
+    LNMP_SUDOERS_DOCKER_FILE="${tmpd}/sudoers.d/lnmp-docker"
+    LNMP_TEST_ALLOW_NONROOT_HELPER_INSTALL=1
+    _ensure_lnmp_docker_helper_root
+    [[ -x "${tmpd}/libexec/lnmp-docker" && -x "${tmpd}/libexec/lnmp-horizon" ]]
+    grep -qxF 'devops ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *' "${tmpd}/sudoers.d/lnmp-docker"
+    grep -qxF 'devops ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *' "${tmpd}/sudoers.d/lnmp-docker"
+  ) || rc=1
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "_ensure_lnmp_docker_helper_root writes dual lnmp-docker and lnmp-horizon sudoers lines" _test_helper_root_dual_sudoers
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

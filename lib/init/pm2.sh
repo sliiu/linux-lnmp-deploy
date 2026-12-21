@@ -7,18 +7,23 @@ is_pm2_ok() {
   devops_bash_c 'command -v pm2 &>/dev/null'
 }
 
-# 将 pm2 生成的 systemd 单元中可能引用的临时 fnm_multishells 或固定小版本路径统一改写为稳定的 aliases/default/bin
+# 将 pm2 生成的 systemd 单元中可能引用的临时 fnm_multishells 或固定小版本路径统一改写为稳定的 aliases/default
 _pm2_sanitize_unit_file() {
-  local unit_file="$1" home="$2"
+  local unit_file="$1" home="${2%/}"
   [[ -f "$unit_file" && -n "$home" ]] || return 0
   local stable_dir="${home}/.local/share/fnm/aliases/default"
-  local stable_bin="${stable_dir}/bin"
+  local stable_esc="${stable_dir//\\/\\\\}"
+  stable_esc="${stable_esc//&/\\&}"
+  stable_esc="${stable_esc//#/\\#}"
+  local home_re
+  home_re="$(printf '%s' "$home" | sed -e 's/[.[\\*^$()+?{|#]/\\&/g')"
   local tmp_unit
   tmp_unit="$(mktemp)"
   sed -E \
-    -e "s#/run/user/[0-9]+/fnm_multishells/[^/:[:space:]\"']+/bin#${stable_bin}#g" \
-    -e "s#${home}/\\.local/state/fnm_multishells/[^/:[:space:]\"']+/bin#${stable_bin}#g" \
-    -e "s#${home}/\\.local/share/fnm/node-versions/v[^/[:space:]\"']+/installation#${stable_dir}#g" \
+    -e "s#${home_re}/\\.local/state/fnm_multishells/[^/:[:space:]\"']+#${stable_esc}#g" \
+    -e "s#${home_re}/\\.local/share/fnm/node-versions/v[^/:[:space:]\"']+/installation#${stable_esc}#g" \
+    -e "s#/([^/:[:space:]=\"']+/)*fnm_multishells/[^/:[:space:]\"']+#${stable_esc}#g" \
+    -e "s#/([^/:[:space:]=\"']+/)*node-versions/v[^/:[:space:]\"']+/installation#${stable_esc}#g" \
     "$unit_file" > "$tmp_unit"
   mv "$tmp_unit" "$unit_file"
   chmod 0644 "$unit_file" 2>/dev/null || true

@@ -289,15 +289,29 @@ _doctor_check_configs() {
 }
 
 # ═══════════════════════════════════════════════
-# 3. 部署账号、口令周期、组隔离、特权包装器与全局软链
+# 3. 部署账号、口令周期、组隔离、特权包装器、全局软链与历史遗留清理
 # ═══════════════════════════════════════════════
+_doctor_acct_exists() {
+  local u="$1" etc_dir="${2:-/etc}"
+  [[ -n "$u" ]] || return 1
+  if [[ "$etc_dir" != "/etc" && -r "${etc_dir}/shadow" ]]; then
+    awk -F: -v usr="$u" '$1 == usr { found = 1; exit 0 } END { exit(found ? 0 : 1) }' "${etc_dir}/shadow" 2>/dev/null && return 0
+  fi
+  id "$u" &>/dev/null
+}
+
 _doctor_read_chage_max_days() {
-  local u="$1" max_days=""
+  local u="$1" etc_dir="${2:-/etc}" max_days=""
   if [[ -n "${LNMP_DOCTOR_FAKE_CHAGE_MAX:-}" ]]; then
     printf '%s' "$LNMP_DOCTOR_FAKE_CHAGE_MAX"
     return 0
   fi
-  if [[ "$(id -u)" -ne 0 ]]; then
+  if [[ "$etc_dir" != "/etc" && -r "${etc_dir}/shadow" ]]; then
+    max_days="$(awk -F: -v usr="$u" '$1 == usr {print $5; exit}' "${etc_dir}/shadow" 2>/dev/null || true)"
+    printf '%s' "$max_days"
+    return 0
+  fi
+  if [[ "$(id -u)" -ne 0 && "${LNMP_DOCTOR_TEST_DAEMONS:-0}" != "1" ]]; then
     return 0
   fi
   if command -v getent >/dev/null 2>&1; then
@@ -309,38 +323,91 @@ _doctor_read_chage_max_days() {
   printf '%s' "$max_days"
 }
 
+_doctor_reset_chage_account() {
+  local u="$1" etc_dir="${2:-/etc}" is_sandbox="${3:-0}"
+  if [[ "$etc_dir" != "/etc" && -w "${etc_dir}/shadow" ]]; then
+    local smode tmp_sh
+    smode="$(_doctor_file_mode "${etc_dir}/shadow")"
+    tmp_sh="$(mktemp)"
+    awk -F: -v OFS=: -v usr="$u" '
+      $1 == usr {
+        $4 = "0"
+        $5 = "99999"
+        if (NF >= 8) $8 = ""
+      }
+      { print }
+    ' "${etc_dir}/shadow" > "$tmp_sh"
+    cat "$tmp_sh" > "${etc_dir}/shadow"
+    rm -f "$tmp_sh"
+    [[ -n "$smode" ]] && chmod "0${smode}" "${etc_dir}/shadow" 2>/dev/null || true
+  fi
+  if [[ "$is_sandbox" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]]; then
+    chage -m 0 -M 99999 -E -1 -d "$(date +%F)" "$u" >/dev/null 2>&1 \
+      || chage -m 0 -M 99999 -E -1 "$u" >/dev/null 2>&1 || true
+  fi
+}
+
 _doctor_check_accounts_and_wrappers() {
-  local libexec_dir="$1" bin_dir="$2" is_sandbox="$3"
+  local libexec_dir="$1" bin_dir="$2" is_sandbox="$3" etc_dir="${4:-/etc}"
   local is_root=0
   [[ "$(id -u)" -eq 0 ]] && is_root=1
   local du="${DEVOPS_USER:-devops}"
 
   # 3a. DEVOPS_USER 是否存在
-  if ! id "$du" &>/dev/null; then
+  if ! id "$du" &>/dev/null && ! _doctor_acct_exists "$du" "$etc_dir"; then
     doctor_record warn "devops_account" "部署账号" "用户 ${du} 尚未创建" "执行 init.sh install devops 创建部署用户"
   else
-    doctor_record ok "devops_account" "部署账号" "用户 ${du} 已就绪 (uid=$(id -u "$du"))"
+    local du_uid=""
+    du_uid="$(id -u "$du" 2>/dev/null || echo "sandbox")"
+    doctor_record ok "devops_account" "部署账号" "用户 ${du} 已就绪 (uid=${du_uid})"
+  fi
 
-    # 3b. 口令过期周期 (chage)
-    local max_days
-    max_days="$(_doctor_read_chage_max_days "$du")"
+  # 3b. 口令过期周期 (chage)：全覆盖 root、DEVOPS_USER 与（若配置且存在的）WHEEL_USER
+  local -a chage_candidates=("root" "$du" "${WHEEL_USER:-}")
+  local -a expiring_labels=() expiring_users=()
+  local acct seen_accts=" " max_days
+  for acct in "${chage_candidates[@]}"; do
+    [[ -n "$acct" ]] || continue
+    case "$seen_accts" in *" $acct "*) continue ;; esac
+    seen_accts+="${acct} "
+    _doctor_acct_exists "$acct" "$etc_dir" || continue
+    max_days="$(_doctor_read_chage_max_days "$acct" "$etc_dir")"
     if [[ "$max_days" =~ ^[0-9]+$ ]] && (( max_days > 0 && max_days <= 365 )); then
-      if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
-        if declare -F _account_passwd_ready >/dev/null 2>&1; then
-          _account_passwd_ready "$du" >/dev/null 2>&1 || true
-        else
-          chage -m 0 -M 99999 -E -1 -d "$(date +%F)" "$du" >/dev/null 2>&1 || true
-        fi
-        doctor_record fixed "devops_chage" "部署账号口令周期" "已解除 ${du} 的 ${max_days} 天强制过期周期（改为 99999）"
-      else
-        doctor_record warn "devops_chage" "部署账号口令周期" \
-          "用户 ${du} 设了 ${max_days} 天口令过期，过期后 PAM 将阻断定时任务与 sudo -n" \
-          "执行 init.sh doctor --fix 或 chage -m 0 -M 99999 -E -1 ${du}"
-      fi
-    else
-      doctor_record ok "devops_chage" "部署账号口令周期" "用户 ${du} 无危险短期口令过期限制"
+      expiring_users+=("$acct")
+      expiring_labels+=("${acct}(${max_days}天)")
     fi
+  done
 
+  if [[ "${#expiring_users[@]}" -eq 0 ]]; then
+    doctor_record ok "devops_chage" "核心账号口令周期" "root / 部署与管理员账号无危险短期口令过期限制"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    for acct in "${expiring_users[@]}"; do
+      _doctor_reset_chage_account "$acct" "$etc_dir" "$is_sandbox"
+    done
+    local -a still_expiring=()
+    if [[ -z "${LNMP_DOCTOR_FAKE_CHAGE_MAX:-}" ]]; then
+      for acct in "${expiring_users[@]}"; do
+        max_days="$(_doctor_read_chage_max_days "$acct" "$etc_dir")"
+        if [[ "$max_days" =~ ^[0-9]+$ ]] && (( max_days > 0 && max_days <= 365 )); then
+          still_expiring+=("${acct}(${max_days}天)")
+        fi
+      done
+    fi
+    if [[ "${#still_expiring[@]}" -eq 0 ]]; then
+      doctor_record fixed "devops_chage" "核心账号口令周期" \
+        "已解除短期强制口令过期周期（改为 99999）: ${expiring_labels[*]}"
+    else
+      doctor_record fail "devops_chage" "核心账号口令周期" \
+        "未能解除以下账号的短期口令过期: ${still_expiring[*]}" \
+        "以 root 执行 chage -m 0 -M 99999 -E -1 root ${du}${WHEEL_USER:+ ${WHEEL_USER}}"
+    fi
+  else
+    doctor_record warn "devops_chage" "核心账号口令周期" \
+      "核心账号存在短期口令过期限制: ${expiring_labels[*]}（到期后 PAM 将阻断定时任务与 sudo -n）" \
+      "执行 lnmp-init doctor --fix 或 chage -m 0 -M 99999 -E -1 <user>"
+  fi
+
+  if id "$du" &>/dev/null; then
     # 3c. docker 组隔离 & GID 33 共享组
     local gnames gids in_docker=0 in_gid33=0 need_gid33=0
     gnames=" $(id -nG "$du" 2>/dev/null || true) "
@@ -495,6 +562,123 @@ _doctor_check_accounts_and_wrappers() {
   fi
 }
 
+_doctor_strip_saferm_rc_blocks() {
+  local f tmp
+  for f in "$@"; do
+    [[ -f "$f" ]] || continue
+    grep -q '^# >>> saferm init\.sh >>>$' "$f" 2>/dev/null || continue
+    tmp="$(mktemp)"
+    awk '
+      /^# >>> saferm init\.sh >>>$/ { skip = 1; next }
+      /^# <<< saferm init\.sh <<<$/ { skip = 0; next }
+      !skip { print }
+    ' "$f" > "$tmp"
+    cat "$tmp" > "$f"
+    rm -f "$tmp"
+  done
+}
+
+_doctor_check_legacy_migration() {
+  local etc_dir="$1" bin_dir="$2"
+  local repo_real bin_real
+  repo_real="$(cd -P "$SCRIPT_DIR" && pwd)"
+  bin_real="$(cd -P "$bin_dir" 2>/dev/null && pwd || printf '%s' "$bin_dir")"
+
+  local -a legacy_issues=()
+  local had_lnmp_zsh=0 had_saferm_rm=0 had_bin_lib=0 had_bin_scripts=0 had_zshenv_gap=0
+
+  if [[ -e "${etc_dir}/profile.d/lnmp-zsh.sh" || -L "${etc_dir}/profile.d/lnmp-zsh.sh" ]]; then
+    had_lnmp_zsh=1
+    legacy_issues+=("残留旧版 ${etc_dir}/profile.d/lnmp-zsh.sh（会劫持 bash -l）")
+  fi
+  if [[ -e "${etc_dir}/profile.d/saferm-rm.sh" || -L "${etc_dir}/profile.d/saferm-rm.sh" ]]; then
+    had_saferm_rm=1
+    legacy_issues+=("残留旧版 ${etc_dir}/profile.d/saferm-rm.sh（全局覆盖 rm 别名）")
+  fi
+  if [[ "$bin_real" != "$repo_real" ]]; then
+    if [[ -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]] && [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
+      had_bin_lib=1
+      legacy_issues+=("残留旧版拷贝目录 ${bin_dir}/lib")
+    fi
+    if [[ -d "${bin_dir}/scripts" && ! -L "${bin_dir}/scripts" ]] \
+      && [[ "$had_bin_lib" -eq 1 || -f "${bin_dir}/scripts/lnmp-docker" || -f "${bin_dir}/scripts/lnmp-horizon" || -f "${bin_dir}/scripts/check-shell.sh" || -f "${bin_dir}/scripts/check-docs-consistency.sh" ]]; then
+      had_bin_scripts=1
+      legacy_issues+=("残留旧版拷贝目录 ${bin_dir}/scripts")
+    fi
+  fi
+  if [[ -d "${etc_dir}/zsh" && -f "${etc_dir}/zshenv" ]] && grep -q 'fnm' "${etc_dir}/zshenv" 2>/dev/null; then
+    if [[ ! -f "${etc_dir}/zsh/zshenv" ]] || ! grep -q 'fnm' "${etc_dir}/zsh/zshenv" 2>/dev/null; then
+      had_zshenv_gap=1
+      legacy_issues+=("存在 ${etc_dir}/zsh 且 ${etc_dir}/zshenv 含 fnm 初始化，但 ${etc_dir}/zsh/zshenv 缺失或未同步")
+    fi
+  fi
+
+  if [[ "${#legacy_issues[@]}" -eq 0 ]]; then
+    doctor_record ok "legacy_migration" "历史遗留环境迁移" "无旧版 profile.d 残留、过时目录副本或 zshenv 断层"
+    return 0
+  fi
+
+  local detail
+  detail="$(IFS='；'; printf '%s' "${legacy_issues[*]}")"
+  if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    [[ "$had_lnmp_zsh" -eq 1 ]] && rm -f "${etc_dir}/profile.d/lnmp-zsh.sh"
+    if [[ "$had_saferm_rm" -eq 1 ]]; then
+      rm -f "${etc_dir}/profile.d/saferm-rm.sh"
+      _doctor_strip_saferm_rc_blocks "${etc_dir}/bash.bashrc" "${etc_dir}/bashrc" "${etc_dir}/zshrc" "${etc_dir}/zsh/zshrc"
+    fi
+    if [[ ( "$had_bin_lib" -eq 1 || "$had_bin_scripts" -eq 1 ) && "$bin_real" != "$repo_real" && -L "${bin_dir}/deploy-site.sh" && -f "${SCRIPT_DIR}/lib/common.sh" ]]; then
+      [[ "$had_bin_lib" -eq 1 ]] && rm -rf "${bin_dir:?}/lib"
+      [[ "$had_bin_scripts" -eq 1 ]] && rm -rf "${bin_dir:?}/scripts"
+    fi
+    if [[ "$had_zshenv_gap" -eq 1 ]]; then
+      if [[ ! -f "${etc_dir}/zsh/zshenv" ]]; then
+        cp "${etc_dir}/zshenv" "${etc_dir}/zsh/zshenv"
+      elif declare -F _node_static_zshenv_block >/dev/null 2>&1; then
+        {
+          [[ -s "${etc_dir}/zsh/zshenv" ]] && printf '\n'
+          _node_static_zshenv_block
+        } >> "${etc_dir}/zsh/zshenv"
+      elif declare -F _zsh_static_fnm_block >/dev/null 2>&1; then
+        {
+          [[ -s "${etc_dir}/zsh/zshenv" ]] && printf '\n'
+          _zsh_static_fnm_block
+        } >> "${etc_dir}/zsh/zshenv"
+      else
+        cat "${etc_dir}/zshenv" >> "${etc_dir}/zsh/zshenv"
+      fi
+      chmod 0644 "${etc_dir}/zsh/zshenv" 2>/dev/null || true
+    fi
+
+    local -a remain_legacy=()
+    [[ -e "${etc_dir}/profile.d/lnmp-zsh.sh" || -L "${etc_dir}/profile.d/lnmp-zsh.sh" ]] && remain_legacy+=("${etc_dir}/profile.d/lnmp-zsh.sh 未清理")
+    [[ -e "${etc_dir}/profile.d/saferm-rm.sh" || -L "${etc_dir}/profile.d/saferm-rm.sh" ]] && remain_legacy+=("${etc_dir}/profile.d/saferm-rm.sh 未清理")
+    if [[ "$bin_real" != "$repo_real" ]]; then
+      if [[ -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]] && [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
+        remain_legacy+=("${bin_dir}/lib 未清理（请先确保 deploy-site.sh 为指向完整仓库的软链）")
+      fi
+      if [[ -d "${bin_dir}/scripts" && ! -L "${bin_dir}/scripts" ]] \
+        && [[ -f "${bin_dir}/scripts/lnmp-docker" || -f "${bin_dir}/scripts/lnmp-horizon" || -f "${bin_dir}/scripts/check-shell.sh" || -f "${bin_dir}/scripts/check-docs-consistency.sh" ]]; then
+        remain_legacy+=("${bin_dir}/scripts 未清理")
+      fi
+    fi
+    if [[ -d "${etc_dir}/zsh" && -f "${etc_dir}/zshenv" ]] && grep -q 'fnm' "${etc_dir}/zshenv" 2>/dev/null; then
+      if [[ ! -f "${etc_dir}/zsh/zshenv" ]] || ! grep -q 'fnm' "${etc_dir}/zsh/zshenv" 2>/dev/null; then
+        remain_legacy+=("${etc_dir}/zsh/zshenv 仍未同步 fnm")
+      fi
+    fi
+
+    if [[ "${#remain_legacy[@]}" -eq 0 ]]; then
+      doctor_record fixed "legacy_migration" "历史遗留环境迁移" "已自动清理与同步: ${detail}"
+    else
+      doctor_record warn "legacy_migration" "历史遗留环境迁移" "$(IFS='；'; printf '%s' "${remain_legacy[*]}")" \
+        "执行 lnmp-init link && lnmp-init doctor --fix"
+    fi
+  else
+    doctor_record warn "legacy_migration" "历史遗留环境迁移" "$detail" \
+      "执行 lnmp-init doctor --fix 自动清理历史残留并同步配置"
+  fi
+}
+
 # ═══════════════════════════════════════════════
 # 4. SSH 与防火墙一致性
 # ═══════════════════════════════════════════════
@@ -522,9 +706,309 @@ _doctor_ufw_port_open() {
   return 1
 }
 
+_doctor_read_shadow_hash() {
+  local u="$1" etc_dir="${2:-/etc}" line="" h=""
+  if [[ "$etc_dir" != "/etc" && -r "${etc_dir}/shadow" ]]; then
+    h="$(awk -F: -v usr="$u" '$1 == usr {print $2; exit}' "${etc_dir}/shadow" 2>/dev/null || true)"
+    printf '%s' "$h"
+    return 0
+  fi
+  if [[ "$(id -u)" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]]; then
+    if command -v getent >/dev/null 2>&1; then
+      line="$(getent shadow "$u" 2>/dev/null || true)"
+      if [[ -n "$line" ]]; then
+        h="${line#*:}"
+        h="${h%%:*}"
+      fi
+    fi
+  fi
+  printf '%s' "$h"
+}
+
+_doctor_check_cloud_sudoers() {
+  local etc_dir="$1" is_sandbox="$2"
+  local zz_file="${etc_dir}/sudoers.d/zz-cloud-nopasswd"
+  [[ -f "$zz_file" ]] || return 0
+  if [[ "$is_sandbox" -eq 0 && "$(id -u)" -ne 0 && "${LNMP_DOCTOR_TEST_DAEMONS:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  local -a bad_entries=() kept_lines=()
+  local line trimmed u hash
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+      kept_lines+=("$line")
+      continue
+    fi
+    u="${trimmed%%[[:space:]]*}"
+    if [[ "$u" = "root" || "$u" = "${DEVOPS_USER:-}" || "$u" = "${WHEEL_USER:-}" \
+       || "$u" = "${CYBER_ORDINARY:-}" || "$u" = "${CYBER_AUDIT:-}" || "$u" = "${CYBER_SAFE:-}" ]]; then
+      bad_entries+=("${u}(受管角色账号)")
+      continue
+    fi
+    if ! _doctor_acct_exists "$u" "$etc_dir"; then
+      bad_entries+=("${u}(账号不存在)")
+      continue
+    fi
+    hash="$(_doctor_read_shadow_hash "$u" "$etc_dir")"
+    case "$hash" in
+      "!"|"*"|"!!")
+        kept_lines+=("$line")
+        ;;
+      *)
+        bad_entries+=("${u}(锁定!*或已设密)")
+        ;;
+    esac
+  done < "$zz_file"
+
+  if [[ "${#bad_entries[@]}" -eq 0 ]]; then
+    doctor_record ok "cloud_sudoers_nopasswd" "云镜像初始免密 sudoers" "${zz_file} 无锁定(!*)或受管角色账号残留"
+    return 0
+  fi
+
+  local detail
+  detail="${zz_file} 含高危或过期免密条目: ${bad_entries[*]}"
+  if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    local has_active_kept=0 kl kt
+    for kl in ${kept_lines[@]+"${kept_lines[@]}"}; do
+      kt="${kl#"${kl%%[![:space:]]*}"}"
+      [[ -n "$kt" && "$kt" != \#* ]] && { has_active_kept=1; break; }
+    done
+    if [[ "$has_active_kept" -eq 0 ]]; then
+      rm -f "$zz_file"
+      doctor_record fixed "cloud_sudoers_nopasswd" "云镜像初始免密 sudoers" \
+        "已清理无有效初始账号的 ${zz_file}（剔除: ${bad_entries[*]}）"
+    else
+      local tmp_zz fix_zz_ok=1
+      tmp_zz="$(umask 077 && mktemp)"
+      printf '%s\n' "${kept_lines[@]}" > "$tmp_zz"
+      chmod 0440 "$tmp_zz"
+      if [[ "$is_sandbox" -eq 0 || "$(type -t visudo 2>/dev/null || true)" = "function" ]]; then
+        if ! command -v visudo >/dev/null 2>&1 || ! visudo -cf "$tmp_zz" >/dev/null 2>&1; then
+          fix_zz_ok=0
+        fi
+      fi
+      if [[ "$fix_zz_ok" -eq 1 ]]; then
+        mv -f "$tmp_zz" "$zz_file"
+        chmod 0440 "$zz_file" 2>/dev/null || true
+        doctor_record fixed "cloud_sudoers_nopasswd" "云镜像初始免密 sudoers" \
+          "已从 ${zz_file} 移除锁定/受管账号: ${bad_entries[*]}"
+      else
+        rm -f "$tmp_zz"
+        doctor_record fail "cloud_sudoers_nopasswd" "云镜像初始免密 sudoers" \
+          "更新 ${zz_file} 语法校验失败（待移除: ${bad_entries[*]}）" \
+          "以 root 执行 lnmp-init install ssh 重建 sudoers"
+      fi
+    fi
+  else
+    doctor_record fail "cloud_sudoers_nopasswd" "云镜像初始免密 sudoers" "$detail" \
+      "执行 lnmp-init doctor --fix 自动剔除锁定(!*)与受管角色账号"
+  fi
+}
+
+_doctor_collect_sshd_file_ports() {
+  local sshd_conf="$1" dropin_dir="$2" seen=" " v f
+  local -a files=()
+  if [[ -d "$dropin_dir" ]]; then
+    shopt -s nullglob
+    for f in "${dropin_dir}"/*.conf; do
+      [[ -f "$f" ]] && files+=("$f")
+    done
+    shopt -u nullglob
+  fi
+  [[ -f "$sshd_conf" ]] && files+=("$sshd_conf")
+  for f in ${files[@]+"${files[@]}"}; do
+    while IFS= read -r v; do
+      [[ "$v" =~ ^[0-9]+$ ]] || continue
+      case "$seen" in *" $v "*) continue ;; esac
+      seen+="${v} "
+      printf '%s\n' "$v"
+    done < <(awk '/^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+[0-9]+/ {print $2}' "$f" 2>/dev/null || true)
+  done
+}
+
+_doctor_sshd_file_conflicts() {
+  local sshd_conf="$1" dropin_dir="$2" want_port="$3"
+  [[ -f "$sshd_conf" ]] || return 1
+  local has_dropin=0 f
+  if [[ -f "${dropin_dir}/00-lnmp-hardening.conf" || -f "${dropin_dir}/99-lnmp-hardening.conf" ]]; then
+    has_dropin=1
+  fi
+  if [[ "$has_dropin" -eq 1 ]]; then
+    [[ -f "${dropin_dir}/99-lnmp-hardening.conf" ]] && return 0
+    grep -qE '^[[:space:]]*([Pp][Oo][Rr][Tt]|[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss])[[:space:]]+' "$sshd_conf" 2>/dev/null && return 0
+    if [[ -d "$dropin_dir" ]]; then
+      shopt -s nullglob
+      for f in "${dropin_dir}"/*.conf; do
+        case "$(basename "$f")" in
+          00-lnmp-hardening.conf|99-lnmp-hardening.conf) continue ;;
+        esac
+        grep -qE '^[[:space:]]*([Pp][Oo][Rr][Tt]|[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss])[[:space:]]+' "$f" 2>/dev/null && { shopt -u nullglob; return 0; }
+      done
+      shopt -u nullglob
+    fi
+  elif grep -q '^# >>> lnmp-ssh-hardening >>>$' "$sshd_conf" 2>/dev/null; then
+    awk '
+      /^# >>> lnmp-ssh-hardening >>>$/ { inside = 1; next }
+      /^# <<< lnmp-ssh-hardening <<<$/ { inside = 0; next }
+      !inside && /^[[:space:]]*([Pp][Oo][Rr][Tt]|[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss])[[:space:]]+/ { bad = 1 }
+      END { exit(bad ? 0 : 1) }
+    ' "$sshd_conf" && return 0
+  else
+    local fp_csv
+    fp_csv="$(_doctor_collect_sshd_file_ports "$sshd_conf" "$dropin_dir" | paste -sd ',' - 2>/dev/null || true)"
+    [[ "$fp_csv" == *,* ]] && return 0
+    [[ -n "$fp_csv" && "$fp_csv" != "$want_port" ]] && return 1
+  fi
+  return 1
+}
+
+_doctor_fix_sshd_legacy_conflicts() {
+  local sshd_conf="$1" dropin_dir="$2" want_port="$3" is_sandbox="$4" etc_dir="$5"
+  [[ -f "$sshd_conf" ]] || return 1
+  local main_bak dropin_bak="" had_dropin_dir=0 tmp
+  main_bak="$(mktemp)"
+  cp "$sshd_conf" "$main_bak" || { rm -f "$main_bak"; return 1; }
+  if [[ -d "$dropin_dir" ]]; then
+    had_dropin_dir=1
+    dropin_bak="$(mktemp -d)"
+    cp -a "${dropin_dir}/." "$dropin_bak/" 2>/dev/null || true
+  fi
+
+  _doctor_restore_sshd_bak() {
+    cp "$main_bak" "$sshd_conf"
+    if [[ "$had_dropin_dir" -eq 1 && -n "$dropin_bak" && -d "$dropin_bak" ]]; then
+      rm -rf "$dropin_dir"
+      mkdir -p "$dropin_dir"
+      cp -a "${dropin_bak}/." "$dropin_dir/" 2>/dev/null || true
+    fi
+    rm -f "$main_bak"
+    [[ -n "$dropin_bak" ]] && rm -rf "$dropin_bak"
+  }
+
+  if [[ -f "${dropin_dir}/00-lnmp-hardening.conf" || -f "${dropin_dir}/99-lnmp-hardening.conf" ]]; then
+    if [[ ! -f "${dropin_dir}/00-lnmp-hardening.conf" && -f "${dropin_dir}/99-lnmp-hardening.conf" ]]; then
+      cp "${dropin_dir}/99-lnmp-hardening.conf" "${dropin_dir}/00-lnmp-hardening.conf"
+      chmod 0600 "${dropin_dir}/00-lnmp-hardening.conf" 2>/dev/null || true
+    fi
+    rm -f "${dropin_dir}/99-lnmp-hardening.conf"
+    if declare -F _ssh_set_directive >/dev/null 2>&1; then
+      _ssh_set_directive "${dropin_dir}/00-lnmp-hardening.conf" "Port" "$want_port"
+    fi
+    if declare -F _ssh_comment_directives_in_file >/dev/null 2>&1; then
+      _ssh_comment_directives_in_file "$sshd_conf" both
+      _ssh_comment_other_dropins "$dropin_dir" both
+    else
+      tmp="$(mktemp)"
+      awk '
+        /^[[:space:]]*#/ { print; next }
+        /^[[:space:]]*([Pp][Oo][Rr][Tt]|[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss])[[:space:]]+/ { print "# lnmp-disabled: " $0; next }
+        { print }
+      ' "$sshd_conf" > "$tmp"
+      cat "$tmp" > "$sshd_conf"
+      rm -f "$tmp"
+    fi
+    if [[ "$etc_dir" = "/etc" ]] && declare -F _ssh_ensure_include_first >/dev/null 2>&1; then
+      _ssh_ensure_include_first "$sshd_conf"
+    fi
+  elif grep -q '^# >>> lnmp-ssh-hardening >>>$' "$sshd_conf" 2>/dev/null; then
+    tmp="$(mktemp)"
+    awk '
+      /^# >>> lnmp-ssh-hardening >>>$/ { inside = 1; print; next }
+      /^# <<< lnmp-ssh-hardening <<<$/ { inside = 0; print; next }
+      !inside && /^[[:space:]]*([Pp][Oo][Rr][Tt]|[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss])[[:space:]]+/ {
+        print "# lnmp-disabled: " $0
+        next
+      }
+      { print }
+    ' "$sshd_conf" > "$tmp"
+    cat "$tmp" > "$sshd_conf"
+    rm -f "$tmp"
+  else
+    tmp="$(mktemp)"
+    awk -v want="$want_port" '
+      /^[[:space:]]*#/ { print; next }
+      /^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/ {
+        if ($2 == want && !kept) { print; kept = 1; next }
+        print "# lnmp-disabled: " $0
+        next
+      }
+      { print }
+      END {
+        if (!kept) print "Port " want
+      }
+    ' "$sshd_conf" > "$tmp"
+    cat "$tmp" > "$sshd_conf"
+    rm -f "$tmp"
+  fi
+  chmod 0600 "$sshd_conf" 2>/dev/null || true
+
+  if [[ "$is_sandbox" -eq 0 || "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" ]] && command -v sshd >/dev/null 2>&1; then
+    declare -F _sshd_ensure_rundir >/dev/null 2>&1 && _sshd_ensure_rundir
+    local -a sshd_t_args=(-t)
+    [[ "$etc_dir" != "/etc" ]] && sshd_t_args=(-t -f "$sshd_conf")
+    if ! sshd "${sshd_t_args[@]}" >/dev/null 2>&1; then
+      _doctor_restore_sshd_bak
+      return 1
+    fi
+  fi
+
+  if { [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] || [[ "$(type -t systemctl 2>/dev/null || true)" = "function" ]]; } \
+    && command -v systemctl >/dev/null 2>&1; then
+    local unit="sshd"
+    declare -F _ssh_unit >/dev/null 2>&1 && unit="$(_ssh_unit)"
+    if ! systemctl try-reload-or-restart "$unit" >/dev/null 2>&1 && ! systemctl reload "$unit" >/dev/null 2>&1; then
+      _doctor_restore_sshd_bak
+      return 1
+    fi
+  fi
+
+  rm -f "$main_bak"
+  [[ -n "$dropin_bak" ]] && rm -rf "$dropin_bak"
+  return 0
+}
+
 _doctor_check_ssh_and_firewall() {
-  local is_sandbox="$1"
+  local is_sandbox="$1" etc_dir="${2:-/etc}"
+  local sshd_conf="${etc_dir}/ssh/sshd_config"
+  local dropin_dir="${etc_dir}/ssh/sshd_config.d"
+  local want_port="${SSH_PORT:-22}"
+
+  # 4.0 云镜像初始免密 sudoers 锁定(!*)账号与受管角色账号自愈
+  _doctor_check_cloud_sudoers "$etc_dir" "$is_sandbox"
+
   if [[ "$is_sandbox" -eq 1 && "${LNMP_DOCTOR_TEST_DAEMONS:-0}" != "1" ]]; then
+    if [[ -f "$sshd_conf" ]]; then
+      local sb_ports="" sb_conflict=0
+      sb_ports="$(_doctor_collect_sshd_file_ports "$sshd_conf" "$dropin_dir" | paste -sd ',' - 2>/dev/null || true)"
+      [[ -n "$sb_ports" ]] || sb_ports="$want_port"
+      if [[ "$sb_ports" == *,* ]] || _doctor_sshd_file_conflicts "$sshd_conf" "$dropin_dir" "$want_port"; then
+        sb_conflict=1
+      fi
+      if [[ "$sb_conflict" -eq 1 ]]; then
+        if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+          if _doctor_fix_sshd_legacy_conflicts "$sshd_conf" "$dropin_dir" "$want_port" "$is_sandbox" "$etc_dir"; then
+            doctor_record fixed "ssh_port_consistency" "SSH 端口与配置一致性" \
+              "已注释 ${sshd_conf} 中冲突的旧 Port/AllowUsers（生效端口: ${want_port}）"
+          else
+            doctor_record fail "ssh_port_consistency" "SSH 端口与配置一致性" \
+              "清理 ${sshd_conf} 冲突项失败（当前端口: ${sb_ports}）" \
+              "执行 lnmp-init install ssh --ssh-port=${want_port}"
+          fi
+        else
+          doctor_record fail "ssh_port_consistency" "SSH 端口与配置一致性" \
+            "检测到 ${sshd_conf} 残留冲突 Port/AllowUsers 或多端口并存 (端口: ${sb_ports}，期望唯一端口: ${want_port})" \
+            "执行 lnmp-init doctor --fix 自动注释冲突项"
+        fi
+      elif [[ "$sb_ports" != "$want_port" ]]; then
+        doctor_record warn "ssh_port_consistency" "SSH 端口一致性" \
+          "sshd 配置端口 (${sb_ports}) 与 lnmp-env SSH_PORT (${want_port}) 不一致" \
+          "执行 lnmp-init install ssh --ssh-port=${want_port} 同步"
+      else
+        doctor_record ok "ssh_port_consistency" "SSH 端口一致性" "SSH 配置端口 ${want_port} 无冲突残留"
+      fi
+    fi
     return 0
   fi
 
@@ -542,17 +1026,39 @@ _doctor_check_ssh_and_firewall() {
         "检查 /etc/ssh/sshd_config 及 /etc/ssh/sshd_config.d/*.conf"
     fi
 
-    # 4b. 当前 sshd 生效/监听端口与配置 SSH_PORT 一致性
-    local want_port="${SSH_PORT:-22}" eff_ports=""
+    # 4b. 当前 sshd 生效/监听端口与主配置残留冲突检查（严禁将多端口子串包含误判为 ok）
+    local eff_ports="" file_ports="" has_conflict=0
     if declare -F _sshd_effective_ports >/dev/null 2>&1; then
       eff_ports="$(_sshd_effective_ports | paste -sd ',' - 2>/dev/null || true)"
     fi
+    if [[ -f "$sshd_conf" ]]; then
+      file_ports="$(_doctor_collect_sshd_file_ports "$sshd_conf" "$dropin_dir" | paste -sd ',' - 2>/dev/null || true)"
+      if [[ -z "$eff_ports" ]]; then
+        eff_ports="$file_ports"
+      elif [[ "$file_ports" == *,* && "$eff_ports" != *,* ]]; then
+        eff_ports="$file_ports"
+      fi
+      _doctor_sshd_file_conflicts "$sshd_conf" "$dropin_dir" "$want_port" && has_conflict=1
+    fi
     [[ -n "$eff_ports" ]] || eff_ports="$want_port"
-    local port_match=0
-    case ",${eff_ports}," in
-      *",${want_port},"*) port_match=1 ;;
-    esac
-    if [[ "$port_match" -eq 0 ]]; then
+    [[ "$eff_ports" == *,* ]] && has_conflict=1
+
+    if [[ "$has_conflict" -eq 1 ]]; then
+      if [[ "${DOCTOR_FIX:-0}" = "1" && -f "$sshd_conf" ]]; then
+        if _doctor_fix_sshd_legacy_conflicts "$sshd_conf" "$dropin_dir" "$want_port" "$is_sandbox" "$etc_dir"; then
+          doctor_record fixed "ssh_port_consistency" "SSH 端口与配置一致性" \
+            "已注释 ${sshd_conf} 中冲突的旧 Port/AllowUsers 并校验重载 sshd（唯一端口 ${want_port}）"
+        else
+          doctor_record fail "ssh_port_consistency" "SSH 端口与配置一致性" \
+            "自动修复 ${sshd_conf} 冲突项或重载 sshd 失败，已安全回滚（当前端口: ${eff_ports}）" \
+            "执行 lnmp-init install ssh --ssh-port=${want_port} 修复"
+        fi
+      else
+        doctor_record fail "ssh_port_consistency" "SSH 端口与配置一致性" \
+          "sshd 存在多端口或主配置残留未注释的旧 Port/AllowUsers（生效端口: ${eff_ports}，期望唯一端口: ${want_port}）" \
+          "执行 lnmp-init doctor --fix 或 lnmp-init install ssh --ssh-port=${want_port}"
+      fi
+    elif [[ "$eff_ports" != "$want_port" ]]; then
       doctor_record warn "ssh_port_consistency" "SSH 端口一致性" \
         "sshd 配置生效端口 (${eff_ports}) 与 lnmp-env SSH_PORT (${want_port}) 不一致" \
         "执行 init.sh install ssh --ssh-port=${want_port} 同步"
@@ -569,21 +1075,14 @@ _doctor_check_ssh_and_firewall() {
     fi
   fi
 
-  # 4c. 激活态 firewalld / ufw 端口放行检查
+  # 4c. 激活态 firewalld / ufw 端口放行检查（严格仅检查/放行目标 SSH_PORT，绝不将残留 Port 22 重新放行）
   local need_web=0
   if has_service "php" || has_service "caddy" || container_ok "php" || container_ok "caddy"; then
     need_web=1
   fi
 
-  local -a check_ports=()
+  local -a check_ports=("${SSH_PORT:-22}")
   local p
-  if declare -F _firewall_ssh_ports_to_allow >/dev/null 2>&1; then
-    while IFS= read -r p; do
-      [[ -n "$p" ]] && check_ports+=("$p")
-    done < <(_firewall_ssh_ports_to_allow)
-  else
-    check_ports+=("${SSH_PORT:-22}")
-  fi
   if [[ "$need_web" -eq 1 ]]; then
     check_ports+=(80 443)
   fi
@@ -698,8 +1197,25 @@ os.replace(tmp, path)
 PY
 }
 
+_doctor_acme_script_is_legacy() {
+  local script_file="$1"
+  [[ -f "$script_file" ]] || return 1
+  grep -qE 'lib/common\.sh|(^|[[:space:]])(source|\.)[[:space:]]+.*common\.sh' "$script_file" 2>/dev/null
+}
+
+_doctor_acme_cron_is_legacy() {
+  local cron_txt="$1"
+  grep -qE '^[[:space:]]*0[[:space:]]+3[[:space:]]+1[[:space:]]+\*[[:space:]]+\*.*acme-renew\.sh' <<< "$cron_txt" && return 0
+  if grep -q 'acme-renew\.sh' <<< "$cron_txt"; then
+    if ! grep -qE '^[[:space:]]*[0-9*/,-]+[[:space:]]+[0-9*/,-]+[[:space:]]+\*[[:space:]]+\*[[:space:]]+\*[[:space:]]+.*acme-renew\.sh' <<< "$cron_txt"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 _doctor_check_docker_and_lnmp() {
-  local daemon_json="$1" data_dir="$2" acme_bin="$3" is_sandbox="$4"
+  local daemon_json="$1" data_dir="$2" acme_bin="$3" is_sandbox="$4" conf_file="${5:-${CONF_FILE:-/etc/lnmp-env.conf}}"
   local compose_file="${data_dir}/docker-compose.yml"
 
   # 5a. daemon.json 文件合法性与 registry-mirrors URL 格式检查（沙箱与真实环境均可测）
@@ -738,37 +1254,63 @@ _doctor_check_docker_and_lnmp() {
     fi
   fi
 
-  # 5c. ACME 每日续期脚本与定时任务检查
-  if has_service "acme"; then
-    local acme_issues=()
+  # 5c. ACME 每日续期脚本与定时任务检查（含旧版 lib/common.sh 依赖与每月 0 3 1 * * cron 升级）
+  if has_service "acme" || [[ -f "$acme_bin" ]]; then
+    local acme_issues=() check_acme_cron=0
+    if { [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] || [[ "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" && "$(type -t crontab 2>/dev/null || true)" = "function" ]]; } \
+      && command -v crontab >/dev/null 2>&1; then
+      check_acme_cron=1
+    fi
     if [[ ! -f "$acme_bin" ]]; then
       acme_issues+=("缺少 ${acme_bin}")
-    elif [[ ! -x "$acme_bin" ]]; then
-      acme_issues+=("${acme_bin} 缺少可执行权限")
+    else
+      if [[ ! -x "$acme_bin" ]]; then
+        acme_issues+=("${acme_bin} 缺少可执行权限")
+      fi
+      if _doctor_acme_script_is_legacy "$acme_bin"; then
+        acme_issues+=("${acme_bin} 仍依赖旧版外部 lib/common.sh（需升级为自包含版本）")
+      fi
     fi
-    if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] && command -v crontab >/dev/null 2>&1; then
+    if [[ "$check_acme_cron" -eq 1 ]]; then
       local root_cron
       root_cron="$(crontab -l 2>/dev/null || true)"
-      [[ "$root_cron" == *"acme-renew.sh"* ]] || acme_issues+=("root crontab 缺少 acme-renew.sh 每日任务")
+      if [[ "$root_cron" != *"acme-renew.sh"* ]]; then
+        acme_issues+=("root crontab 缺少 acme-renew.sh 每日任务")
+      elif _doctor_acme_cron_is_legacy "$root_cron"; then
+        acme_issues+=("root crontab 中 acme-renew.sh 仍为旧版非每日周期（如 0 3 1 * *，应升级为每日 15 3 * * *）")
+      fi
     fi
 
     if [[ "${#acme_issues[@]}" -eq 0 ]]; then
-      doctor_record ok "acme_cron" "ACME 自动续期任务" "${acme_bin} 与定时续期配置完整"
+      doctor_record ok "acme_cron" "ACME 自动续期任务" "${acme_bin} 与每日续期配置完整"
     elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
-      if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] && declare -F _setup_acme_cron >/dev/null 2>&1; then
-        DATA_DIR="$data_dir" _setup_acme_cron >/dev/null 2>&1 || true
+      if declare -F _setup_acme_cron >/dev/null 2>&1; then
+        local skip_ct=1
+        [[ "$check_acme_cron" -eq 1 ]] && skip_ct=0
+        DATA_DIR="$data_dir" CONF_FILE="$conf_file" LNMP_ACME_RENEW_BIN="$acme_bin" LNMP_ACME_SKIP_CRONTAB="$skip_ct" \
+          _setup_acme_cron >/dev/null 2>&1 || true
       elif [[ -f "$acme_bin" ]]; then
         chmod 0755 "$acme_bin" 2>/dev/null || true
       fi
-      if [[ -x "$acme_bin" ]]; then
-        doctor_record fixed "acme_cron" "ACME 自动续期任务" "已修复 ACME 续期脚本与定时任务"
+      local -a acme_remain=()
+      [[ -x "$acme_bin" ]] || acme_remain+=("${acme_bin} 未就绪或不可执行")
+      _doctor_acme_script_is_legacy "$acme_bin" && acme_remain+=("${acme_bin} 仍含旧版 lib/common.sh 依赖")
+      if [[ "$check_acme_cron" -eq 1 ]]; then
+        local after_cron
+        after_cron="$(crontab -l 2>/dev/null || true)"
+        if [[ "$after_cron" != *"acme-renew.sh"* ]] || _doctor_acme_cron_is_legacy "$after_cron"; then
+          acme_remain+=("root crontab 尚未升级为每日续期")
+        fi
+      fi
+      if [[ "${#acme_remain[@]}" -eq 0 ]]; then
+        doctor_record fixed "acme_cron" "ACME 自动续期任务" "已升级自包含 ACME 续期脚本与每日 (15 3 * * *) 定时任务"
       else
-        doctor_record warn "acme_cron" "ACME 自动续期任务" "$(IFS='；'; printf '%s' "${acme_issues[*]}")" \
-          "执行 init.sh install acme 重建续期脚本与 cron"
+        doctor_record warn "acme_cron" "ACME 自动续期任务" "$(IFS='；'; printf '%s' "${acme_remain[*]}")" \
+          "执行 lnmp-init install acme 重建续期脚本与 cron"
       fi
     else
       doctor_record warn "acme_cron" "ACME 自动续期任务" "$(IFS='；'; printf '%s' "${acme_issues[*]}")" \
-        "执行 init.sh doctor --fix 或 init.sh install acme"
+        "执行 lnmp-init doctor --fix 或 lnmp-init install acme"
     fi
   fi
 
@@ -905,20 +1447,21 @@ _doctor_check_node_and_pm2() {
       if devops_bash_c 'command -v pnpm >/dev/null 2>&1 && command -v yarn >/dev/null 2>&1' >/dev/null 2>&1; then
         doctor_record ok "node_corepack" "Node 包管理器 (pnpm/yarn)" "pnpm 与 yarn 在 ${du} 环境可用"
       elif [[ "${DOCTOR_FIX:-0}" = "1" ]] && declare -F _node_enable_corepack >/dev/null 2>&1; then
-        if _node_enable_corepack >/dev/null 2>&1; then
+        if ( _node_enable_corepack ) >/dev/null 2>&1 \
+          && devops_bash_c 'command -v pnpm >/dev/null 2>&1 && command -v yarn >/dev/null 2>&1' >/dev/null 2>&1; then
           doctor_record fixed "node_corepack" "Node 包管理器 (pnpm/yarn)" "已通过 corepack 为 ${du} 启用 pnpm 与 yarn"
         else
           doctor_record warn "node_corepack" "Node 包管理器 (pnpm/yarn)" "自动启用 pnpm/yarn 失败" \
-            "执行 init.sh install node 修复包管理器"
+            "执行 lnmp-init install node 修复包管理器"
         fi
       else
         doctor_record warn "node_corepack" "Node 包管理器 (pnpm/yarn)" "${du} 环境下缺少 pnpm 或 yarn" \
-          "执行 init.sh doctor --fix 或 init.sh install node"
+          "执行 lnmp-init doctor --fix 或 lnmp-init install node"
       fi
     fi
   fi
 
-  # 6c. pm2-${DEVOPS_USER}.service 是否具备 After=docker.service override 及稳定路径
+  # 6c. pm2-${DEVOPS_USER}.service 是否具备 After=docker.service override 及稳定路径（清理后二次复检）
   local unit="pm2-${du}"
   local unit_file="${systemd_dir}/${unit}.service"
   local dropin_dir="${systemd_dir}/${unit}.service.d"
@@ -958,11 +1501,24 @@ EOF
       if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
       fi
-      doctor_record fixed "pm2_systemd_override" "PM2 开机自启依赖" \
-        "已写入 ${override_file} (After=docker.service) 并净化单元路径"
+      local -a pm2_remain=()
+      if [[ ! -f "$override_file" ]] || ! grep -qE '^After=.*docker\.service' "$override_file" 2>/dev/null; then
+        pm2_remain+=("缺少 ${override_file} 的 After=docker.service 依赖声明")
+      fi
+      if [[ -f "$unit_file" ]] && grep -qE 'fnm_multishells|node-versions/v[0-9]+' "$unit_file" 2>/dev/null; then
+        pm2_remain+=("${unit_file} 仍残留临时 fnm_multishells 或固定小版本路径")
+      fi
+      if [[ "${#pm2_remain[@]}" -eq 0 ]]; then
+        doctor_record fixed "pm2_systemd_override" "PM2 开机自启依赖" \
+          "已写入 ${override_file} (After=docker.service) 并净化复检单元路径"
+      else
+        doctor_record fail "pm2_systemd_override" "PM2 开机自启依赖" \
+          "$(IFS='；'; printf '%s' "${pm2_remain[*]}")" \
+          "执行 lnmp-init install pm2 重建 PM2 systemd 单元"
+      fi
     else
       doctor_record warn "pm2_systemd_override" "PM2 开机自启依赖" "$(IFS='；'; printf '%s' "${pm2_issues[*]}")" \
-        "执行 init.sh doctor --fix 自动写入 systemd override"
+        "执行 lnmp-init doctor --fix 自动写入 systemd override 并净化路径"
     fi
   fi
 }
@@ -981,11 +1537,12 @@ run_init_doctor() {
   fi
 
   local doc_root="${root_prefix:-/}"
-  local doc_conf doc_secrets doc_data doc_libexec doc_bin doc_fnm doc_daemon_json doc_systemd doc_node_marker doc_pm2_marker doc_acme_bin
+  local doc_etc doc_conf doc_secrets doc_data doc_libexec doc_bin doc_fnm doc_daemon_json doc_systemd doc_node_marker doc_pm2_marker doc_acme_bin
 
   if [[ "$is_sandbox" -eq 1 ]]; then
-    doc_conf="${LNMP_CONF_FILE:-${root_prefix}/etc/lnmp-env.conf}"
-    doc_secrets="${LNMP_SECRETS_FILE:-${root_prefix}/etc/lnmp-secrets.conf}"
+    doc_etc="${LNMP_ETC_DIR:-${root_prefix}/etc}"
+    doc_conf="${LNMP_CONF_FILE:-${doc_etc}/lnmp-env.conf}"
+    doc_secrets="${LNMP_SECRETS_FILE:-${doc_etc}/lnmp-secrets.conf}"
     if [[ -f "$doc_conf" && -r "$doc_conf" && -z "${LNMP_CONF_FILE:-}" ]]; then
       # 加载沙箱内的环境配置
       CONF_FILE="$doc_conf" LNMP_SECRETS_FILE="$doc_secrets" conf_load
@@ -994,12 +1551,13 @@ run_init_doctor() {
     doc_libexec="${LNMP_LIBEXEC_DIR:-${root_prefix}/usr/local/libexec}"
     doc_bin="${LNMP_BIN_DIR:-${root_prefix}/usr/local/bin}"
     doc_fnm="${LNMP_FNM_DIR:-${root_prefix}/usr/local/fnm}"
-    doc_daemon_json="${LNMP_DOCKER_DAEMON_JSON:-${root_prefix}/etc/docker/daemon.json}"
-    doc_systemd="${LNMP_SYSTEMD_DIR:-${root_prefix}/etc/systemd/system}"
-    doc_node_marker="${LNMP_NODE_MARKER:-${root_prefix}/etc/node-init.done}"
-    doc_pm2_marker="${LNMP_PM2_MARKER:-${root_prefix}/etc/pm2-init.done}"
+    doc_daemon_json="${LNMP_DOCKER_DAEMON_JSON:-${doc_etc}/docker/daemon.json}"
+    doc_systemd="${LNMP_SYSTEMD_DIR:-${doc_etc}/systemd/system}"
+    doc_node_marker="${LNMP_NODE_MARKER:-${doc_etc}/node-init.done}"
+    doc_pm2_marker="${LNMP_PM2_MARKER:-${doc_etc}/pm2-init.done}"
     doc_acme_bin="${LNMP_ACME_RENEW_BIN:-${doc_bin}/acme-renew.sh}"
   else
+    doc_etc="${LNMP_ETC_DIR:-/etc}"
     doc_conf="${CONF_FILE:-/etc/lnmp-env.conf}"
     doc_secrets="${LNMP_SECRETS_FILE:-/etc/lnmp-secrets.conf}"
     doc_data="${DATA_DIR:-/data/docker-lnmp}"
@@ -1029,9 +1587,10 @@ run_init_doctor() {
 
   _doctor_check_disk_and_dirs "$doc_root" "$doc_data" "$is_sandbox"
   _doctor_check_configs "$doc_conf" "$doc_secrets" "$is_sandbox"
-  _doctor_check_accounts_and_wrappers "$doc_libexec" "$doc_bin" "$is_sandbox"
-  _doctor_check_ssh_and_firewall "$is_sandbox"
-  _doctor_check_docker_and_lnmp "$doc_daemon_json" "$doc_data" "$doc_acme_bin" "$is_sandbox"
+  _doctor_check_accounts_and_wrappers "$doc_libexec" "$doc_bin" "$is_sandbox" "$doc_etc"
+  _doctor_check_legacy_migration "$doc_etc" "$doc_bin"
+  _doctor_check_ssh_and_firewall "$is_sandbox" "$doc_etc"
+  _doctor_check_docker_and_lnmp "$doc_daemon_json" "$doc_data" "$doc_acme_bin" "$is_sandbox" "$doc_conf"
   _doctor_check_node_and_pm2 "$doc_fnm" "$doc_node_marker" "$doc_pm2_marker" "$doc_systemd" "$is_sandbox"
 
   doctor_emit_summary "init"

@@ -604,9 +604,9 @@ _validate_exec() {
     _validate_acme_exec_cmd "${args[@]:$((i + 1))}"
   fi
   local rem=$((argc - i - 1))
-  if [[ "$cname" = "lnmp-caddy" && "$_EXEC_HAS_USER" -eq 0 && "$_EXEC_HAS_ENV" -eq 0 && "$_EXEC_HAS_WORKDIR" -eq 0 && "$rem" -eq 4 ]]; then
+  if [[ ( "$cname" = "lnmp-caddy" || "$cname" =~ ^lnmp-php([0-9]+)?$ ) && "$_EXEC_HAS_USER" -eq 0 && "$_EXEC_HAS_ENV" -eq 0 && "$_EXEC_HAS_WORKDIR" -eq 0 && "$rem" -eq 4 ]]; then
     case "${args[$((i + 1))]}" in
-      caddy|/usr/bin/caddy|/usr/local/bin/caddy|/usr/local/bin/frankenphp)
+      caddy|/usr/bin/caddy|/usr/local/bin/caddy|frankenphp|/usr/local/bin/frankenphp)
         case "${args[$((i + 2))]}" in
           validate|reload)
             if [[ "${args[$((i + 3))]}" = "--config" && "${args[$((i + 4))]}" = "/etc/caddy/Caddyfile" ]]; then
