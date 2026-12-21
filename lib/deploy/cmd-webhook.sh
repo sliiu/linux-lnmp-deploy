@@ -17,7 +17,7 @@ _webhook_save_on_add() {
   fi
   [[ "$mode" != "release" || -n "$WEBHOOK_RELEASE_NAME" ]] \
     || die "静态站点 release 模式需 --webhook-release-name="
-  local fe="" sec
+  local sec
   _webhook_collect_secret ""
   sec="$(_webhook_write_site_config "$DOMAIN" "$mode" "$GIT_REPO" "${WEBHOOK_RELEASE_NAME:-}" "${WEBHOOK_SECRET}")"
   ok "Webhook 已配置（mode=${mode}）"
@@ -35,7 +35,7 @@ _webhook_save_on_add() {
 
 # release 模式：交互收集 token / asset / 增量开关（更新时留空保留原值）
 _webhook_collect_site_release_opts() {
-  local wf_old="${1:-}" old_gh="" old_ge="" old_asset="" old_inc="0" repo_lc t _mi
+  local wf_old="${1:-}" old_gh="" old_ge="" old_asset="" old_inc="0" repo_lc _mi
   [[ -f "$wf_old" ]] && {
     old_gh="$(_webhook_read_kv "$wf_old" github_token)" || true
     old_ge="$(_webhook_read_kv "$wf_old" gitee_token)" || true
@@ -43,6 +43,13 @@ _webhook_collect_site_release_opts() {
     old_inc="$(_webhook_read_kv "$wf_old" incremental)" || old_inc="0"
   }
   old_inc="$(_webhook_normalize_incremental "$old_inc")"
+  if [[ "${YES:-0}" -eq 1 ]]; then
+    [[ -z "${WEBHOOK_ASSET_NAME:-}" && -n "$old_asset" ]] && WEBHOOK_ASSET_NAME="$old_asset"
+    [[ -z "${WEBHOOK_SITE_GITHUB_TOKEN:-}" && -n "$old_gh" ]] && WEBHOOK_SITE_GITHUB_TOKEN="$old_gh"
+    [[ -z "${WEBHOOK_SITE_GITEE_TOKEN:-}" && -n "$old_ge" ]] && WEBHOOK_SITE_GITEE_TOKEN="$old_ge"
+    WEBHOOK_INCREMENTAL="$(_webhook_normalize_incremental "${WEBHOOK_INCREMENTAL:-$old_inc}")"
+    return 0
+  fi
   repo_lc="$(printf '%s' "${GIT_REPO:-}" | tr '[:upper:]' '[:lower:]')"
 
   if [[ -z "${WEBHOOK_ASSET_NAME:-}" ]]; then
@@ -134,6 +141,8 @@ _webhook_configure_site() {
       GIT_REPO="$remote"
     elif [[ -f "$wf_old" ]]; then
       GIT_REPO="$(_webhook_read_kv "$wf_old" git_repo)"
+    elif [[ "${YES:-0}" -eq 1 ]]; then
+      die "--yes 模式下启用 webhook 必须指定 --git="
     else
       prompt_required "Git 仓库地址（release 仅匹配用；tag 模式需可 pull）"
       GIT_REPO=$PROMPT_RESULT
@@ -142,6 +151,13 @@ _webhook_configure_site() {
   [[ -n "$GIT_REPO" ]] || { menu_fail "Git 仓库地址不能为空" || return 1; }
 
   if [[ "$WEBHOOK_MODE" = "release" && -z "$WEBHOOK_RELEASE_NAME" ]]; then
+    if [[ "${YES:-0}" -eq 1 ]]; then
+      if [[ -n "${old_rel:-}" ]]; then
+        WEBHOOK_RELEASE_NAME="$old_rel"
+      else
+        die "--yes 模式下 release webhook 必须指定 --webhook-release-name="
+      fi
+    fi
     while [[ -z "$WEBHOOK_RELEASE_NAME" ]]; do
       prompt "Release 名称（前缀匹配 CI 的 release/app/tag，如 admin 或 slimppt）" "${old_rel:-}"
       WEBHOOK_RELEASE_NAME=$PROMPT_RESULT
@@ -156,6 +172,9 @@ _webhook_configure_site() {
 
   [[ "$WEBHOOK_MODE" = "release" ]] && _webhook_collect_site_release_opts "$wf_old"
 
+  if [[ "${YES:-0}" -eq 1 && -z "${WEBHOOK_SECRET:-}" && -z "${old_secret:-}" ]]; then
+    die "--yes 模式下首次启用 webhook 必须指定 --webhook-secret="
+  fi
   _webhook_collect_secret "${old_secret:-}"
   local sec="${WEBHOOK_SECRET}"
   sec="$(_webhook_write_site_config "$DOMAIN" "$WEBHOOK_MODE" "$GIT_REPO" "${WEBHOOK_RELEASE_NAME:-}" "$sec")"
@@ -167,14 +186,14 @@ _webhook_configure_site() {
       if container_ok "$(_web_container)"; then
         gen_nginx_pm2 "$DOMAIN" || warn "Caddy 配置写入失败"
         fix_site_readable_for_nginx "$DOMAIN" "pm2" "" || true
-        _caddy_reload_soft "Caddy 已切换为 PM2 反代"
+        _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已切换为 PM2 反代"
       fi
     elif [[ "$st" = "frontend" ]]; then
       info "静态产物将解压到 ${WWW_ROOT}/${DOMAIN}/（站点根，不用 dist）"
       if container_ok "$(_web_container)"; then
         gen_nginx_frontend "$DOMAIN" "" || warn "Caddy 配置写入失败"
         fix_site_readable_for_nginx "$DOMAIN" "frontend" "" || true
-        _caddy_reload_soft "Caddy 已切换为站点根目录"
+        _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已切换为站点根目录"
       fi
     fi
   fi
@@ -195,14 +214,21 @@ _webhook_configure_site() {
 }
 
 _webhook_prompt_notify_url() {
+  [[ "${YES:-0}" -eq 1 ]] && return 0
   while true; do
     prompt "异常通知 URL（企业微信/钉钉机器人 webhook，留空保留，- 清除）" "${WEBHOOK_NOTIFY_URL:-}"
     case "$PROMPT_RESULT" in
-      -) WEBHOOK_NOTIFY_URL=""; WEBHOOK_NOTIFY_URL_SET=1; return 0 ;;
+      -)
+        WEBHOOK_NOTIFY_URL=""
+        # shellcheck disable=SC2034
+        WEBHOOK_NOTIFY_URL_SET=1
+        return 0
+        ;;
       "") return 0 ;;
       *)
         if [[ "$PROMPT_RESULT" =~ ^https?:// ]]; then
           WEBHOOK_NOTIFY_URL=$PROMPT_RESULT
+          # shellcheck disable=SC2034
           WEBHOOK_NOTIFY_URL_SET=1
           return 0
         fi
@@ -224,11 +250,11 @@ _collect_webhook_setup_interactive() {
     info "可重新选择以下选项更新配置"
   fi
 
-  if [[ "$cli_only" -eq 1 ]]; then
-    local need_mode=0 need_domain=0
-    [[ -z "${WEBHOOK_PUBLIC_MODE:-}" ]] && need_mode=1
-    [[ "${WEBHOOK_PUBLIC_MODE:-}" = "nginx" && -z "${WEBHOOK_PROXY_DOMAIN:-}" ]] && need_domain=1
-    [[ "$need_mode" -eq 0 && "$need_domain" -eq 0 ]] && return 0
+  if [[ "$cli_only" -eq 1 || "${YES:-0}" -eq 1 ]]; then
+    WEBHOOK_PUBLIC_MODE="${WEBHOOK_PUBLIC_MODE:-local}"
+    [[ "${WEBHOOK_PUBLIC_MODE}" = "nginx" && -z "${WEBHOOK_PROXY_DOMAIN:-}" ]] \
+      && die "Caddy 反代模式需指定 --webhook-proxy-domain="
+    return 0
   fi
 
   local _i _keep=0
@@ -318,10 +344,10 @@ cmd_webhook() {
         _i=$MENU_SELECT_RESULT
         echo ""
         case "$_i" in
-          0) _webhook_reset_configure_state; DOMAIN=""; cmd_webhook_enable || true ;;
-          1) DOMAIN=""; cmd_webhook_disable || true ;;
-          2) cmd_webhook_setup || true ;;
-          3) cmd_webhook_list || true ;;
+          0) _webhook_reset_configure_state; DOMAIN=""; _run_errexit_tx cmd_webhook_enable ;;
+          1) DOMAIN=""; _run_errexit_tx cmd_webhook_disable ;;
+          2) _run_errexit_tx cmd_webhook_setup ;;
+          3) _run_errexit_tx cmd_webhook_list ;;
           4) return 0 ;;
         esac
         echo ""
@@ -373,7 +399,8 @@ cmd_webhook_list() {
     secret="$(_webhook_read_kv "$conf" secret)"
     gh_t="$(_webhook_read_kv "$conf" github_token)" || true
     asset="$(_webhook_read_kv "$conf" asset_name)" || true
-    local inc="$(_webhook_read_kv "$conf" incremental)" || inc="0"
+    local inc
+    inc="$(_webhook_read_kv "$conf" incremental)" || inc="0"
     inc="$(_webhook_normalize_incremental "$inc")"
     printf "  %-28s mode:%-8s release:%-16s\n" "$domain" "$mode" "${rel:--}"
     printf "    repo: %s\n" "$repo"
@@ -415,6 +442,11 @@ cmd_webhook_setup() {
     *) die "无效 WEBHOOK_PUBLIC_MODE: ${WEBHOOK_PUBLIC_MODE}（nginx | bind | local）" ;;
   esac
 
+  WEBHOOK_PORT="${WEBHOOK_PORT:-9080}"
+  _validate_port "$WEBHOOK_PORT" || die "无效 WEBHOOK_PORT: ${WEBHOOK_PORT}"
+  WEBHOOK_PATH="${WEBHOOK_PATH:-/hooks}"
+  _webhook_validate_path "$WEBHOOK_PATH" || die "无效 WEBHOOK_PATH: ${WEBHOOK_PATH}（须以 / 开头且仅含合法路径字符，不能为根 / 或含 ..）"
+
   new_proxy="${WEBHOOK_PROXY_DOMAIN:-}"
 
   if [[ "$WEBHOOK_PUBLIC_MODE" = "nginx" ]]; then
@@ -436,6 +468,7 @@ cmd_webhook_setup() {
       WEBHOOK_BIND=127.0.0.1
     fi
     [[ -n "$WEBHOOK_BIND" ]] || WEBHOOK_BIND=127.0.0.1
+    _webhook_validate_bind "$WEBHOOK_BIND" || die "无效 WEBHOOK_BIND: ${WEBHOOK_BIND}"
   fi
 
   _webhook_write_listener_env
@@ -513,7 +546,8 @@ cmd_webhook_handle() {
     ok "webhook delivery 已处理: ${delivery_id}"
     return 0
   fi
-  if ! _webhook_process_payload "$WEBHOOK_BODY_FILE" "${WEBHOOK_EVENT:-}" "$gh_sig" "$gitee_token" "${WEBHOOK_HEADERS_FILE:-}"; then
+  _run_errexit_tx _webhook_process_payload "$WEBHOOK_BODY_FILE" "${WEBHOOK_EVENT:-}" "$gh_sig" "$gitee_token" "${WEBHOOK_HEADERS_FILE:-}"
+  if [[ "${_ERREXIT_TX_RC:-0}" -ne 0 ]]; then
     warn "webhook handle 结束: payload 处理失败"
     ops_notify_exception "webhook 处理失败" "payload 处理失败"
     _webhook_release_delivery_lock
@@ -572,7 +606,8 @@ cmd_rollback() {
 
   hr; info "回退 ${DOMAIN} → ${ver}"; echo ""
   _webhook_acquire_lock "$DOMAIN" || { menu_fail "无法获取站点部署锁" || return 0; }
-  if ! ( _webhook_restore_backup "$DOMAIN" "$backup_dir" ); then
+  _run_errexit_tx _webhook_restore_backup "$DOMAIN" "$backup_dir"
+  if [[ "${_ERREXIT_TX_RC:-0}" -ne 0 ]]; then
     _webhook_release_lock "$DOMAIN"
     menu_fail "回退失败" || return 0
   fi

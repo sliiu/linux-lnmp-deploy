@@ -6,12 +6,16 @@ cmd_ssl() {
   require_domain "$DOMAIN"
 
   local site_dir="${WWW_ROOT}/${DOMAIN}"
-  [[ -d "$site_dir" ]] || { menu_fail "站点 ${DOMAIN} 不存在" || return 0; }
+  if [[ ! -d "$site_dir" && ! -f "$(site_caddy_file "$DOMAIN")" ]]; then
+    menu_fail "站点 ${DOMAIN} 不存在" || return 0
+  fi
 
   local site_type
   site_type="$(_site_type_for_domain "$DOMAIN")"
 
-  _collect_ssl_dns_interactive full
+  if [[ "${YES:-0}" -ne 1 ]]; then
+    _collect_ssl_dns_interactive full
+  fi
   SSL_DNS="${SSL_DNS:-${ACME_SSL_DNS_DEFAULT:-webroot}}"
   case "$SSL_DNS" in
     webroot|dns_cf|dns_ali|dns_dp|dns_gd|dns_aws|dns_tencent) ;;
@@ -19,7 +23,7 @@ cmd_ssl() {
   esac
   if _is_dns_mode "$SSL_DNS"; then
     container_ok "lnmp-acme" || { menu_fail "lnmp-acme 未运行（DNS-01 需要 acme.sh）" || return 0; }
-    _collect_ssl_dns_creds_interactive
+    [[ "${YES:-0}" -eq 1 ]] || _collect_ssl_dns_creds_interactive
     _acme_ssl_validate_dns_creds "$SSL_DNS"
   fi
 
@@ -109,9 +113,12 @@ usage() {
   --gd-key= --gd-secret=     dns_gd: GoDaddy
   --aws-access-key= --aws-secret-key=  dns_aws: Route53
   --tencent-secret-id= --tencent-secret-key=  dns_tencent: 腾讯云 DNSPod API
-  --force-ssl           强制重新签发证书
+  --force-ssl           强制重新签发/检查证书
   --ssl-staging         使用 LE 测试 CA（规避正式限流/调试，浏览器不信任）
-  --yes                 跳过确认（remove 时）
+  --skip-dns-check      跳过 HTTP-01 签发前的本地 DNS 解析预检（VPC/CDN/反代场景适用）
+  --yes                 非交互模式（使用安全默认值；remove 时默认保留数据库与代码目录）
+  --drop-db             remove 时一并删除该站点的数据库与独占用户（若他站共享则自动跳过）
+  --purge-code          remove 时一并删除 ${DATA_DIR:-/data/docker-lnmp}/www/<域名> 代码目录
   --all                 status：检查 caddy/sites 中全部站点（简略；详单用 --domain）
 
 示例:

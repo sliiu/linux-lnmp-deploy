@@ -161,6 +161,55 @@ _addr_on_host() {
   return 1
 }
 
+_host_public_egress_addrs() {
+  if [[ -n "${SSL_PUBLIC_EGRESS_IP:-}" ]]; then
+    printf '%s\n' "${SSL_PUBLIC_EGRESS_IP}" | tr ', ' '\n\n' | sed '/^$/d'
+    return 0
+  fi
+  command -v curl &>/dev/null || return 0
+  local u out
+  for u in "${SSL_PUBLIC_IP_PROBE_URL:-https://api.ipify.org}" "https://ifconfig.me/ip"; do
+    [[ -n "$u" ]] || continue
+    out="$(curl -fsS --connect-timeout 2 --max-time 3 "$u" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$out" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$out" =~ ^[0-9A-Fa-f:]+$ ]]; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  done
+}
+
+_ip_is_public_global() {
+  local ip="$1"
+  if command -v python3 &>/dev/null; then
+    python3 -c 'import ipaddress, sys
+try:
+    a = ipaddress.ip_address(sys.argv[1])
+    sys.exit(0 if a.is_global else 1)
+except Exception:
+    sys.exit(1)
+' "$ip" 2>/dev/null
+    return $?
+  fi
+  case "$ip" in
+    127.*|0.*|10.*|192.168.*|169.254.*|224.*|240.*|255.*|::1|::|fe80:*|FE80:*|fc*|fd*|FC*|FD*)
+      return 1 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[0-1].*)
+      return 1 ;;
+  esac
+  return 0
+}
+
+_addr_matches_public_egress() {
+  local want="$1" a
+  want="$(_normalize_ip "$want")"
+  while IFS= read -r a || [[ -n "$a" ]]; do
+    [[ -n "$a" ]] || continue
+    a="$(_normalize_ip "$a")"
+    [[ "$a" = "$want" ]] && return 0
+  done < <(_host_public_egress_addrs)
+  return 1
+}
+
 _ssl_validate_dns_ready() {
   local domain="$1" mode="$2"
   # DNS-01 用 DNS API 写 _acme-challenge TXT，不要求站点主机名已有 A/AAAA。
@@ -174,11 +223,20 @@ _ssl_validate_dns_ready() {
     return 0
   fi
 
+  if [[ "${SKIP_DNS_CHECK:-0}" -eq 1 ]]; then
+    info "已跳过域名 ${domain} 的 DNS 解析预检（--skip-dns-check）"
+    return 0
+  fi
+
   info "检查域名 ${domain} 的 DNS 解析（HTTP-01 / webroot）..."
-  local resolved matched="" rec
+  local resolved matched="" egress_matched="" rec resolved_one
   resolved="$(_dns_lookup_addrs "$domain")"
   if [[ -z "$resolved" ]]; then
-    die "DNS 解析失败（NXDOMAIN）：域名 ${domain} 未解析到本机。HTTP-01 / webroot 需要域名指向本机且 80 端口公网可达。请添加 A/AAAA 记录并等待生效，或改用 DNS-01（如 --dns=dns_cf；TXT 由 DNS API 写入，不要求 A 记录）。"
+    if [[ "${SSL_SOFT_FAIL:-0}" = "1" ]]; then
+      warn "DNS 解析暂未查到 ${domain} 的 A/AAAA 记录（NXDOMAIN），稍后解析生效后可自动或手动签发"
+      return 1
+    fi
+    die "DNS 解析失败（NXDOMAIN）：域名 ${domain} 未查到 A/AAAA 记录。请添加 DNS 记录等待生效、使用 --skip-dns-check 跳过预检，或改用 DNS-01（如 --dns=dns_cf）。"
   fi
   while IFS= read -r rec || [[ -n "$rec" ]]; do
     [[ -z "$rec" ]] && continue
@@ -187,10 +245,35 @@ _ssl_validate_dns_ready() {
       break
     fi
   done <<< "$resolved"
-  if [[ -z "$matched" ]]; then
-    die "域名 ${domain} 的 A/AAAA（$(printf '%s' "$resolved" | tr '\n' ' ')）未指向本机地址。HTTP-01 / webroot 需要解析到本机且 80 端口公网可达。请修正 DNS，或改用 DNS-01。"
+  if [[ -n "$matched" ]]; then
+    ok "域名 ${domain} 解析到本机网卡: ${matched}"
+    return 0
   fi
-  ok "域名 ${domain} 解析到本机: ${matched}"
+  while IFS= read -r rec || [[ -n "$rec" ]]; do
+    [[ -z "$rec" ]] && continue
+    if _addr_matches_public_egress "$rec"; then
+      egress_matched="$rec"
+      break
+    fi
+  done <<< "$resolved"
+  if [[ -n "$egress_matched" ]]; then
+    ok "域名 ${domain} 解析到本机公网出口（VPC/EIP/NAT）: ${egress_matched}"
+    return 0
+  fi
+  resolved_one="$(printf '%s' "$resolved" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  local has_public=0
+  while IFS= read -r rec || [[ -n "$rec" ]]; do
+    [[ -z "$rec" ]] && continue
+    if _ip_is_public_global "$rec"; then
+      has_public=1
+      break
+    fi
+  done <<< "$resolved"
+  if [[ "$has_public" -ne 1 ]]; then
+    die "域名 ${domain} 解析为非公网地址（${resolved_one}），公网 CA HTTP-01 验证无法访问该地址。请修正为公网 A/AAAA 记录、改用 DNS-01（如 --dns=dns_cf），或传 --skip-dns-check 强制跳过。"
+  fi
+  warn "域名 ${domain} 解析为 ${resolved_one}，不在本机网卡列表中（阿里云 VPC EIP/NAT/CDN/SLB 场景常见）；继续交由 Caddy 自动 HTTPS 实际校验签发"
+  return 0
 }
 
 _ssl_dns_env_reject_newlines() {
@@ -275,7 +358,13 @@ issue_ssl() {
 
   mkdir -p "${SSL_DIR}/${domain}"
 
-  _ssl_validate_dns_ready "$domain" "$ssl_dns"
+  _ssl_validate_dns_ready "$domain" "$ssl_dns" || return 1
+
+  local modef="${NGINX_CONF}/${domain}.tls-mode" prev_mode="" had_prev_mode=0
+  if [[ -f "$modef" ]]; then
+    prev_mode="$(head -n1 "$modef" 2>/dev/null | tr -d '[:space:]' || true)"
+    had_prev_mode=1
+  fi
 
   local acme_ca="letsencrypt"
   if [[ "${SSL_STAGING:-0}" = "1" ]]; then
@@ -330,11 +419,15 @@ issue_ssl() {
       fi
       die "acme.sh --install-cert 失败。排查: docker exec lnmp-acme acme.sh --list --config-home /acme.sh"
     fi
-    printf 'file\n' > "${NGINX_CONF}/${domain}.tls-mode"
+    _write_site_meta_atomic "$modef" "file" 664
     fix_nginx_ssl_domain "$domain"
   else
-    info "Caddy 自动 HTTPS（HTTP-01）"
-    printf 'auto\n' > "${NGINX_CONF}/${domain}.tls-mode"
+    if [[ -n "$force" ]]; then
+      info "Caddy 自动 HTTPS（HTTP-01，--force-ssl：刷新站点配置并触发 Caddy 重载检查证书）"
+    else
+      info "Caddy 自动 HTTPS（HTTP-01）"
+    fi
+    _write_site_meta_atomic "$modef" "auto" 664
   fi
   case "${site_type:-$(_site_type_for_domain "$domain")}" in
     laravel) gen_caddy_laravel "$domain" ;;
@@ -346,19 +439,32 @@ issue_ssl() {
 
   wait_container_running "$(_web_container)" 30
   if ! caddy_validate; then
+    _caddy_backup_rollback "$domain"
+    if [[ "$had_prev_mode" -eq 1 && -n "$prev_mode" ]]; then
+      _write_site_meta_atomic "$modef" "$prev_mode" 664
+    else
+      rm -f "$modef"
+    fi
     if [[ "${SSL_SOFT_FAIL:-0}" = "1" ]]; then
-      warn "Caddy 配置校验失败，未 reload；站点 webhook 已注册"
+      warn "Caddy 配置校验失败，已回滚站点配置；站点 webhook 已注册"
       return 1
     fi
-    die "Caddy 配置校验失败（请检查站点 Caddyfile）"
+    die "Caddy 配置校验失败，已回滚站点配置（请检查站点 Caddyfile）"
   fi
   if ! caddy_reload; then
+    _caddy_backup_rollback "$domain"
+    if [[ "$had_prev_mode" -eq 1 && -n "$prev_mode" ]]; then
+      _write_site_meta_atomic "$modef" "$prev_mode" 664
+    else
+      rm -f "$modef"
+    fi
     if [[ "${SSL_SOFT_FAIL:-0}" = "1" ]]; then
-      warn "Caddy reload 失败（证书可能未就绪），站点 webhook 已注册"
+      warn "Caddy reload 失败，已回滚站点配置；站点 webhook 已注册"
       return 1
     fi
-    die "Caddy reload 失败（请检查证书路径与权限）"
+    die "Caddy reload 失败，已回滚站点配置（请检查证书路径与权限）"
   fi
+  _caddy_backup_commit
   ok "SSL 证书已安装"
 }
 

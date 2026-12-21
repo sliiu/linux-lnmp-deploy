@@ -62,14 +62,15 @@ _status_print_hints() {
     echo ""
     info "可能原因（按项排查）:"
     local x
-    for x in "${issues[@]}"; do
+    for x in "${issues[@]+"${issues[@]}"}"; do
       echo "    - $x"
     done
   fi
 }
 
 _status_tls_mode() {
-  local dom="$1" mode="" modef="${NGINX_CONF}/${dom}.tls-mode" cf
+  local dom="$1" mode="" cf
+  local modef="${NGINX_CONF}/${dom}.tls-mode"
   [[ -f "$modef" ]] && mode="$(head -n1 "$modef" | tr -d '[:space:]' || true)"
   case "$mode" in
     file|auto) printf '%s' "$mode"; return 0 ;;
@@ -293,6 +294,9 @@ cmd_status() {
       fi
     elif [[ "$site_type" = "proxy" ]]; then
       info "反代上游: $(proxy_pass_for_site "$dom")"
+    elif [[ "$site_type" = "webhook" ]]; then
+      _webhook_load_listener_env 2>/dev/null || true
+      info "独立 Webhook 反代域名（路径: ${WEBHOOK_PATH:-/hooks} → 端口 ${WEBHOOK_PORT:-9080}）"
     elif [[ "$site_type" = "spring" ]]; then
       local _sport _scname _sactive _sjar
       _sport="$(spring_listen_port "$dom")"
@@ -358,7 +362,7 @@ cmd_status() {
       _status_laravel_fpm_tail_hints "$dom"
     fi
 
-    if container_ok "$(_web_container)" && [[ "$site_type" != "proxy" && "$site_type" != "pm2" && "$site_type" != "spring" ]]; then
+    if container_ok "$(_web_container)" && [[ "$site_type" != "proxy" && "$site_type" != "webhook" && "$site_type" != "pm2" && "$site_type" != "spring" ]]; then
       echo ""
       info "容器内可读性:"
       if [[ "$site_type" = "laravel" ]]; then
@@ -434,6 +438,8 @@ cmd_list() {
 
     if [[ "$type" = "proxy" ]]; then
       status="已部署"
+    elif [[ "$type" = "webhook" ]]; then
+      status="监听反代"
     elif [[ -d "${site_dir}/.git" ]] || [[ -f "${site_dir}/artisan" ]] \
       || { [[ -d "${site_dir}" ]] && [[ -n "$(ls -A "${site_dir}" 2>/dev/null)" ]]; }; then
       status="已部署"
@@ -476,6 +482,10 @@ cmd_list() {
     elif [[ "$type" = "proxy" ]]; then
       printf "  %-30s 类型:%-10s 上游:%-40s 状态:%-8s SSL:%-4s\n" \
         "$name" "$type" "$(proxy_pass_for_site "$name")" "$status" "$ssl"
+    elif [[ "$type" = "webhook" ]]; then
+      _webhook_load_listener_env 2>/dev/null || true
+      printf "  %-30s 类型:%-10s 路径:%-40s 状态:%-8s SSL:%-4s\n" \
+        "$name" "$type" "${WEBHOOK_PATH:-/hooks}" "$status" "$ssl"
     else
       printf "  %-30s 类型:%-10s Laravel:%-6s PHP:%-8s 状态:%-8s SSL:%-4s Cron:%-4s\n" \
         "$name" "$type" "$lv_v" "$php_v" "$status" "$ssl" "$cron"

@@ -219,10 +219,10 @@ apply_site_php_version_cli() {
     info "站点 ${domain} PHP 版本：${v}（=默认）→ 使用 lnmp-php"
     return 0
   fi
-  local cname="lnmp-php$(_php_ver_no_dot "$v")"
+  local cname
+  cname="lnmp-php$(_php_ver_no_dot "$v")"
   container_ok "$cname" || die "未发现容器 ${cname}；请先在 init.sh「更新配置 → PHP 版本（额外，多版本共存）」加入 ${v} 并重建"
-  printf '%s\n' "$v" > "$f"
-  chmod 644 "$f" 2>/dev/null || true
+  _write_site_meta_atomic "$f" "$v" 664
   info "站点 ${domain} PHP 版本：${v} → ${cname}"
 }
 
@@ -247,13 +247,12 @@ ensure_site_php_container() {
 apply_site_sse_prefixes_cli() {
   local domain="$1"
   [[ "${SITE_SSE_PREFIXES_CLI:-0}" -ne 1 ]] && return 0
-  mkdir -p "${NGINX_CONF}"
+  _ensure_shared_conf_dir "${NGINX_CONF}"
   local f="${NGINX_CONF}/${domain}.sse-prefixes"
   if [[ -n "${SITE_SSE_PREFIXES}" ]]; then
     local norm
     norm=$(printf '%s' "$SITE_SSE_PREFIXES" | tr ',' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
-    printf '%s\n' "$norm" > "$f"
-    fix_nginx_conf_d_file "$f"
+    _write_site_meta_atomic "$f" "$norm" 664
   else
     rm -f "$f"
   fi
@@ -282,27 +281,27 @@ site_security_file() {
 }
 
 _frontend_security_conf() {
-  local domain="$1" sub="${2:-}" base="${WWW_ROOT}/${domain}"
+  local domain="$1" sub="${2:-}"
+  local base="${WWW_ROOT}/${domain}"
   [[ -n "$sub" && -f "${base}/${sub}/_nginx_security.conf" ]] && { printf '%s' "${base}/${sub}/_nginx_security.conf"; return 0; }
   [[ -f "${base}/_nginx_security.conf" ]] && { printf '%s' "${base}/_nginx_security.conf"; return 0; }
   return 1
 }
 
 _write_frontend_security_snippet() {
-  local domain="$1" sub="${2:-}" dest conf="" converted=""
+  local domain="$1" sub="${2:-}" dest conf="" converted="" content=""
   dest="$(site_security_file "$domain")"
-  mkdir -p "$(dirname "$dest")"
   conf="$(_frontend_security_conf "$domain" "$sub")" || conf=""
   if [[ -n "$conf" ]]; then
     converted="$(_caddy_headers_from_nginx_security "$conf")" || converted=""
   fi
   if [[ -n "$converted" ]]; then
-    printf '%s\n' "$converted" > "$dest"
+    content="$converted"
     info "已 include _nginx_security.conf（${domain}）"
   else
-    _caddy_security_headers > "$dest"
+    content="$(_caddy_security_headers)"
   fi
-  chmod 644 "$dest" 2>/dev/null || true
+  _write_site_meta_atomic "$dest" "$content" 664
 }
 
 _caddy_headers_from_nginx_security() {
@@ -366,21 +365,119 @@ _caddy_tls_block() {
   fi
 }
 
+_CADDY_BAK_DOMAIN=""
+_CADDY_BAK_FILE=""
+_CADDY_BAK_HAD_ORIG=0
+_CADDY_SEC_BAK_FILE=""
+_CADDY_SEC_HAD_ORIG=0
+
+_caddy_backup_commit() {
+  [[ -n "${_CADDY_BAK_FILE:-}" ]] && rm -f "$_CADDY_BAK_FILE"
+  [[ -n "${_CADDY_SEC_BAK_FILE:-}" ]] && rm -f "$_CADDY_SEC_BAK_FILE"
+  _CADDY_BAK_DOMAIN=""
+  _CADDY_BAK_FILE=""
+  _CADDY_BAK_HAD_ORIG=0
+  _CADDY_SEC_BAK_FILE=""
+  _CADDY_SEC_HAD_ORIG=0
+}
+
+_caddy_backup_begin() {
+  local domain="$1" dir cf sf
+  [[ -n "$domain" ]] || return 0
+  [[ "${_CADDY_BAK_DOMAIN:-}" = "$domain" ]] && return 0
+  _caddy_backup_commit
+  dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
+  _ensure_shared_conf_dir "$dir"
+  _CADDY_BAK_DOMAIN="$domain"
+  cf="$(site_caddy_file "$domain")"
+  sf="$(site_security_file "$domain")"
+  if [[ -f "$cf" ]]; then
+    _CADDY_BAK_FILE="$(mktemp "${dir}/.${domain}.caddy.bak.XXXXXX")"
+    cp -p "$cf" "$_CADDY_BAK_FILE" 2>/dev/null || cp "$cf" "$_CADDY_BAK_FILE"
+    _CADDY_BAK_HAD_ORIG=1
+  else
+    _CADDY_BAK_HAD_ORIG=0
+  fi
+  if [[ -f "$sf" ]]; then
+    _CADDY_SEC_BAK_FILE="$(mktemp "${dir}/.${domain}.sec.bak.XXXXXX")"
+    cp -p "$sf" "$_CADDY_SEC_BAK_FILE" 2>/dev/null || cp "$sf" "$_CADDY_SEC_BAK_FILE"
+    _CADDY_SEC_HAD_ORIG=1
+  else
+    _CADDY_SEC_HAD_ORIG=0
+  fi
+}
+
+_caddy_backup_rollback() {
+  local domain="$1" cf sf
+  if [[ "${_CADDY_BAK_DOMAIN:-}" = "$domain" ]]; then
+    cf="$(site_caddy_file "$domain")"
+    sf="$(site_security_file "$domain")"
+    if [[ "${_CADDY_BAK_HAD_ORIG:-0}" -eq 1 && -n "${_CADDY_BAK_FILE:-}" && -f "$_CADDY_BAK_FILE" ]]; then
+      mv "$_CADDY_BAK_FILE" "$cf"
+      fix_nginx_conf_d_file "$cf"
+      _CADDY_BAK_FILE=""
+    else
+      rm -f "$cf" "${_CADDY_BAK_FILE:-}"
+      _CADDY_BAK_FILE=""
+    fi
+    if [[ "${_CADDY_SEC_HAD_ORIG:-0}" -eq 1 && -n "${_CADDY_SEC_BAK_FILE:-}" && -f "$_CADDY_SEC_BAK_FILE" ]]; then
+      mv "$_CADDY_SEC_BAK_FILE" "$sf"
+      fix_nginx_conf_d_file "$sf"
+      _CADDY_SEC_BAK_FILE=""
+    else
+      rm -f "$sf" "${_CADDY_SEC_BAK_FILE:-}"
+      _CADDY_SEC_BAK_FILE=""
+    fi
+  fi
+  _caddy_backup_commit
+}
+
+_caddy_validate_and_reload_or_die() {
+  local domain="$1"
+  wait_container_running "$(_web_container)" 45
+  if ! caddy_validate; then
+    _caddy_backup_rollback "$domain"
+    die "Caddy 配置校验失败，已回滚站点 ${domain} 的 Caddy 配置"
+  fi
+  _caddy_backup_commit
+  caddy_reload || die "Caddy reload 失败（${domain}）"
+}
+
+_caddy_validate_and_reload_soft() {
+  local domain="$1" msg="${2:-Caddy 已 reload}" c
+  c="$(_web_container)"
+  if _docker_name_running "$c"; then
+    if ! caddy_validate "$c"; then
+      _caddy_backup_rollback "$domain"
+      die "Caddy 配置校验失败，已回滚站点 ${domain} 的 Caddy 配置"
+    fi
+    _caddy_backup_commit
+    caddy_reload "$c" 2>/dev/null && ok "$msg" || die "Caddy reload 失败（${domain}）"
+  else
+    _caddy_backup_commit
+  fi
+}
+
 _caddy_write_site() {
   local domain="$1" body="$2" headers="${3:-}"
-  local dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
-  mkdir -p "$dir"
+  local dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}" tmp dest
+  _caddy_backup_begin "$domain"
+  _ensure_shared_conf_dir "$dir"
   local tls
   tls="$(_caddy_tls_block "$domain")"
   [[ -n "$headers" ]] || headers="$(_caddy_security_headers)"
-  cat > "$(site_caddy_file "$domain")" <<CADDY
+  dest="$(site_caddy_file "$domain")"
+  tmp="$(mktemp "${dir}/.${domain}.caddy.tmp.XXXXXX")"
+  cat > "$tmp" <<CADDY
 ${domain} {
 ${tls}
 ${headers}
 ${body}
 }
 CADDY
-  chmod 644 "$(site_caddy_file "$domain")" 2>/dev/null || true
+  fix_nginx_conf_d_file "$tmp"
+  mv "$tmp" "$dest"
+  fix_nginx_conf_d_file "$dest"
   if declare -F _caddy_restore_webhook_proxy >/dev/null 2>&1; then
     _caddy_restore_webhook_proxy "$domain"
   fi
@@ -432,15 +529,51 @@ gen_caddy_spring() {
 gen_nginx_spring() { gen_caddy_spring "$@"; }
 
 _normalize_proxy_pass() {
-  local u="${1:-}"
+  local u="${1:-}" rest hostport path="" host port=""
   u="${u#"${u%%[![:space:]]*}"}"
   u="${u%"${u##*[![:space:]]}"}"
   [[ -n "$u" ]] || return 1
+  if [[ "$u" == *[[:space:]]* || "$u" == *$'\n'* || "$u" == *$'\r'* \
+    || "$u" == *'"'* || "$u" == *"'"* || "$u" == *'`'* || "$u" == *'$'* \
+    || "$u" == *';'* || "$u" == *'{'* || "$u" == *'}'* || "$u" == *'#'* || "$u" == *'\'* ]]; then
+    return 1
+  fi
   [[ "$u" != *://* ]] && u="http://${u}"
   case "$u" in
     http://*|https://*) ;;
     *) return 1 ;;
   esac
+  rest="${u#*://}"
+  [[ -n "$rest" ]] || return 1
+  if [[ "$rest" == */* ]]; then
+    hostport="${rest%%/*}"
+    path="/${rest#*/}"
+  else
+    hostport="$rest"
+  fi
+  [[ -n "$hostport" ]] || return 1
+  if [[ "$hostport" == \[* ]]; then
+    if [[ "$hostport" =~ ^\[([0-9A-Fa-f:]+)\](:([0-9]+))?$ ]]; then
+      port="${BASH_REMATCH[3]:-}"
+    else
+      return 1
+    fi
+  else
+    if [[ "$hostport" =~ ^([A-Za-z0-9._-]+)(:([0-9]+))?$ ]]; then
+      host="${BASH_REMATCH[1]}"
+      port="${BASH_REMATCH[3]:-}"
+      [[ "$host" != *..* && "$host" != .* && "$host" != -* ]] || return 1
+    else
+      return 1
+    fi
+  fi
+  if [[ -n "$port" ]]; then
+    _validate_port "$port" || return 1
+  fi
+  if [[ -n "$path" ]]; then
+    local _path_re='^/[A-Za-z0-9._~:/?@!$&()*+,=%-]*$'
+    [[ "$path" =~ $_path_re ]] || return 1
+  fi
   printf '%s' "$u"
 }
 
@@ -491,18 +624,21 @@ gen_caddy_frontend() {
   local domain="$1" sub="$2"
   local root_path="${CONTAINER_WWW}/${domain}"
   [[ -n "$sub" ]] && root_path="${CONTAINER_WWW}/${domain}/${sub}"
+  _caddy_backup_begin "$domain"
   _write_frontend_security_snippet "$domain" "$sub"
   local headers body
   headers=$(printf '\timport /etc/caddy/sites/%s.security' "$domain")
   body=$(cat <<CADDY
-	root * ${root_path}
-	encode zstd gzip
-	try_files {path} {path}.html {path}/index.html /index.html
-	file_server
-	@html path /index.html
-	header @html Cache-Control "no-cache"
-	@assets path *.js *.css *.woff2 *.png *.jpg *.jpeg *.gif *.ico *.svg *.woff *.ttf *.eot
-	header @assets Cache-Control "public, immutable"
+	handle {
+		root * ${root_path}
+		encode zstd gzip
+		try_files {path} {path}.html {path}/index.html /index.html
+		file_server
+		@html path /index.html
+		header @html Cache-Control "no-cache"
+		@assets path *.js *.css *.woff2 *.png *.jpg *.jpeg *.gif *.ico *.svg *.woff *.ttf *.eot
+		header @assets Cache-Control "public, immutable"
+	}
 CADDY
 )
   _caddy_write_site "$domain" "$body" "$headers"

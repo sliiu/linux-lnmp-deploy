@@ -91,9 +91,13 @@ _spring_has_build_file() {
 
 _spring_write_meta_line() {
   local f="$1" v="$2"
-  mkdir -p "${NGINX_CONF}"
-  printf '%s\n' "$v" > "$f"
-  chmod 644 "$f" 2>/dev/null || true
+  if declare -F _write_site_meta_atomic >/dev/null 2>&1; then
+    _write_site_meta_atomic "$f" "$v" 664
+  else
+    mkdir -p "${NGINX_CONF}"
+    printf '%s\n' "$v" > "$f"
+    chmod 664 "$f" 2>/dev/null || true
+  fi
 }
 
 apply_spring_port_cli() {
@@ -243,7 +247,7 @@ _spring_validate_java_opts() {
 
 _spring_jar_excluded() {
   case "$(basename "$1")" in
-    *-plain.jar|*-sources.jar|*-javadoc.jar|*-tests.jar) return 0 ;;
+    original-*.jar|*-plain.jar|*-sources.jar|*-javadoc.jar|*-tests.jar) return 0 ;;
   esac
   return 1
 }
@@ -267,13 +271,20 @@ _spring_discover_jar() {
     _spring_jar_excluded "$f" && continue
     found+=("$f")
   done
+  if [[ ${#found[@]} -eq 0 ]]; then
+    for f in "${site_dir}/"*/target/*.jar "${site_dir}/"*/build/libs/*.jar; do
+      [[ -f "$f" ]] || continue
+      _spring_jar_excluded "$f" && continue
+      found+=("$f")
+    done
+  fi
   if [[ ${#found[@]} -eq 1 ]]; then
     rel="${found[0]#"${site_dir}/"}"
     printf '%s' "$rel"
     return 0
   fi
   if [[ ${#found[@]} -eq 0 ]]; then
-    die "未找到可执行 jar（已看 target/*.jar、build/libs/*.jar、站点根 *.jar；已排除 *-plain.jar、*-sources.jar、*-javadoc.jar、*-tests.jar）。请传 --spring-jar=（相对站点目录）"
+    die "未找到可执行 jar（已看 target/*.jar、build/libs/*.jar、站点根 *.jar 及子模块；已排除 original-*.jar、*-plain.jar、*-sources.jar、*-javadoc.jar、*-tests.jar）。请传 --spring-jar=（相对站点目录）"
   fi
   local -a rels=()
   for f in "${found[@]}"; do
@@ -283,13 +294,38 @@ _spring_discover_jar() {
 }
 
 _spring_resolve_jar() {
-  local site_dir="${WWW_ROOT}/$1" req=""
+  local domain="$1"
+  local site_dir="${WWW_ROOT}/${domain}" req="" saved="" saved_dir="" f
   if [[ "${SITE_SPRING_JAR_CLI:-0}" -eq 1 ]]; then
     req="${SITE_SPRING_JAR:-}"
     if [[ -n "$req" && "$req" != "-" ]]; then
       _spring_validate_jar_rel "$site_dir" "$req"
       printf '%s' "$req"
       return 0
+    fi
+  else
+    saved="$(spring_jar_for_site "$domain" 2>/dev/null || true)"
+    if [[ -n "$saved" && "$saved" != "-" ]]; then
+      if [[ -f "${site_dir}/${saved}" ]]; then
+        _spring_validate_jar_rel "$site_dir" "$saved"
+        printf '%s' "$saved"
+        return 0
+      fi
+      # 多模块升级版本号后旧文件名变化，优先在原模块目录下唯一定位新 jar
+      saved_dir="$(dirname "$saved")"
+      if [[ "$saved_dir" != "." && -d "${site_dir}/${saved_dir}" ]]; then
+        local -a mod_found=()
+        for f in "${site_dir}/${saved_dir}/"*.jar; do
+          [[ -f "$f" ]] || continue
+          _spring_jar_excluded "$f" && continue
+          mod_found+=("$f")
+        done
+        if [[ ${#mod_found[@]} -eq 1 ]]; then
+          printf '%s' "${mod_found[0]#"${site_dir}/"}"
+          return 0
+        fi
+      fi
+      warn "已保存的 jar (${saved}) 不存在（可能已升级版本），尝试重新自动发现..."
     fi
   fi
   _spring_discover_jar "$site_dir"
@@ -335,7 +371,8 @@ _spring_env_unquote_stored() {
 _spring_extras_load_file() {
   local src="$1" dest="$2" line k v
   : > "$dest"
-  [[ -f "$src" ]] || return 0
+  [[ -e "$src" ]] || return 0
+  [[ -f "$src" && -r "$src" ]] || die "无法读取已有 Spring 环境文件 ${src}（权限不足），拒绝覆盖以免清空已有密钥"
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
     k="${line%%=*}"
@@ -361,11 +398,16 @@ _spring_write_env_file() {
   local domain="$1" port="$2" profiles="$3"
   local file tmp extras_file kv k v extra
   file="$(site_spring_env_file "$domain")"
-  mkdir -p "${NGINX_CONF}"
+  if declare -F _ensure_shared_conf_dir >/dev/null 2>&1; then
+    _ensure_shared_conf_dir "${NGINX_CONF}"
+  else
+    mkdir -p "${NGINX_CONF}"
+  fi
   extras_file="$(mktemp)"
   _spring_extras_load_file "$file" "$extras_file"
   if [[ ${#CUSTOM_ENV[@]} -gt 0 ]]; then
-    for kv in "${CUSTOM_ENV[@]}"; do
+    for kv in "${CUSTOM_ENV[@]+"${CUSTOM_ENV[@]}"}"; do
+      [[ -n "$kv" ]] || continue
       k="${kv%%=*}"
       v="${kv#*=}"
       [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "无效 --env 键名"
@@ -382,7 +424,7 @@ _spring_write_env_file() {
       _spring_extras_set "$extras_file" "$k" "$(_spring_env_quote "$v")"
     done
   fi
-  tmp="$(mktemp)"
+  tmp="$(umask 077; mktemp "${NGINX_CONF}/.${domain}.spring-env.tmp.XXXXXX")"
   {
     while IFS= read -r extra || [[ -n "$extra" ]]; do
       [[ -n "$extra" ]] && printf '%s\n' "$extra"
@@ -394,11 +436,18 @@ _spring_write_env_file() {
     printf 'SERVER_ADDRESS=0.0.0.0\n'
   } > "$tmp"
   rm -f "$extras_file"
-  mv "$tmp" "$file"
-  if ! chown root:root "$file" 2>/dev/null; then
-    chown root "$file" 2>/dev/null || true
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown "root:${DEVOPS_USER:-devops}" "$tmp" 2>/dev/null || true
+      chmod 640 "$tmp"
+    else
+      chown root:root "$tmp" 2>/dev/null || chown root "$tmp" 2>/dev/null || true
+      chmod 600 "$tmp"
+    fi
+  else
+    chmod 640 "$tmp" 2>/dev/null || true
   fi
-  chmod 600 "$file"
+  mv "$tmp" "$file"
 }
 
 # 从正在提供 Caddy 的容器上读网络名，不写死 docker-lnmp_lnmp-net。
@@ -469,14 +518,16 @@ EOF
 }
 
 _spring_docker_build() {
-  local image="$1" shell_cmd="$2" site_dir="$3" cache uid gid
+  local image="$1" shell_cmd="$2" site_dir="$3" cache uid gid bname
   cache="$(_spring_cache_prepare)"
   uid="$(id -u "${DEVOPS_USER}")"
   gid="$(id -g "${DEVOPS_USER}")"
+  bname="lnmp-spring-build-$(basename "$site_dir" | tr '.' '_')"
   docker image inspect "$image" >/dev/null 2>&1 || die "缺少镜像 ${image}；请先执行 init.sh install java"
+  docker rm -f "$bname" >/dev/null 2>&1 || true
   info "构建容器 ${image}：${shell_cmd}"
   docker run --rm \
-    --name "lnmp-spring-build-$(basename "$site_dir" | tr '.' '_')" \
+    --name "$bname" \
     --user "${uid}:${gid}" \
     --entrypoint /bin/sh \
     -e HOME=/cache/home \
@@ -499,25 +550,23 @@ _spring_build_site() {
   tool="$(_spring_select_build_tool "$site_dir")"
   case "$tool" in
     gradlew)
-      chmod +x "${site_dir}/gradlew"
       _spring_docker_build "$(spring_jdk_image)" \
-        "./gradlew -I /cache/gradle/aliyun-init.gradle bootJar -x test" \
+        "sh ./gradlew -I /cache/gradle/aliyun-init.gradle clean bootJar -x test" \
         "$site_dir"
       ;;
     mvnw)
-      chmod +x "${site_dir}/mvnw"
       _spring_docker_build "$(spring_jdk_image)" \
-        "./mvnw -B -s /cache/maven/settings.xml package -DskipTests" \
+        "sh ./mvnw -B -s /cache/maven/settings.xml clean package -DskipTests" \
         "$site_dir"
       ;;
     maven)
       _spring_docker_build "$(spring_maven_image)" \
-        "mvn -B -s /cache/maven/settings.xml package -DskipTests" \
+        "mvn -B -s /cache/maven/settings.xml clean package -DskipTests" \
         "$site_dir"
       ;;
     gradle)
       _spring_docker_build "$(spring_gradle_image)" \
-        "gradle --no-daemon -I /cache/gradle/aliyun-init.gradle bootJar -x test" \
+        "gradle --no-daemon -I /cache/gradle/aliyun-init.gradle clean bootJar -x test" \
         "$site_dir"
       ;;
     none)
@@ -540,7 +589,7 @@ _spring_prepare_data_dirs() {
 _spring_port_open() {
   local cname="$1" port="$2" ip
   [[ -n "$port" ]] || return 1
-  ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cname" 2>/dev/null || true)"
+  ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{println .IPAddress}}{{end}}{{end}}' "$cname" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
   [[ -n "$ip" ]] || return 1
   if command -v timeout >/dev/null 2>&1; then
     timeout 1 bash -c "echo >/dev/tcp/${ip}/${port}" 2>/dev/null

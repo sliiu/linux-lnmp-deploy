@@ -1,13 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 VERSION="2.0.0"
 CONF_FILE="/etc/lnmp-env.conf"
 
 DEPLOY_HELP_ONLY=0
 DEPLOY_WEBHOOK_SERVE=0
 DEPLOY_WEBHOOK_HANDLE=0
-if [[ "${1:-}" = "-h" || "${1:-}" = "--help" ]]; then
+if [[ "${1:-}" = "-h" || "${1:-}" = "--help" || "${2:-}" = "-h" || "${2:-}" = "--help" ]]; then
   DEPLOY_HELP_ONLY=1
 elif [[ "${1:-}" = "webhook" && "${2:-}" = "serve" ]]; then
   DEPLOY_WEBHOOK_SERVE=1
@@ -18,9 +20,13 @@ elif [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+# shellcheck disable=SC2034
 readonly NGINX_C_UID=33
+# shellcheck disable=SC2034
 readonly NGINX_C_GID=33
+# shellcheck disable=SC2034
 readonly PHP_C_UID=33
+# shellcheck disable=SC2034
 readonly PHP_C_GID=33
 
 if [[ "$DEPLOY_HELP_ONLY" -ne 1 ]]; then
@@ -48,14 +54,36 @@ fi
 ACME_SSL_DNS_DEFAULT="${ACME_SSL_DNS_DEFAULT:-webroot}"
 DATA_DIR="${LNMP_DATA_DIR:-/data/docker-lnmp}"
 CONTAINER_WWW="${CONTAINER_WWW:-${DATA_DIR}/www}"
+# shellcheck disable=SC2034
 WWW_ROOT="${DATA_DIR}/www"
+# shellcheck disable=SC2034
 NGINX_CONF="${DATA_DIR}/nginx/conf.d"
+# shellcheck disable=SC2034
 CADDY_SITES="${DATA_DIR}/caddy/sites"
+# shellcheck disable=SC2034
 SSL_DIR="${DATA_DIR}/ssl"
 # 无 per-site 文件时的全局默认 SSE 前缀（空格分隔）；每站点可写 ${NGINX_CONF}/<域名>.sse-prefixes 覆盖
 LARAVEL_SSE_PREFIXES="${LARAVEL_SSE_PREFIXES:-wave}"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_resolve_script_dir() {
+  local src="${1:-}" dir="" link=""
+  if command -v readlink >/dev/null 2>&1 && link="$(readlink -f "$src" 2>/dev/null)" && [[ -n "$link" ]]; then
+    cd -P "$(dirname "$link")" && pwd
+    return 0
+  fi
+  while [[ -L "$src" ]]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    link="$(readlink "$src")"
+    if [[ "$link" = /* ]]; then
+      src="$link"
+    else
+      src="${dir}/${link}"
+    fi
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+
+SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 _LIB_TMPDIR=""
 [[ -f "${SCRIPT_DIR}/lib/load.sh" ]] || { echo "✗ 缺少 lib/load.sh，请使用完整仓库" >&2; exit 1; }
 # shellcheck disable=SC1091
@@ -93,13 +121,37 @@ if [[ "$(id -u)" -eq 0 ]]; then
   _drop_devops_docker_group
 fi
 
-if [[ ( "$DEPLOY_WEBHOOK_SERVE" -eq 1 || "$DEPLOY_WEBHOOK_HANDLE" -eq 1 ) && "$(id -u)" -ne 0 ]]; then
+if [[ "$DEPLOY_WEBHOOK_SERVE" -eq 1 && "$(id -u)" -ne 0 ]]; then
   export DEPLOY_LOG_TEE=0
   LOG_FILE=""
   export LOG_FILE
+elif [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 && "$(id -u)" -ne 0 ]]; then
+  export DEPLOY_SESSION_CMD="$0"
+  DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
+  export DEPLOY_SESSION_ARGS
+  if [[ -d "${DATA_DIR}/logs" && -w "${DATA_DIR}/logs" ]]; then
+    export DEPLOY_LOG_TEE=1
+    deploy_log_init ""
+    deploy_log_session_start "$0" "${DEPLOY_SESSION_ARGS}"
+  elif mkdir -p "${DATA_DIR}/webhook/logs/_global" 2>/dev/null; then
+    chmod 700 "${DATA_DIR}/webhook/logs" 2>/dev/null || true
+    export DEPLOY_LOG_TEE=1
+    LOG_FILE="${DATA_DIR}/webhook/logs/_global/$(date '+%Y-%m-%d').log"
+    export LOG_FILE
+    deploy_log_session_start "$0" "${DEPLOY_SESSION_ARGS}"
+  else
+    export DEPLOY_LOG_TEE=0
+    LOG_FILE=""
+    export LOG_FILE
+  fi
 else
   mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
-  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+    chown "root:${DEVOPS_USER:-devops}" "${DATA_DIR}/logs" 2>/dev/null || true
+    chmod 2770 "${DATA_DIR}/logs" 2>/dev/null || true
+  else
+    chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  fi
   export DEPLOY_LOG_TEE=1
   export DEPLOY_SESSION_CMD="$0"
   DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
@@ -144,14 +196,19 @@ main() {
         _idx=$MENU_SELECT_RESULT
         echo ""
         case "$_idx" in
-          0) cmd_list || true ;;
-          1) reset_menu_deploy_state; cmd_add || true ;;
-          2) reset_menu_deploy_state; cmd_update || true ;;
-          3) reset_menu_deploy_state; cmd_webhook || true; echo ""; continue ;;
-          4) reset_menu_deploy_state; cmd_rollback || true ;;
-          5) reset_menu_deploy_state; STATUS_ALL=0; cmd_status || true ;;
-          6) reset_menu_deploy_state; cmd_ssl || true ;;
-          7) reset_menu_deploy_state; cmd_remove || true ;;
+          0) _run_errexit_tx cmd_list ;;
+          1) reset_menu_deploy_state; _run_errexit_tx cmd_add ;;
+          2) reset_menu_deploy_state; _run_errexit_tx cmd_update ;;
+          3) reset_menu_deploy_state; _run_errexit_tx cmd_webhook; echo ""; continue ;;
+          4) reset_menu_deploy_state; _run_errexit_tx cmd_rollback ;;
+          5)
+            reset_menu_deploy_state
+            # shellcheck disable=SC2034
+            STATUS_ALL=0
+            _run_errexit_tx cmd_status
+            ;;
+          6) reset_menu_deploy_state; _run_errexit_tx cmd_ssl ;;
+          7) reset_menu_deploy_state; _run_errexit_tx cmd_remove ;;
           8) ok "再见"; exit 0 ;;
         esac
         echo ""
