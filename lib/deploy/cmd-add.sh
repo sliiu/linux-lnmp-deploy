@@ -389,7 +389,7 @@ _validate_log_source() {
 }
 
 _validate_positive_int() {
-  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
+  [[ "${1:-}" =~ ^[1-9][0-9]{0,5}$ ]]
 }
 
 _is_known_deploy_cli_flag() {
@@ -697,11 +697,7 @@ parse_args() {
     esac
     shift
   done
-  if [[ "${OUTPUT_JSON:-0}" -eq 1 || "${DEPLOY_JSON_MODE:-0}" -eq 1 ]]; then
-    deploy_log_bind_domain "${DOMAIN:-}" >/dev/null
-  else
-    deploy_log_bind_domain "${DOMAIN:-}"
-  fi
+  deploy_log_bind_domain "${DOMAIN:-}"
 }
 
 # 列出 ${NGINX_CONF}/*.conf 已部署站点（去掉 default）

@@ -5,6 +5,8 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH
 
 VERSION="2.0.0"
 CONF_FILE="${LNMP_CONF_FILE:-/etc/lnmp-env.conf}"
+SECRETS_FILE="${LNMP_SECRETS_FILE:-/etc/lnmp-secrets.conf}"
+_CALLER_LNMP_DATA_DIR="${LNMP_DATA_DIR:-}"
 
 DEPLOY_HELP_ONLY=0
 DEPLOY_WEBHOOK_SERVE=0
@@ -18,6 +20,26 @@ for _boot_arg in "$@"; do
   esac
 done
 
+_deploy_allows_nonroot_boot() {
+  [[ "$DEPLOY_HELP_ONLY" -eq 1 ]] && return 0
+  local sub="${1:-}" a want_fix=0
+  shift || true
+  for a in "$@"; do
+    [[ "$a" = "--" ]] && break
+    [[ "$a" = "--fix" ]] && want_fix=1
+  done
+  case "$sub" in
+    list|status) return 0 ;;
+    doctor)
+      if [[ "$want_fix" -eq 0 || -n "${_CALLER_LNMP_DATA_DIR:-}" || -n "${LNMP_DOCTOR_ROOT:-}" ]]; then
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+DEPLOY_NONROOT_READONLY=0
 if [[ "$DEPLOY_HELP_ONLY" -eq 1 ]]; then
   :
 elif [[ "${1:-}" = "webhook" && "${2:-}" = "serve" ]]; then
@@ -25,8 +47,13 @@ elif [[ "${1:-}" = "webhook" && "${2:-}" = "serve" ]]; then
 elif [[ "${1:-}" = "webhook" && "${2:-}" = "handle" ]]; then
   DEPLOY_WEBHOOK_HANDLE=1
 elif [[ "$(id -u)" -ne 0 ]]; then
-  echo "✗ 请用 root 执行" >&2
-  exit 1
+  if _deploy_allows_nonroot_boot "$@"; then
+    # shellcheck disable=SC2034
+    DEPLOY_NONROOT_READONLY=1
+  else
+    echo "✗ 请用 root 执行" >&2
+    exit 1
+  fi
 fi
 
 # shellcheck disable=SC2034
@@ -48,18 +75,21 @@ if [[ "$DEPLOY_HELP_ONLY" -ne 1 ]]; then
       exit 1
     fi
   fi
-  if [[ -f /etc/lnmp-secrets.conf ]]; then
-    if [[ -r /etc/lnmp-secrets.conf ]]; then
-      # shellcheck disable=SC1091
-      source /etc/lnmp-secrets.conf || { echo "✗ 无法加载 /etc/lnmp-secrets.conf" >&2; exit 1; }
+  if [[ -f "$SECRETS_FILE" ]]; then
+    if [[ -r "$SECRETS_FILE" ]]; then
+      # shellcheck disable=SC1090
+      source "$SECRETS_FILE" || { echo "✗ 无法加载 ${SECRETS_FILE}" >&2; exit 1; }
     elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 ]]; then
-      echo "✗ 无法加载 /etc/lnmp-secrets.conf" >&2
+      echo "✗ 无法加载 ${SECRETS_FILE}" >&2
       exit 1
     fi
   fi
   export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD 2>/dev/null || true
 fi
 
+if [[ -n "$_CALLER_LNMP_DATA_DIR" ]]; then
+  LNMP_DATA_DIR="$_CALLER_LNMP_DATA_DIR"
+fi
 ACME_SSL_DNS_DEFAULT="${ACME_SSL_DNS_DEFAULT:-webroot}"
 DATA_DIR="${LNMP_DATA_DIR:-/data/docker-lnmp}"
 CONTAINER_WWW="${CONTAINER_WWW:-${DATA_DIR}/www}"
@@ -138,11 +168,8 @@ if [[ "$DEPLOY_WEBHOOK_SERVE" -eq 1 ]]; then
 elif [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 ]]; then
   _deploy_entry_mode="webhook_handle"
 fi
-if [[ "$DEPLOY_JSON_MODE" -eq 1 ]]; then
-  deploy_log_bootstrap_entrypoint "$_deploy_entry_mode" "$0" "$@" >/dev/null
-else
-  deploy_log_bootstrap_entrypoint "$_deploy_entry_mode" "$0" "$@"
-fi
+[[ "$DEPLOY_JSON_MODE" -eq 1 ]] && export DEPLOY_LOG_QUIET_STDOUT=1
+deploy_log_bootstrap_entrypoint "$_deploy_entry_mode" "$0" "$@"
 
 # ═══════════════════════════════════════════════
 #  主入口

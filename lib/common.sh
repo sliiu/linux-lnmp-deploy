@@ -484,6 +484,7 @@ deploy_log_bootstrap_entrypoint() {
   fi
   local _quiet_stdout="${DEPLOY_LOG_QUIET_STDOUT:-0}" _arg
   for _arg in "$@"; do
+    [[ "$_arg" = "--" ]] && break
     if [[ "$_arg" = "--json" ]]; then
       _quiet_stdout=1
       break

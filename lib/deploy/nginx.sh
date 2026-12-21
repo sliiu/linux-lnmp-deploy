@@ -39,7 +39,7 @@ _caddy_maintenance_block() {
   printf '\t\theader Accept *application/json*\n'
   printf '\t}\n'
   cat <<'CADDY'
-	handle @lnmp_maint_json {
+	route @lnmp_maint_json {
 		header Retry-After "60"
 		header Content-Type "application/json; charset=utf-8"
 		respond `{"error":"Service Temporarily Unavailable","maintenance":true}` 503
@@ -52,7 +52,7 @@ CADDY
   fi
   printf '\t}\n'
   cat <<'CADDY'
-	handle @lnmp_maintenance {
+	route @lnmp_maintenance {
 		header Retry-After "60"
 		header Content-Type "text/html; charset=utf-8"
 		respond `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>503 站点维护中</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}main{max-width:460px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:32px;box-shadow:0 4px 16px rgba(15,23,42,.06);text-align:center}h1{font-size:20px;margin:0 0 12px}p{font-size:14px;line-height:1.6;color:#475569;margin:0}</style></head><body><main><h1>站点正在维护升级</h1><p>系统正在进行例行维护与版本升级，请稍后再试。</p></main></body></html>` 503

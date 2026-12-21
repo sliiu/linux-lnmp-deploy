@@ -672,11 +672,11 @@ _webhook_backup_site() {
       } > "$meta"
       ;;
     *)
-      cat > "$meta" <<EOF
-mode=${mode}
-version=${version}
-site_type=${st_now}
-EOF
+      {
+        printf 'mode=%s\n' "$mode"
+        printf 'version=%s\n' "$version"
+        printf 'site_type=%s\n' "$st_now"
+      } > "$meta"
       if [[ -d "$site_dir" ]]; then
         mkdir -p "${bid}/snapshot" || { warn "无法创建 snapshot 目录" >&2; rm -rf "$bid"; return 1; }
         if ! rsync -a --delete "${site_dir}/" "${bid}/snapshot/" 2>/dev/null; then

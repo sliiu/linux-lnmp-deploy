@@ -48,7 +48,7 @@ usage() {
   rollback     回退到历史部署版本（webhook/自动部署或手动 backup 快照）
   backup       手动创建站点代码 + 数据库完整快照并记入 history.tsv（可用 rollback 一键恢复）
   logs         聚合查看站点日志（--source=all|deploy|caddy|app|webhook --lines=N [-f|--follow]）
-  restart      按站点类型优雅重启/重载运行时与 Caddy（laravel | pm2 | spring | frontend）
+  restart      按站点类型优雅重启/重载运行时与 Caddy（laravel | pm2 | spring | frontend | proxy）
   maintenance  站点网关级维护模式开关（maintenance [--domain=...] <on|off|status>）
   doctor       站点深度健康巡检与自愈（doctor [--domain=...] [--fix] [--json]）
   webhook      Webhook 自动部署（enable | disable | setup | serve | list）

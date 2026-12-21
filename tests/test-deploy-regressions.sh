@@ -941,6 +941,49 @@ fi
 [[ ! -f "$(_webhook_lock_file "fe.example.com")" ]] \
   || fail_msg "cmd_restart must release site lock even when restart fails"
 
+# ─── 18. Direct CLI subprocess --json purity (special-char DATA_DIR, non-TTY) & non-root guard ───
+cli_special_dir="${TEST_BASE}/cli \"quote\" \\dir"
+mkdir -p "${cli_special_dir}/caddy/sites" "${cli_special_dir}/nginx/conf.d" "${cli_special_dir}/www/cli.example.com"
+printf '<h1>ok</h1>\n' > "${cli_special_dir}/www/cli.example.com/index.html"
+printf 'frontend\n' > "${cli_special_dir}/nginx/conf.d/cli.example.com.site-type"
+printf 'cli.example.com {\n\trespond "ok" 200\n}\n' > "${cli_special_dir}/caddy/sites/cli.example.com.caddy"
+chmod 600 "${cli_special_dir}/caddy/sites/cli.example.com.caddy"
+
+cli_list_json="$(
+  LNMP_FORCE_NO_TTY=1 \
+  LNMP_DATA_DIR="$cli_special_dir" \
+  LNMP_CONF_FILE="${TEST_BASE}/no-such-env.conf" \
+  LNMP_SECRETS_FILE="${TEST_BASE}/no-such-secrets.conf" \
+  "$BASH" "${ROOT}/deploy-site.sh" list --json </dev/null
+)" || fail_msg "direct CLI deploy-site.sh list --json failed"
+printf '%s\n' "$cli_list_json" | python3 -m json.tool >/dev/null \
+  || fail_msg "direct CLI deploy-site.sh list --json produced invalid JSON"
+
+cli_status_json="$(
+  LNMP_FORCE_NO_TTY=1 \
+  LNMP_DATA_DIR="$cli_special_dir" \
+  LNMP_CONF_FILE="${TEST_BASE}/no-such-env.conf" \
+  LNMP_SECRETS_FILE="${TEST_BASE}/no-such-secrets.conf" \
+  "$BASH" "${ROOT}/deploy-site.sh" status --all --json </dev/null
+)" || true
+printf '%s\n' "$cli_status_json" | python3 -m json.tool >/dev/null \
+  || fail_msg "direct CLI deploy-site.sh status --all --json produced invalid JSON"
+
+cli_doc_fix_json="$(
+  LNMP_FORCE_NO_TTY=1 \
+  LNMP_DATA_DIR="$cli_special_dir" \
+  LNMP_CONF_FILE="${TEST_BASE}/no-such-env.conf" \
+  LNMP_SECRETS_FILE="${TEST_BASE}/no-such-secrets.conf" \
+  "$BASH" "${ROOT}/deploy-site.sh" doctor --fix --json </dev/null
+)" || fail_msg "direct CLI deploy-site.sh doctor --fix --json failed"
+printf '%s\n' "$cli_doc_fix_json" | python3 -m json.tool >/dev/null \
+  || fail_msg "direct CLI deploy-site.sh doctor --fix --json produced invalid JSON"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  assert_fail "mutating deploy-site.sh add still rejects non-root" \
+    "$BASH" "${ROOT}/deploy-site.sh" add --domain=cli.example.com --yes
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

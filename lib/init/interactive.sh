@@ -614,10 +614,10 @@ _interactive_cli_links() {
   idx=$MENU_SELECT_RESULT
   case "$idx" in
     0)
-      lnmp_install_cli_links "${SCRIPT_DIR}" install || warn "注册全局命令软链失败"
+      ( lnmp_install_cli_links "${SCRIPT_DIR}" install ) || warn "注册全局命令软链失败"
       ;;
     1)
-      lnmp_install_cli_links "${SCRIPT_DIR}" remove || warn "移除全局命令软链失败"
+      ( lnmp_install_cli_links "${SCRIPT_DIR}" remove ) || warn "移除全局命令软链失败"
       ;;
     *) return 0 ;;
   esac

@@ -2,183 +2,6 @@
 # ECS 基础设施与配置漂移巡检及安全自愈（init.sh doctor [--fix] [--json]）
 
 # ═══════════════════════════════════════════════
-# 跨模块公共接口轻量兜底（合并 lib/common.sh 统一实现后自动让位）
-# ═══════════════════════════════════════════════
-DOCTOR_JSON="${DOCTOR_JSON:-0}"
-DOCTOR_FIX="${DOCTOR_FIX:-0}"
-DOCTOR_OK_COUNT="${DOCTOR_OK_COUNT:-0}"
-DOCTOR_WARN_COUNT="${DOCTOR_WARN_COUNT:-0}"
-DOCTOR_FAIL_COUNT="${DOCTOR_FAIL_COUNT:-0}"
-DOCTOR_FIXED_COUNT="${DOCTOR_FIXED_COUNT:-0}"
-
-if ! declare -F _json_escape >/dev/null 2>&1; then
-  _json_escape() {
-    local s="${1:-}" out="" i ch ord
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\b'/\\b}"
-    s="${s//$'\f'/\\f}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\t'/\\t}"
-    if [[ "$s" == *[[:cntrl:]]* ]]; then
-      local LC_ALL=C
-      for ((i = 0; i < ${#s}; i++)); do
-        ch="${s:i:1}"
-        if [[ "$ch" < $'\x20' ]]; then
-          printf -v ord '%d' "'$ch" 2>/dev/null || ord=0
-          printf -v ch '%su%04x' '\' "$ord"
-        fi
-        out+="$ch"
-      done
-      printf '%s' "$out"
-    else
-      printf '%s' "$s"
-    fi
-  }
-fi
-
-if ! declare -F _require_opt_val >/dev/null 2>&1; then
-  _require_opt_val() {
-    local flag_name="$1" argc_remaining="${2:-0}" next_val="${3:-}"
-    if (( argc_remaining < 2 )) || [[ -z "$next_val" ]]; then
-      die "${flag_name} 需要参数"
-    fi
-  }
-fi
-
-if ! declare -F doctor_reset >/dev/null 2>&1; then
-  declare -ga _DOCTOR_IDS=()
-  declare -ga _DOCTOR_STATUSES=()
-  declare -ga _DOCTOR_TITLES=()
-  declare -ga _DOCTOR_DETAILS=()
-  declare -ga _DOCTOR_HINTS=()
-
-  doctor_reset() {
-    DOCTOR_OK_COUNT=0
-    DOCTOR_WARN_COUNT=0
-    DOCTOR_FAIL_COUNT=0
-    DOCTOR_FIXED_COUNT=0
-    _DOCTOR_IDS=()
-    _DOCTOR_STATUSES=()
-    _DOCTOR_TITLES=()
-    _DOCTOR_DETAILS=()
-    _DOCTOR_HINTS=()
-  }
-
-  doctor_record() {
-    local status="$1" cid="$2" title="$3" detail="$4" hint="${5:-}" icon=""
-    case "$status" in
-      ok)
-        DOCTOR_OK_COUNT=$(( DOCTOR_OK_COUNT + 1 ))
-        icon="✓"
-        ;;
-      warn)
-        DOCTOR_WARN_COUNT=$(( DOCTOR_WARN_COUNT + 1 ))
-        icon="!"
-        ;;
-      fail)
-        DOCTOR_FAIL_COUNT=$(( DOCTOR_FAIL_COUNT + 1 ))
-        icon="✗"
-        ;;
-      fixed)
-        DOCTOR_FIXED_COUNT=$(( DOCTOR_FIXED_COUNT + 1 ))
-        icon="⚙ [已修复]"
-        ;;
-      *)
-        die "未知 doctor 状态: ${status}"
-        ;;
-    esac
-    _DOCTOR_IDS+=("$cid")
-    _DOCTOR_STATUSES+=("$status")
-    _DOCTOR_TITLES+=("$title")
-    _DOCTOR_DETAILS+=("$detail")
-    _DOCTOR_HINTS+=("$hint")
-
-    if [[ "${DOCTOR_JSON:-0}" != "1" ]]; then
-      printf '  %s [%s] %s — %s\n' "$icon" "$cid" "$title" "$detail"
-      if [[ -n "$hint" && ( "$status" = "warn" || "$status" = "fail" ) ]]; then
-        printf '      修复建议: %s\n' "$hint"
-      fi
-    fi
-  }
-
-  doctor_emit_summary() {
-    local scope="${1:-init}" i total
-    total="${#_DOCTOR_IDS[@]}"
-    if [[ "${DOCTOR_JSON:-0}" = "1" ]]; then
-      printf '{"scope":"%s","ok":%d,"warn":%d,"fail":%d,"fixed":%d,"checks":[' \
-        "$(_json_escape "$scope")" \
-        "$DOCTOR_OK_COUNT" "$DOCTOR_WARN_COUNT" "$DOCTOR_FAIL_COUNT" "$DOCTOR_FIXED_COUNT"
-      for ((i = 0; i < total; i++)); do
-        (( i > 0 )) && printf ','
-        printf '{"id":"%s","status":"%s","title":"%s","detail":"%s","fix_hint":"%s"}' \
-          "$(_json_escape "${_DOCTOR_IDS[$i]}")" \
-          "$(_json_escape "${_DOCTOR_STATUSES[$i]}")" \
-          "$(_json_escape "${_DOCTOR_TITLES[$i]}")" \
-          "$(_json_escape "${_DOCTOR_DETAILS[$i]}")" \
-          "$(_json_escape "${_DOCTOR_HINTS[$i]}")"
-      done
-      printf ']}\n'
-    else
-      echo ""
-      hr
-      printf '  巡检汇总 (%s): ✓ 通过 %d | ⚙ 已修复 %d | ! 告警 %d | ✗ 失败 %d\n' \
-        "$scope" "$DOCTOR_OK_COUNT" "$DOCTOR_FIXED_COUNT" "$DOCTOR_WARN_COUNT" "$DOCTOR_FAIL_COUNT"
-      hr
-    fi
-    (( DOCTOR_FAIL_COUNT > 0 )) && return 1
-    return 0
-  }
-fi
-
-if ! declare -F lnmp_install_cli_links >/dev/null 2>&1; then
-  lnmp_install_cli_links() {
-    local repo_dir="${1:-}" action="${2:-install}"
-    local bin_dir="${LNMP_BIN_DIR:-/usr/local/bin}"
-    [[ -n "$repo_dir" && -d "$repo_dir" ]] || { echo "✗ 无效仓库目录: ${repo_dir}" >&2; return 1; }
-    repo_dir="$(cd -P "$repo_dir" && pwd)"
-
-    case "$action" in
-      install)
-        [[ -f "${repo_dir}/init.sh" && -f "${repo_dir}/deploy-site.sh" ]] || {
-          echo "✗ 仓库缺少 init.sh 或 deploy-site.sh: ${repo_dir}" >&2
-          return 1
-        }
-        chmod 0755 "${repo_dir}/init.sh" "${repo_dir}/deploy-site.sh" 2>/dev/null || true
-        if [[ -d "${repo_dir}/scripts" ]]; then
-          chmod 0755 "${repo_dir}/scripts"/lnmp-* 2>/dev/null || true
-        fi
-        mkdir -p "$bin_dir" || return 1
-        ln -sfn "${repo_dir}/init.sh" "${bin_dir}/lnmp-init" || return 1
-        ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site.sh" || return 1
-        ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site" || return 1
-        if [[ "$bin_dir" != "$repo_dir" && -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]]; then
-          if [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
-            warn "检测到 ${bin_dir}/lib 旧版复制残留目录；软链模式会自动回溯仓库目录，建议核查后清理 ${bin_dir}/lib"
-          fi
-        fi
-        ok "已创建全局命令软链: ${bin_dir}/{lnmp-init,deploy-site,deploy-site.sh} -> ${repo_dir}"
-        ;;
-      remove)
-        local name
-        for name in lnmp-init deploy-site.sh deploy-site; do
-          if [[ -L "${bin_dir}/${name}" ]]; then
-            rm -f "${bin_dir}/${name}" || return 1
-          fi
-        done
-        ok "已清理全局命令软链 (${bin_dir})"
-        ;;
-      *)
-        echo "✗ 未知软链操作: ${action}（仅支持 install|remove）" >&2
-        return 1
-        ;;
-    esac
-    return 0
-  }
-fi
-
-# ═══════════════════════════════════════════════
 # 巡检辅助工具函数
 # ═══════════════════════════════════════════════
 _doctor_file_mode() {
@@ -374,8 +197,8 @@ _doctor_check_disk_and_dirs() {
       chmod 2770 "${data_dir}/logs" 2>/dev/null || chmod 0770 "${data_dir}/logs" 2>/dev/null || true
       chmod 2775 "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null \
         || chmod 0775 "${data_dir}/caddy/sites" "${data_dir}/nginx/conf.d" 2>/dev/null || true
-      find "${data_dir}/caddy/sites" -maxdepth 1 -type f -name '*.caddy' -exec chgrp "$dg" {} + 2>/dev/null || true
-      find "${data_dir}/caddy/sites" -maxdepth 1 -type f -name '*.caddy' -exec chmod 0664 {} + 2>/dev/null || true
+      find "${data_dir}/caddy/sites" -maxdepth 1 -type f \( -name '*.caddy' -o -name '*.security' \) -exec chgrp "$dg" {} + 2>/dev/null || true
+      find "${data_dir}/caddy/sites" -maxdepth 1 -type f \( -name '*.caddy' -o -name '*.security' \) -exec chmod 0664 {} + 2>/dev/null || true
       find "${data_dir}/nginx/conf.d" -maxdepth 1 -type f \( -name '*.spring-env' -o -name '*.webhook' \) -exec chgrp "$dg" {} + 2>/dev/null || true
       find "${data_dir}/nginx/conf.d" -maxdepth 1 -type f \( -name '*.spring-env' -o -name '*.webhook' \) -exec chmod 0640 {} + 2>/dev/null || true
     else
@@ -660,7 +483,7 @@ _doctor_check_accounts_and_wrappers() {
     if [[ -L "${bin_dir}/init" && "$(_doctor_resolve_symlink_target "${bin_dir}/init" || true)" = "$target_init" ]]; then
       rm -f "${bin_dir}/init"
     fi
-    if LNMP_BIN_DIR="$bin_dir" lnmp_install_cli_links "$SCRIPT_DIR" install >/dev/null 2>&1; then
+    if ( LNMP_BIN_DIR="$bin_dir" lnmp_install_cli_links "$SCRIPT_DIR" install ) >/dev/null 2>&1; then
       doctor_record fixed "cli_links" "全局命令软链" "已在 ${bin_dir} 注册 lnmp-init、deploy-site.sh、deploy-site"
     else
       doctor_record fail "cli_links" "全局命令软链" "注册全局软链失败: $(IFS='；'; printf '%s' "${link_issues[*]}")" \

@@ -112,6 +112,7 @@ if ! _init_is_help_invocation "$@"; then
   chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
   if _init_is_json_invocation "$@"; then
     # --json 模式严禁向 stdout 混入启动横幅或将 stderr 重定向进 stdout，仅静默记入日志文件
+    export DEPLOY_LOG_QUIET_STDOUT=1
     if { : >> "$LOG_FILE"; } 2>/dev/null; then
       printf '===== %s START %s %s pid=%s =====\n' \
         "$(date '+%Y-%m-%d %H:%M:%S')" "$0" "$(_redact_boot_args "$@")" "$$" >> "$LOG_FILE" 2>/dev/null || true
@@ -461,11 +462,7 @@ _init_is_secret_flag() {
 
 _init_need_flag_value() {
   local flag="$1" argc="$2" next_val="${3:-}"
-  if declare -F _require_opt_val >/dev/null 2>&1; then
-    _require_opt_val "$flag" "$argc" "$next_val"
-  elif (( argc < 2 )) || [[ -z "$next_val" ]]; then
-    die "${flag} 需要参数"
-  fi
+  _require_opt_val "$flag" "$argc" "$next_val"
   if ! _init_is_secret_flag "$flag" && [[ "$next_val" == --* ]]; then
     die "${flag} 需要参数"
   fi
@@ -491,6 +488,7 @@ _init_parse_cli_args() {
         INIT_JSON=1
         # shellcheck disable=SC2034
         DOCTOR_JSON=1
+        export DEPLOY_LOG_QUIET_STDOUT=1
         shift
         ;;
       --fix)

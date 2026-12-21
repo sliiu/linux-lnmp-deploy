@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 
-if [[ "${DEPLOY_HELP_ONLY:-0}" -ne 1 ]]; then
+if [[ "${DEPLOY_HELP_ONLY:-0}" -ne 1 && "${DEPLOY_NONROOT_READONLY:-0}" -ne 1 ]]; then
   DEVOPS_USER=${DEVOPS_USER:-devops}
   if [[ "${DEPLOY_WEBHOOK_SERVE:-0}" -eq 1 || "${DEPLOY_WEBHOOK_HANDLE:-0}" -eq 1 ]]; then
     if [[ "$(id -u)" -ne 0 && "$(id -un)" != "${DEVOPS_USER}" ]]; then

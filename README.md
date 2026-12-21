@@ -303,13 +303,13 @@ saferm -- ./-starts-with-dash        # 路径以 - 开头时用 --
 
 - **查看状态**
 - **巡检与自愈 (Doctor)**：全面检查主机基础设施与权限契约，可选自动修复漂移
-- **注册全局命令软链**：在 `/usr/local/bin` 注册或移除 `lnmp-init`、`deploy-site`、`deploy-site.sh`
 - **PM2 网关栈**：Docker + caddy + PM2（postgres/redis 可选，回车不装；Caddy 自动 HTTPS）
 - **全新安装**：多选模块（回车= Docker + FrankenPHP；含可选 **PM2**、**saferm**、SSH、等保等）后一次性执行
 - **一键重装 LNMP**：沿用 `/etc/lnmp-env.conf`，跳过问询
 - **更新配置**：代理、Docker/Alpine 源、PHP 版本/扩展、**Node.js 版本（PM2）**、**npm registry**、**LNMP 各组件镜像**、SSH、ACME 邮箱、**ACME SSL 默认方式**、devops 用户等
 - **安装单个组件**：LNMP 全量或单容器 / Docker / **PM2** / devops / wheel / SSH / **saferm** 等
 - **账户管理**：见下节
+- **注册全局命令软链**：在 `/usr/local/bin` 注册或移除 `lnmp-init`、`deploy-site`、`deploy-site.sh`
 - **卸载单个组件**：高危项二次确认（默认 N）；firewall / BBR / zsh / saferm 同样确认
 
 ### 账户相关
