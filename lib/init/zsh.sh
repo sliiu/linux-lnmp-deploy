@@ -1,9 +1,76 @@
 # shellcheck shell=bash
+_zsh_static_fnm_block() {
+  local fnm_dir="${FNM_BIN_DIR:-/usr/local/fnm}"
+  cat <<EOF
+# >>> node-path init.sh >>>
+if [[ -d "\${HOME}/.local/share/fnm" ]]; then
+  export FNM_DIR="\${HOME}/.local/share/fnm"
+  export PATH="${fnm_dir}:\${HOME}/.local/share/fnm/aliases/default/bin:\${PATH}"
+fi
+# <<< node-path init.sh <<<
+EOF
+}
+
+_zsh_write_global_files() {
+  local zshrc_path="$1" zshenv_path="$2"
+  local dir
+  dir="$(dirname "$zshrc_path")"
+  mkdir -p "$dir"
+  [[ -f "$zshrc_path" && ! -f "${zshrc_path}.bak" ]] && mv "$zshrc_path" "${zshrc_path}.bak"
+  [[ -f "$zshenv_path" && ! -f "${zshenv_path}.bak" ]] && cp "$zshenv_path" "${zshenv_path}.bak"
+
+  cat > "$zshrc_path" <<'ZEOF'
+export ZSH="/usr/local/share/ohmyzsh"
+export ZSH_DISABLE_COMPFIX="true"
+plugins=(git zsh-autosuggestions zsh-syntax-highlighting)
+ZSH_THEME="powerlevel10k/powerlevel10k"
+source $ZSH/oh-my-zsh.sh
+[[ -f /etc/p10k.zsh ]] && source /etc/p10k.zsh
+alias ll="ls -l"
+alias la="ls -la"
+ZEOF
+
+  # 全局 zshenv 仅对已存在 ~/.local/share/fnm 的账户做静态 PATH 注入，
+  # 绝不在非交互 zsh -c 中为任意用户创建目录或调用 fnm env 泄漏 fnm_multishells
+  {
+    printf 'zsh-newuser-install() { return 0 }\n'
+    _zsh_static_fnm_block
+  } > "$zshenv_path"
+
+  chmod 644 "$zshrc_path" "$zshenv_path"
+}
+
+_zsh_sync_devops_zshenv() {
+  local u="${DEVOPS_USER:-devops}" home zenv tmp
+  id "$u" &>/dev/null || return 0
+  home="$(getent passwd "$u" | cut -d: -f6 || true)"
+  [[ -n "$home" && -d "$home" ]] || return 0
+  zenv="${home}/.zshenv"
+  if [[ -f "$zenv" ]]; then
+    tmp="$(mktemp)"
+    awk '
+      /^# >>> node-path init\.sh >>>$/ { skip = 1; next }
+      /^# <<< node-path init\.sh <<<$/ { skip = 0; next }
+      /^# >>> node init\.sh >>>$/ { skip = 1; next }
+      /^# <<< node init\.sh <<<$/ { skip = 0; next }
+      !skip { print }
+    ' "$zenv" > "$tmp"
+    cat "$tmp" > "$zenv"
+    rm -f "$tmp"
+  fi
+  if [[ -d "${home}/.local/share/fnm" ]] || { declare -F is_fnm_ok &>/dev/null && is_fnm_ok; }; then
+    _zsh_static_fnm_block >> "$zenv"
+    chown "${u}:$(id -gn "$u" 2>/dev/null || printf '%s' "$u")" "$zenv" 2>/dev/null || true
+    chmod 644 "$zenv" 2>/dev/null || true
+  fi
+}
+
 install_zsh() {
   hr; info "安装 Oh-My-Zsh"; echo ""
-  run_pkg install -y zsh
+  run_pkg install -y zsh git
 
-  local gh_url="${GH_PROXY:+${GH_PROXY}/}https://github.com"
+  local gh_prefix="${GH_PROXY%/}"
+  local gh_url="${gh_prefix:+${gh_prefix}/}https://github.com"
   local _omz_stage
   _omz_stage="$(mktemp -d /tmp/ohmyzsh.XXXXXX)"
   local -a _omz_repos=(
@@ -26,36 +93,22 @@ install_zsh() {
   mv "${_omz_stage}/ohmyzsh" /usr/local/share/ohmyzsh
   /bin/rm -rf "$_omz_stage"
 
-  [[ -f /etc/zshrc && ! -f /etc/zshrc.bak ]] && mv /etc/zshrc /etc/zshrc.bak
-  [[ -f /etc/zshenv && ! -f /etc/zshenv.bak ]] && cp /etc/zshenv /etc/zshenv.bak
-
-  cat > /etc/zshrc <<'ZEOF'
-export ZSH="/usr/local/share/ohmyzsh"
-export ZSH_DISABLE_COMPFIX="true"
-plugins=(git zsh-autosuggestions zsh-syntax-highlighting)
-ZSH_THEME="powerlevel10k/powerlevel10k"
-source $ZSH/oh-my-zsh.sh
-[[ -f /etc/p10k.zsh ]] && source /etc/p10k.zsh
-alias ll="ls -l"
-alias la="ls -la"
-ZEOF
-
-  cat > /etc/zshenv <<'ZEOF'
-zsh-newuser-install() { return 0 }
-ZEOF
-  if declare -F is_fnm_ok &>/dev/null && is_fnm_ok && declare -F _node_shell_block &>/dev/null; then
-    {
-      printf '\n'
-      _node_shell_block zsh
-    } >> /etc/zshenv
+  # 同时兼容 RHEL/ALinux (/etc/zshrc, /etc/zshenv) 与 Debian/Ubuntu (/etc/zsh/zshrc, /etc/zsh/zshenv)
+  _zsh_write_global_files /etc/zshrc /etc/zshenv
+  if [[ -d /etc/zsh || -f /etc/debian_version ]]; then
+    _zsh_write_global_files /etc/zsh/zshrc /etc/zsh/zshenv
   fi
+  _zsh_sync_devops_zshenv
 
   _write_p10k_config
 
   chmod 755 /usr/local /usr/local/share 2>/dev/null || true
   chown -R root:root /usr/local/share/ohmyzsh
   chmod -R 755 /usr/local/share/ohmyzsh
-  chmod 644 /etc/zshrc /etc/zshenv /etc/p10k.zsh
+  chmod 644 /etc/p10k.zsh
+
+  # 移除旧版劫持显式 bash -l 的 /etc/profile.d/lnmp-zsh.sh，仅通过账户默认登录 shell 切换
+  /bin/rm -f /etc/profile.d/lnmp-zsh.sh
 
   local zsh_bin=""
   for z in /usr/bin/zsh /usr/local/bin/zsh /bin/zsh; do
@@ -63,7 +116,6 @@ ZEOF
   done
   if [[ -n "$zsh_bin" ]]; then
     grep -qxF "$zsh_bin" /etc/shells 2>/dev/null || echo "$zsh_bin" >> /etc/shells
-    _install_zsh_bash_fallback "$zsh_bin"
     for u in root "${WHEEL_USER:-}" "${DEVOPS_USER:-}" "${CYBER_ORDINARY:-}" "${CYBER_AUDIT:-}" "${CYBER_SAFE:-}"; do
       if [[ -n "$u" ]] && id "$u" &>/dev/null; then
         usermod -s "$zsh_bin" "$u" 2>/dev/null || chsh -s "$zsh_bin" "$u" 2>/dev/null || true
@@ -71,28 +123,6 @@ ZEOF
     done
   fi
   ok "Oh-My-Zsh 已安装"
-}
-
-# 交互式 bash 自动切到 zsh：覆盖 su/sudo 未走 login shell、安装后当前会话仍为 bash 等情况
-_install_zsh_bash_fallback() {
-  local zsh_bin="$1"
-  mkdir -p /etc/profile.d
-  cat > /etc/profile.d/lnmp-zsh.sh <<ZEOF
-# >>> lnmp-zsh init.sh >>>
-# 交互式 bash 自动 exec zsh（Oh-My-Zsh 已安装时）
-if [ -n "\${BASH_VERSION:-}" ] && [ -z "\${ZSH_VERSION:-}" ] \
-   && [ -z "\${LNMP_ZSH_EXEC:-}" ] \
-   && [ -z "\${BASH_EXECUTION_STRING:-}" ] \
-   && [[ \$- == *i* ]] \
-   && [ -d /usr/local/share/ohmyzsh ] \
-   && [ -x "${zsh_bin}" ]; then
-  export LNMP_ZSH_EXEC=1
-  export SHELL=${zsh_bin}
-  exec ${zsh_bin}
-fi
-# <<< lnmp-zsh init.sh <<<
-ZEOF
-  chmod 644 /etc/profile.d/lnmp-zsh.sh
 }
 
 _write_p10k_config() {
@@ -254,17 +284,24 @@ uninstall_zsh() {
   hr; info "卸载 Oh-My-Zsh"; echo ""
   /bin/rm -rf /usr/local/share/ohmyzsh
   /bin/rm -f /etc/profile.d/lnmp-zsh.sh
-  if [[ -f /etc/zshrc.bak ]]; then mv /etc/zshrc.bak /etc/zshrc; fi
-  if [[ -f /etc/zshenv.bak ]]; then mv /etc/zshenv.bak /etc/zshenv; else /bin/rm -f /etc/zshenv; fi
+  local f
+  for f in /etc/zshrc /etc/zshenv /etc/zsh/zshrc /etc/zsh/zshenv; do
+    if [[ -f "${f}.bak" ]]; then
+      mv -f "${f}.bak" "$f"
+    else
+      /bin/rm -f "$f"
+    fi
+  done
   /bin/rm -f /etc/p10k.zsh
-  if declare -F is_fnm_ok &>/dev/null && is_fnm_ok && declare -F _node_write_devops_shell &>/dev/null; then
-    touch /etc/zshenv
-    _node_write_devops_shell
+  if declare -F is_fnm_ok &>/dev/null && is_fnm_ok; then
+    declare -F _node_write_devops_shell &>/dev/null && _node_write_devops_shell
+    _zsh_sync_devops_zshenv
   fi
   local bash_bin="/bin/bash"
   for u in root "${WHEEL_USER:-}" "${DEVOPS_USER:-}" "${CYBER_ORDINARY:-}" "${CYBER_AUDIT:-}" "${CYBER_SAFE:-}"; do
-    if [[ -n "$u" ]] && id "$u" &>/dev/null; then chsh -s "$bash_bin" "$u" 2>/dev/null || true; fi
+    if [[ -n "$u" ]] && id "$u" &>/dev/null; then
+      usermod -s "$bash_bin" "$u" 2>/dev/null || chsh -s "$bash_bin" "$u" 2>/dev/null || true
+    fi
   done
   ok "Oh-My-Zsh 已卸载"
 }
-

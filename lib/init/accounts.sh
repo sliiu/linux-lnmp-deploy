@@ -4,42 +4,84 @@ _account_valid_login() {
 }
 
 _ssh_config_read_allowusers() {
-  local f=""
+  local f="" seen=" " tok out=()
+  local -a files=()
   if declare -F _ssh_hardening_dropin >/dev/null 2>&1; then
     f="$(_ssh_hardening_dropin)"
-  elif [[ -f /etc/ssh/sshd_config.d/00-lnmp-hardening.conf ]]; then
-    f="/etc/ssh/sshd_config.d/00-lnmp-hardening.conf"
-  elif [[ -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf ]]; then
-    f="/etc/ssh/sshd_config.d/99-lnmp-hardening.conf"
+    [[ -n "$f" && -f "$f" ]] && files+=("$f")
+  else
+    [[ -f /etc/ssh/sshd_config.d/00-lnmp-hardening.conf ]] && files+=(/etc/ssh/sshd_config.d/00-lnmp-hardening.conf)
+    [[ -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf ]] && files+=(/etc/ssh/sshd_config.d/99-lnmp-hardening.conf)
   fi
-  if [[ -n "$f" && -f "$f" ]]; then
-    grep '^AllowUsers ' "$f" 2>/dev/null | tail -1 | sed 's/^AllowUsers[[:space:]]\{1,\}//' || true
-    return 0
-  fi
-  grep '^AllowUsers ' /etc/ssh/sshd_config 2>/dev/null | tail -1 | sed 's/^AllowUsers[[:space:]]\{1,\}//' || true
+  [[ -f /etc/ssh/sshd_config ]] && files+=(/etc/ssh/sshd_config)
+  for f in ${files[@]+"${files[@]}"}; do
+    while IFS= read -r line; do
+      for tok in $line; do
+        case "$seen" in *" $tok "*) continue ;; esac
+        seen+="$tok "
+        out+=("$tok")
+      done
+    done < <(awk '/^[[:space:]]*[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss][[:space:]]+/ {sub(/^[[:space:]]*[Aa][Ll][Ll][Oo][Ww][Uu][Ss][Ee][Rr][Ss][[:space:]]+/, ""); print}' "$f" 2>/dev/null || true)
+  done
+  printf '%s' "${out[*]+"${out[*]}"}"
 }
 
 _ssh_config_set_allowusers_line() {
   local list="$1"
+  local sshd_conf="/etc/ssh/sshd_config"
   local f="/etc/ssh/sshd_config.d/00-lnmp-hardening.conf"
-  local bak unit
+  local bak main_bak unit tmp
   [[ -n "$list" ]] || { warn "AllowUsers 列表为空，拒绝写入以免锁死 SSH"; return 1; }
-  mkdir -p /etc/ssh/sshd_config.d
-  if [[ ! -f "$f" && -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf ]]; then
-    cp /etc/ssh/sshd_config.d/99-lnmp-hardening.conf "$f"
-    rm -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf
+  [[ -f "$sshd_conf" ]] || { warn "sshd_config 不存在"; return 1; }
+
+  if declare -F _sshd_ensure_rundir >/dev/null 2>&1; then
+    _sshd_ensure_rundir
+  else
+    { mkdir -p /run/sshd && chmod 0755 /run/sshd; } 2>/dev/null || true
   fi
+
+  main_bak="$(mktemp)"
+  cp "$sshd_conf" "$main_bak"
   bak="$(mktemp)"
   [[ -f "$f" ]] && cp "$f" "$bak"
-  if [[ -f "$f" ]] && grep -q '^AllowUsers ' "$f"; then
-    sed -i "s/^AllowUsers .*/AllowUsers ${list}/" "$f"
+
+  if ! declare -F _ssh_supports_include >/dev/null 2>&1 || _ssh_supports_include "$sshd_conf"; then
+    mkdir -p /etc/ssh/sshd_config.d
+    if [[ ! -f "$f" && -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf ]]; then
+      cp /etc/ssh/sshd_config.d/99-lnmp-hardening.conf "$f"
+      rm -f /etc/ssh/sshd_config.d/99-lnmp-hardening.conf
+    fi
+    if declare -F _ssh_comment_directives_in_file >/dev/null 2>&1; then
+      _ssh_comment_directives_in_file "$sshd_conf" allowusers
+      _ssh_comment_other_dropins /etc/ssh/sshd_config.d allowusers
+      _ssh_ensure_include_first "$sshd_conf"
+    fi
+    if [[ -f "$f" ]] && grep -q '^AllowUsers ' "$f"; then
+      tmp="$(mktemp)"
+      awk -v l="$list" '/^AllowUsers / {print "AllowUsers " l; next} {print}' "$f" > "$tmp"
+      ( umask 077 && cat "$tmp" > "$f" )
+      rm -f "$tmp"
+    else
+      ( umask 077 && printf 'AllowUsers %s\n' "$list" >> "$f" )
+    fi
+    chmod 600 "$f"
   else
-    printf 'AllowUsers %s\n' "$list" >> "$f"
+    rm -f "$f" /etc/ssh/sshd_config.d/99-lnmp-hardening.conf 2>/dev/null || true
+    _ssh_comment_directives_in_file "$sshd_conf" allowusers
+    tmp="$(mktemp)"
+    {
+      printf 'AllowUsers %s\n' "$list"
+      cat "$sshd_conf"
+    } > "$tmp"
+    cat "$tmp" > "$sshd_conf"
+    rm -f "$tmp"
+    chmod 600 "$sshd_conf"
   fi
-  chmod 600 "$f"
+
   if ! sshd -t; then
+    cp "$main_bak" "$sshd_conf"
     [[ -s "$bak" ]] && cp "$bak" "$f" || rm -f "$f"
-    rm -f "$bak"
+    rm -f "$bak" "$main_bak"
     warn "sshd 配置校验失败，AllowUsers 未更新"
     return 1
   fi
@@ -50,12 +92,13 @@ _ssh_config_set_allowusers_line() {
     systemctl cat ssh.service &>/dev/null && ! systemctl cat sshd.service &>/dev/null && unit=ssh
   fi
   if ! systemctl try-reload-or-restart "$unit"; then
+    cp "$main_bak" "$sshd_conf"
     [[ -s "$bak" ]] && cp "$bak" "$f" || rm -f "$f"
-    rm -f "$bak"
+    rm -f "$bak" "$main_bak"
     warn "sshd reload 失败，AllowUsers 已回滚"
     return 1
   fi
-  rm -f "$bak"
+  rm -f "$bak" "$main_bak"
 }
 
 _ssh_allowusers_add_user() {
@@ -75,10 +118,10 @@ _ssh_allowusers_remove_user() {
   local u="$1" cur
   cur="$(_ssh_config_read_allowusers)"
   [[ -z "$cur" ]] && return 0
+  local -a arr=() out=()
   read -ra arr <<< "$cur"
-  local -a out=()
   local x
-  for x in "${arr[@]}"; do [[ "$x" != "$u" ]] && out+=("$x"); done
+  for x in ${arr[@]+"${arr[@]}"}; do [[ "$x" != "$u" ]] && out+=("$x"); done
   if ((${#out[@]} == 0)); then
     warn "拒绝移除最后一个 AllowUsers 账户，以免锁死 SSH"
     return 1
@@ -194,7 +237,7 @@ _account_clear_role_if_match() {
 account_user_list_display() {
   hr; info "登录用户 (UID≥1000)"; echo ""
   printf "  %-18s %6s  %s\n" "用户" "UID" "补充组"
-  while IFS=: read -r name _ uid gid _ home shell; do
+  while IFS=: read -r name _ uid _ _ _ _; do
     [[ "$uid" -ge 1000 ]] || continue
     [[ "$name" = "nobody" ]] && continue
     local gs
@@ -235,13 +278,31 @@ account_allowusers_display() {
 account_allowusers_resync_from_conf() {
   local f="/etc/ssh/sshd_config"
   if [[ ! -f "$f" ]]; then warn "无 sshd_config"; return 0; fi
-  if ! confirm "用当前配置中的 devops/wheel/等保用户重建 AllowUsers？（会覆盖现有 AllowUsers 列表）" "n"; then
-    info "已取消"
-    return 0
+  if [[ "${YES:-0}" -ne 1 ]]; then
+    if ! confirm "用当前配置中的 devops/wheel/等保用户重建 AllowUsers？（会覆盖现有 AllowUsers 列表）" "n"; then
+      info "已取消"
+      return 0
+    fi
   fi
-  local allow
+  local allow op admin_u=""
   allow="$(_ssh_build_allowusers_list)"
   [[ -n "$allow" ]] || { warn "没有已存在且配置了公钥的 AllowUsers 账户，拒绝重建以免锁死 SSH"; return 1; }
+
+  op="$(_ssh_current_operator)"
+  case " ${allow} " in
+    *" ${op} "*) ;;
+    *)
+      if [[ "$op" = "root" && "${ROOT_LOGIN:-prohibit-password}" = "no" ]] && declare -F _ssh_find_sudo_admin_in_allowusers >/dev/null 2>&1; then
+        admin_u="$(_ssh_find_sudo_admin_in_allowusers "$allow" || true)"
+      fi
+      if [[ -z "$admin_u" ]]; then
+        warn "当前登录用户 ${op} 未配置有效 SSH 公钥（或不在重建列表中），拒绝写入 AllowUsers 以免锁死当前入口"
+        return 1
+      fi
+      warn "当前以 root 执行且 ROOT_LOGIN=no：AllowUsers 重建后请使用管理员 ${admin_u} 登录"
+      ;;
+  esac
+
   _ssh_config_set_allowusers_line "$allow"
   ok "AllowUsers 已按配置重建"
 }
@@ -253,8 +314,8 @@ account_user_add_interactive() {
     prompt "登录名 (字母开头，留空取消)"
     name=$PROMPT_RESULT
     [[ -z "$name" ]] && return 0
-    _account_valid_login "$name" || { warn "登录名格式无效"; continue; }
-    id "$name" &>/dev/null && { warn "用户已存在"; continue; }
+    _account_valid_login "$name" || { warn "登录名格式无效"; interactive_tty_ok || die "无效登录名: ${name}"; continue; }
+    id "$name" &>/dev/null && { warn "用户已存在"; interactive_tty_ok || die "用户已存在: ${name}"; continue; }
     break
   done
 
@@ -419,7 +480,7 @@ account_sshkey_menu_interactive() {
         if [[ -s "$ak" ]]; then nl -ba "$ak"; else info "(空)"; fi
         ;;
       1)
-        local pk fp
+        local pk="" fp=""
         prompt "公钥文件路径（留空则手动粘贴）" ""
         fp=$PROMPT_RESULT
         if [[ -n "$fp" && -f "$fp" ]]; then
@@ -427,9 +488,12 @@ account_sshkey_menu_interactive() {
             [[ -z "$pk" || "$pk" =~ ^# ]] && continue
             _user_ssh_append_pubkey_line "$name" "$pk"
           done < "$fp"
-        else
-          read -rp "  粘贴公钥整行: " pk </dev/tty
+        elif interactive_tty_ok; then
+          read -rp "  粘贴公钥整行: " pk </dev/tty || pk=""
+          printf '\n' >/dev/tty 2>/dev/null || true
           _user_ssh_append_pubkey_line "$name" "$pk"
+        else
+          die "缺少交互终端，无法手动粘贴公钥"
         fi
         ;;
       2)

@@ -1,13 +1,21 @@
 # shellcheck shell=bash
+_validate_ipv4_addr() {
+  local ip="${1:-}" o1 o2 o3 o4
+  [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  o1="${BASH_REMATCH[1]}"; o2="${BASH_REMATCH[2]}"; o3="${BASH_REMATCH[3]}"; o4="${BASH_REMATCH[4]}"
+  (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
+}
+
 _collect_github_proxy_custom() {
   while true; do
     prompt "GitHub 代理地址 (如 https://ghfast.top；- 清空)"
-    GH_PROXY=$PROMPT_RESULT
-    if [[ "$GH_PROXY" = "-" ]]; then GH_PROXY=""; return 0; fi
-    if [[ "$GH_PROXY" =~ ^https?://[^[:space:]]+$ ]]; then
-      GH_PROXY="${GH_PROXY%/}"; return 0
+    GH_PROXY="${PROMPT_RESULT%/}"
+    if [[ "$GH_PROXY" = "-" || -z "$GH_PROXY" ]]; then GH_PROXY=""; return 0; fi
+    if _validate_https_url "$GH_PROXY"; then
+      return 0
     fi
-    warn "无效 URL，请重新输入（http/https 开头）"
+    warn "无效 URL，请重新输入（须以 https:// 开头，或输入 - 清空）"
+    interactive_tty_ok || die "无效 GitHub 代理地址: ${GH_PROXY}"
   done
 }
 
@@ -23,7 +31,7 @@ collect_github_proxy() {
       "自定义"
     idx=$MENU_SELECT_RESULT
     case "$idx" in
-      0) return 0 ;;
+      0) GH_PROXY="${GH_PROXY%/}"; return 0 ;;
       1) GH_PROXY="" ;;
       2) GH_PROXY="https://ghfast.top" ;;
       3) _collect_github_proxy_custom ;;
@@ -43,25 +51,75 @@ collect_github_proxy() {
 }
 
 collect_docker_mirrors() {
-  local sel
-  MENU_MULTI_DEFAULT="3"
-  menu_multi "Docker 镜像源" "官方" "DaoCloud（白名单，无 FrankenPHP）" "阿里云" "腾讯云" "自定义"
+  local sel idx
+  # shellcheck disable=SC2034
+  MENU_MULTI_DEFAULT="1"
+  menu_multi "Docker 镜像源（选「官方」或自定义输入 - 清空）" \
+    "官方（直连，不写入 registry-mirrors）" \
+    "DaoCloud（https://docker.m.daocloud.io，白名单，无 FrankenPHP）" \
+    "腾讯云（https://ccr.ccs.tencentyun.com）" \
+    "自定义（https://...，如阿里云专属加速地址）"
   sel=$MENU_MULTI_RESULT
   DOCKER_MIRRORS_STR=""
+  # shellcheck disable=SC2034
+  DOCKER_MIRRORS_EXPLICIT=1
   for idx in $sel; do
     case "$idx" in
-      0) DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}https://registry-1.docker.io" ;;
+      0) DOCKER_MIRRORS_STR="" ;;
       1) DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}https://docker.m.daocloud.io" ;;
-      2) DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}https://1hdd0hae.mirror.aliyuncs.com" ;;
-      3) DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}https://ccr.ccs.tencentyun.com" ;;
-      4)
-        local m
-        prompt "Docker 镜像源地址"
-        m=$PROMPT_RESULT
-        if [[ -n "$m" ]]; then DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}${m}"; fi
+      2) DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}https://ccr.ccs.tencentyun.com" ;;
+      3)
+        while true; do
+          local m=""
+          prompt "Docker 镜像源地址（https://...；- 清空）"
+          m="${PROMPT_RESULT%/}"
+          if [[ "$m" = "-" ]]; then
+            DOCKER_MIRRORS_STR=""
+            break
+          fi
+          if [[ -z "$m" ]]; then
+            break
+          fi
+          if _validate_https_url "$m"; then
+            DOCKER_MIRRORS_STR+="${DOCKER_MIRRORS_STR:+,}${m}"
+            break
+          fi
+          warn "无效 Docker 镜像源: ${m}（须以 https:// 开头，或输入 - 清空）"
+          interactive_tty_ok || die "无效 Docker 镜像源: ${m}"
+        done
         ;;
     esac
   done
+}
+
+collect_node_mirror() {
+  local idx
+  menu_select "Node.js 二进制镜像源（当前: ${FNM_NODE_DIST_MIRROR:-${FNM_NODE_DIST_MIRROR_DEFAULT:-https://npmmirror.com/mirrors/node}}）" \
+    "npmmirror（推荐国内）" \
+    "官方 nodejs.org/dist" \
+    "自定义"
+  idx=$MENU_SELECT_RESULT
+  case "$idx" in
+    0) FNM_NODE_DIST_MIRROR="https://npmmirror.com/mirrors/node" ;;
+    1) FNM_NODE_DIST_MIRROR="https://nodejs.org/dist" ;;
+    2)
+      while true; do
+        local nm=""
+        prompt "Node 二进制镜像源（https://...；- 用官方）" "${FNM_NODE_DIST_MIRROR:-https://npmmirror.com/mirrors/node}"
+        nm="${PROMPT_RESULT%/}"
+        if [[ "$nm" = "-" || -z "$nm" ]]; then
+          FNM_NODE_DIST_MIRROR="https://nodejs.org/dist"
+          break
+        fi
+        if _validate_https_url "$nm"; then
+          FNM_NODE_DIST_MIRROR="$nm"
+          break
+        fi
+        warn "无效 URL，请重新输入（须以 https:// 开头，或输入 - 用官方）"
+        interactive_tty_ok || die "无效 Node 镜像源: ${nm}"
+      done
+      ;;
+  esac
 }
 
 collect_alpine_mirror() {
@@ -108,6 +166,7 @@ collect_php_version() {
         [[ -z "$PHP_VERSION" ]] && PHP_VERSION="8.3"
         if [[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+$ ]] && _php_franken_ok "$PHP_VERSION"; then break; fi
         warn "无效版本：${PHP_VERSION}（FrankenPHP 仅支持 8.2–8.5）"
+        interactive_tty_ok || die "无效 PHP 版本: ${PHP_VERSION}"
       done
       ;;
   esac
@@ -121,7 +180,6 @@ collect_extra_php_versions() {
   info "额外 PHP 版本（与默认 ${PHP_VERSION} 共存，每版本独立 FrankenPHP 容器：lnmp-phpNN）"
   info "当前: ${EXTRA_PHP_VERSIONS:-<无>}"
   local -a _cands=(8.2 8.3 8.4 8.5)
-  # 过滤已是默认版的项
   local -a _items=() _idx_ver=()
   local _c
   for _c in "${_cands[@]}"; do
@@ -132,6 +190,7 @@ collect_extra_php_versions() {
   _items+=("不启用 / 清空" "保持当前不变" "手动输入 CSV...")
 
   local sel
+  # shellcheck disable=SC2034
   MENU_MULTI_DEFAULT=keep
   menu_multi "勾选要启用的额外 PHP 版本（同时选「保持当前」会忽略其他勾选）" "${_items[@]}"
   sel=$MENU_MULTI_RESULT
@@ -145,14 +204,12 @@ collect_extra_php_versions() {
   local _last2=$(( ${#_items[@]} - 2 ))
   local _last3=$(( ${#_items[@]} - 3 ))
 
-  # 包含「保持当前」→ 直接返回
   for _i in $sel; do
     if [[ "$_i" -eq "$_last2" ]]; then
       info "保持原值不变: ${EXTRA_PHP_VERSIONS:-<无>}"
       return 0
     fi
   done
-  # 包含「不启用」→ 清空
   for _i in $sel; do
     if [[ "$_i" -eq "$_last3" ]]; then
       EXTRA_PHP_VERSIONS=""
@@ -160,7 +217,6 @@ collect_extra_php_versions() {
       return 0
     fi
   done
-  # 包含「手动输入」→ 走 CSV，校验失败循环重输
   for _i in $sel; do
     if [[ "$_i" -eq "$_last1" ]]; then
       while true; do
@@ -170,11 +226,13 @@ collect_extra_php_versions() {
         if [[ "$v" = "-" ]]; then EXTRA_PHP_VERSIONS=""; return 0; fi
         v="${v//[[:space:]]/}"
         local out="" one bad=0
+        local -a _vs=()
         IFS=',' read -ra _vs <<< "$v"
-        for one in "${_vs[@]}"; do
+        for one in ${_vs[@]+"${_vs[@]}"}; do
           [[ -z "$one" ]] && continue
           if ! [[ "$one" =~ ^[0-9]+\.[0-9]+$ ]] || ! _php_franken_ok "$one"; then
             warn "无效 PHP 版本: $one（FrankenPHP 仅 8.2–8.5），请重新输入整行"
+            interactive_tty_ok || die "无效额外 PHP 版本: $one"
             bad=1; break
           fi
           [[ "$one" = "$PHP_VERSION" ]] && { warn "已是默认 PHP 版本，跳过: $one"; continue; }
@@ -187,7 +245,6 @@ collect_extra_php_versions() {
       done
     fi
   done
-  # 普通勾选合并（去重）
   local out=""
   for _i in $sel; do
     [[ "$_i" -ge "${#_idx_ver[@]}" ]] && continue
@@ -205,12 +262,11 @@ collect_php_extensions() {
   info "当前已选: ${PHP_EXTENSIONS:-<空，默认全选>}"
   local sel
   if [[ -n "${PHP_EXTENSIONS:-}" ]]; then
+    # shellcheck disable=SC2034
     MENU_MULTI_DEFAULT=keep
   fi
   menu_multi "PHP 扩展" "${all_exts[@]}"
   sel=$MENU_MULTI_RESULT
-  # menu_multi 返回为空 → 仅可能是 items 全部不可解析；按"全选"语义已在内部默认；
-  # 这里再做一次防御：用户若手动输入了非数字（如 -），保留当前值
   local out=""
   for idx in $sel; do
     out+="${out:+,}${all_exts[$idx]}"
@@ -220,7 +276,6 @@ collect_php_extensions() {
       info "保持当前不变"
       return 0
     fi
-    # 兜底：合理的 Laravel 默认集
     out="pdo_mysql,opcache,mysqli,curl,gd,xml,dom,pcntl,bcmath,sockets,mbstring,zip,exif,intl,fileinfo,redis"
   fi
   PHP_EXTENSIONS="$out"
@@ -242,8 +297,9 @@ collect_acme_email() {
   while true; do
     prompt "ACME 证书邮箱（用于 Let's Encrypt 注册）" "${ACME_EMAIL:-}"
     ACME_EMAIL=$PROMPT_RESULT
-    [[ "$ACME_EMAIL" =~ ^[^@]+@[^@]+\.[^@]+$ ]] && break
+    [[ "$ACME_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] && break
     warn "邮箱格式无效：${ACME_EMAIL:-<空>}，请重新输入"
+    interactive_tty_ok || die "无效 ACME 证书邮箱: ${ACME_EMAIL:-<空>}"
   done
 }
 
@@ -270,25 +326,61 @@ collect_acme_ssl_dns_default() {
   esac
 }
 
+_ensure_root_pubkey_interactive() {
+  _ssh_user_has_key root && return 0
+  local src="" pk=""
+  src="$(_ssh_src_authorized_keys)" || src=""
+  mkdir -p /root/.ssh
+  chmod 700 /root/.ssh
+  if [[ -n "$src" && "$src" != "/root/.ssh/authorized_keys" ]] && confirm "检测到 /root/.ssh/authorized_keys 为空，是否从 ${src} 复制公钥到 root？" "y"; then
+    cp "$src" /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    ok "已将公钥写入 /root/.ssh/authorized_keys"
+    return 0
+  fi
+  while ! _ssh_user_has_key root; do
+    prompt "root 尚无 SSH 公钥，请粘贴公钥整行（root 仅密钥登录必需）"
+    pk="$PROMPT_RESULT"
+    if [[ "$pk" =~ ^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[^[:space:]]+|sk-(ssh|ecdsa)-[^[:space:]]+)[[:space:]]+[A-Za-z0-9+/=]+ ]]; then
+      printf '%s\n' "$pk" >> /root/.ssh/authorized_keys
+      chmod 600 /root/.ssh/authorized_keys
+      ok "已写入 /root/.ssh/authorized_keys"
+      return 0
+    fi
+    warn "公钥格式无效（应以 ssh-ed25519 / ssh-rsa / ecdsa-* 开头），请重新输入"
+    interactive_tty_ok || die "root 仅密钥登录需要有效的 /root/.ssh/authorized_keys"
+  done
+}
+
 collect_ssh_config() {
   local idx
   menu_select "SSH root 登录策略" "root 仅密钥登录" "禁止 root 登录"
   idx=$MENU_SELECT_RESULT
   case "$idx" in
-    0) ROOT_LOGIN="prohibit-password" ;;
-    1) ROOT_LOGIN="no" ;;
+    0)
+      ROOT_LOGIN="prohibit-password"
+      if [[ "$(_ssh_current_operator)" = "root" ]] && ! _ssh_user_has_key root; then
+        _ensure_root_pubkey_interactive
+      fi
+      ;;
+    1)
+      ROOT_LOGIN="no"
+      ;;
   esac
 
   menu_select "SSH 端口" "默认 22" "自定义"
   idx=$MENU_SELECT_RESULT
   if [[ "$idx" = "1" ]]; then
+    local _def_port="${SSH_PORT:-22022}"
+    [[ "$_def_port" = "22" ]] && _def_port="22022"
     while true; do
-      prompt "SSH 端口 (1024-65535)" "${SSH_PORT:-22022}"
+      prompt "SSH 端口 (1024-65535)" "$_def_port"
       SSH_PORT=$PROMPT_RESULT
       if [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && (( SSH_PORT >= 1024 && SSH_PORT <= 65535 )); then
         break
       fi
       warn "端口范围 1024-65535，请重新输入"
+      interactive_tty_ok || die "无效 SSH 端口: ${SSH_PORT}"
     done
   else
     SSH_PORT=22
@@ -297,6 +389,7 @@ collect_ssh_config() {
 
 collect_lnmp_services() {
   local sel
+  # shellcheck disable=SC2034
   MENU_MULTI_DEFAULT="2"
   WANT_PM2=0
   menu_multi "LNMP 组件（Laravel 选 php；PM2 网关选 caddy + PM2；库/缓存可第三方；DNS-01 再加 acme.sh）" "caddy（无 PHP 时的 Web，自带 HTTPS）" "php（FrankenPHP，含 Caddy）" "mysql" "postgresql" "redis" "acme.sh（仅 DNS-01）" "phpMyAdmin" "PM2（宿主机 Node，deploy-site --type=pm2）"
@@ -306,17 +399,18 @@ collect_lnmp_services() {
   local idx
   for idx in $sel; do
     if [[ "$idx" -eq 7 ]]; then WANT_PM2=1; continue; fi
-    LNMP_SERVICES+="${LNMP_SERVICES:+,}${names[$idx]}"
+    _append_service "${names[$idx]}"
   done
-  if [[ ",$LNMP_SERVICES," = *",php,"* ]]; then
+  if has_service "php"; then
+    _lnmp_service_remove "caddy"
     info "已选 php：对外 Web 为 FrankenPHP（Caddy），无需再选 caddy"
   fi
-  if [[ ",$LNMP_SERVICES," != *",php,"* && ",$LNMP_SERVICES," != *",caddy,"* ]]; then
+  if ! has_service "php" && ! has_service "caddy"; then
     LNMP_SERVICES="caddy${LNMP_SERVICES:+,${LNMP_SERVICES}}"
     info "未选 php：已自动加入 caddy 作为 Web 入口"
   fi
-  if [[ ",$LNMP_SERVICES," = *",phpmyadmin,"* && ",$LNMP_SERVICES," != *",mysql,"* ]]; then
-    LNMP_SERVICES+=",mysql"
+  if has_service "phpmyadmin" && ! has_service "mysql"; then
+    _append_service "mysql"
     info "已自动补充 mysql（phpMyAdmin 后端必需）"
   fi
   [[ "$WANT_PM2" = "1" ]] && info "已选 PM2（将安装 fnm + Node.js + pm2）"
@@ -333,10 +427,17 @@ _collect_image() {
   if [[ "$_idx" -eq 0 ]]; then
     return 0
   elif [[ "$_idx" -eq "$_last" ]]; then
-    prompt "镜像:TAG" "$_cur"
-    _val=$PROMPT_RESULT
-    [[ -n "$_val" ]] || _val="$_default"
-    printf -v "$_varname" '%s' "$_val"
+    while true; do
+      prompt "镜像:TAG" "$_cur"
+      _val=$PROMPT_RESULT
+      [[ -n "$_val" ]] || _val="$_default"
+      if _validate_image_ref "$_val"; then
+        printf -v "$_varname" '%s' "$_val"
+        break
+      fi
+      warn "无效镜像引用: ${_val}"
+      interactive_tty_ok || die "无效镜像引用: ${_val}"
+    done
   else
     _val="${_options[$_idx]}"
     _val="${_val%% (*}"
@@ -390,13 +491,19 @@ collect_phpmyadmin_listen() {
     1) PHPMYADMIN_BIND="127.0.0.1"; PHPMYADMIN_PORT="8080" ;;
     2) PHPMYADMIN_BIND="0.0.0.0";   PHPMYADMIN_PORT="8080" ;;
     3)
-      prompt "监听地址" "${PHPMYADMIN_BIND:-127.0.0.1}"
-      PHPMYADMIN_BIND=$PROMPT_RESULT
+      while true; do
+        prompt "监听地址 (IPv4)" "${PHPMYADMIN_BIND:-127.0.0.1}"
+        PHPMYADMIN_BIND=$PROMPT_RESULT
+        if _validate_ipv4_addr "$PHPMYADMIN_BIND"; then break; fi
+        warn "无效 IPv4 监听地址: ${PHPMYADMIN_BIND}"
+        interactive_tty_ok || die "无效 phpMyAdmin 监听地址: ${PHPMYADMIN_BIND}"
+      done
       while true; do
         prompt "监听端口 (1-65535)" "${PHPMYADMIN_PORT:-8080}"
         PHPMYADMIN_PORT=$PROMPT_RESULT
-        if [[ "$PHPMYADMIN_PORT" =~ ^[0-9]+$ ]] && (( PHPMYADMIN_PORT > 0 && PHPMYADMIN_PORT < 65536 )); then break; fi
+        if _validate_port "$PHPMYADMIN_PORT"; then break; fi
         warn "无效端口"
+        interactive_tty_ok || die "无效 phpMyAdmin 监听端口: ${PHPMYADMIN_PORT}"
       done
       ;;
   esac
@@ -415,13 +522,14 @@ collect_lnmp_stack_images() {
 collect_lnmp_services_pm2_gateway() {
   LNMP_SERVICES="caddy"
   local sel idx
+  # shellcheck disable=SC2034
   MENU_MULTI_DEFAULT=keep
   menu_multi "本机再装（回车=不装；Postgres/Redis 可用第三方）" "postgresql" "redis"
   sel=$MENU_MULTI_RESULT
   for idx in $sel; do
     case "$idx" in
-      0) LNMP_SERVICES+=",postgres" ;;
-      1) LNMP_SERVICES+=",redis" ;;
+      0) _append_service "postgres" ;;
+      1) _append_service "redis" ;;
     esac
   done
   info "PM2 网关栈：${LNMP_SERVICES}"
@@ -429,7 +537,7 @@ collect_lnmp_services_pm2_gateway() {
 
 _apply_quiet_network_defaults() {
   [[ -n "${GH_PROXY:-}" ]] || GH_PROXY="https://ghfast.top"
-  [[ -n "${DOCKER_MIRRORS_STR:-}" ]] || DOCKER_MIRRORS_STR="https://1hdd0hae.mirror.aliyuncs.com"
+  GH_PROXY="${GH_PROXY%/}"
 }
 
 _interactive_pm2_gateway_install() {
@@ -472,7 +580,7 @@ _interactive_pm2_gateway_install() {
   echo ""
   confirm "确认执行？" "y" || { warn "已取消"; return; }
 
-  run_pkg install -y wget git screen supervisor acl 2>/dev/null || true
+  install_base_packages
   ensure_supervisor_service
 
   setup_devops_user
@@ -491,8 +599,7 @@ _interactive_pm2_gateway_install() {
 #  交互模式
 # ═══════════════════════════════════════════════
 interactive_setup() {
-  conf_save
-  conf_load
+  interactive_tty_ok || die "交互模式需要终端（TTY），非交互环境请传入子命令（见 $0 --help）"
 
   while true; do
     clear 2>/dev/null || true
@@ -565,6 +672,7 @@ _interactive_full_install() {
   _ui_tty ""
 
   local sel
+  # shellcheck disable=SC2034
   MENU_MULTI_DEFAULT="2,3"
   menu_multi "选择要安装的模块（回车=Docker + FrankenPHP 栈）" \
     "等保加固 (cyber 三权用户)" \
@@ -607,7 +715,6 @@ _interactive_full_install() {
     sel_docker=1
   fi
 
-  # ── 收集顺序：等保加固(cyber) → 账号 → 网络/源 → 基础设施(docker) → 应用(lnmp) → 系统加固(ssh) ──
   _apply_quiet_network_defaults
   DEVOPS_USER="${DEVOPS_USER:-devops}"
   PHP_VERSION="${PHP_VERSION:-8.3}"
@@ -630,11 +737,14 @@ _interactive_full_install() {
   if [[ $sel_wheel -eq 1 ]]; then
     collect_account_password_into "$WHEEL_USER" WHEEL_PWD WHEEL_SKIP_PASSWD_PROMPT
     if [[ "$WHEEL_USER" = "$DEVOPS_USER" ]]; then
+      # shellcheck disable=SC2034
       WHEEL_SSH_MODE="${DEVOPS_SSH_MODE:-skip}"
+      # shellcheck disable=SC2034
       WHEEL_SSH_LINE="${DEVOPS_SSH_LINE:-}"
     else
       collect_user_ssh_access_into "$WHEEL_USER" WHEEL_SSH_MODE WHEEL_SSH_LINE
     fi
+    # shellcheck disable=SC2034
     WHEEL_SKIP_PASSWD_PROMPT=1
   fi
 
@@ -677,8 +787,20 @@ _interactive_full_install() {
 
   if [[ $sel_node -eq 1 ]]; then collect_node_version; collect_npm_registry; fi
 
-  # 5) SSH 安全策略（最后问：会改 sshd 配置，留给末尾减少变更冲突）
-  if [[ $sel_ssh -eq 1 ]]; then collect_ssh_config; fi
+  if [[ $sel_ssh -eq 1 ]]; then
+    collect_ssh_config
+    if [[ "$ROOT_LOGIN" = "no" && $sel_wheel -eq 0 && "$(_ssh_current_operator)" = "root" ]]; then
+      if confirm "已选禁止 root 登录但未勾选 Wheel 管理员，是否一并配置 Wheel 管理员以免无 sudo 权限？" "y"; then
+        sel_wheel=1
+        prompt "wheel 管理员用户名" "${WHEEL_USER:-admin}"
+        WHEEL_USER=$PROMPT_RESULT
+        collect_account_password_into "$WHEEL_USER" WHEEL_PWD WHEEL_SKIP_PASSWD_PROMPT
+        collect_user_ssh_access_into "$WHEEL_USER" WHEEL_SSH_MODE WHEEL_SSH_LINE
+        # shellcheck disable=SC2034
+        WHEEL_SKIP_PASSWD_PROMPT=1
+      fi
+    fi
+  fi
 
   echo ""
   hr; info "配置确认"; hr
@@ -724,7 +846,7 @@ _interactive_full_install() {
 
   confirm "确认执行？" "y" || { warn "已取消"; return; }
 
-  run_pkg install -y wget git screen supervisor acl 2>/dev/null || true
+  install_base_packages
   ensure_supervisor_service
 
   if [[ $sel_bbr -eq 1 ]]; then install_bbr; fi
@@ -806,15 +928,25 @@ _interactive_install_one() {
         ;;
       1)  collect_php_version; collect_extra_php_versions; collect_php_extensions; collect_alpine_mirror
           collect_acme_email
-          LNMP_SERVICES="${LNMP_SERVICES},php"; install_lnmp "php" ;;
-      2)  collect_mysql_image; collect_mysql_password; LNMP_SERVICES="${LNMP_SERVICES},mysql"; install_lnmp "mysql" ;;
-      3)  collect_postgres_image; collect_postgres_password; LNMP_SERVICES="${LNMP_SERVICES},postgres"; install_lnmp "postgres" ;;
-      4)  collect_redis_image; collect_redis_password; LNMP_SERVICES="${LNMP_SERVICES},redis"; install_lnmp "redis" ;;
-      5)  collect_caddy_image; collect_acme_email; LNMP_SERVICES="${LNMP_SERVICES},caddy"; install_lnmp "caddy" ;;
-      6)  collect_acme_image; collect_acme_email; collect_acme_ssl_dns_default; LNMP_SERVICES="${LNMP_SERVICES},acme"; install_lnmp "acme" ;;
+          _append_service "php"; install_lnmp "php" ;;
+      2)  collect_mysql_image; collect_mysql_password; _append_service "mysql"; install_lnmp "mysql" ;;
+      3)  collect_postgres_image; collect_postgres_password; _append_service "postgres"; install_lnmp "postgres" ;;
+      4)  collect_redis_image; collect_redis_password; _append_service "redis"; install_lnmp "redis" ;;
+      5)
+          if _php_service_deployed; then
+            warn "已部署 php（FrankenPHP 内含 Caddy），无需再安装独立 caddy 容器；如需切换请先卸载 php"
+            echo ""
+            continue
+          fi
+          collect_caddy_image; collect_acme_email
+          _lnmp_service_remove "php"
+          _append_service "caddy"
+          install_lnmp "caddy"
+          ;;
+      6)  collect_acme_image; collect_acme_email; collect_acme_ssl_dns_default; _append_service "acme"; install_lnmp "acme" ;;
       7)  collect_phpmyadmin_image; collect_phpmyadmin_listen
-          if ! has_service "mysql"; then collect_mysql_image; collect_mysql_password; fi
-          LNMP_SERVICES="${LNMP_SERVICES},phpmyadmin"; install_lnmp "phpmyadmin" ;;
+          if ! has_service "mysql"; then collect_mysql_image; collect_mysql_password; _append_service "mysql"; fi
+          _append_service "phpmyadmin"; install_lnmp "phpmyadmin" ;;
       8)  collect_github_proxy; collect_docker_mirrors; install_docker ;;
       9)  prompt "devops 用户名" "${DEVOPS_USER:-devops}"; DEVOPS_USER=$PROMPT_RESULT; collect_github_proxy; collect_node_version; collect_npm_registry; install_node ;;
       10) prompt "devops 用户名" "${DEVOPS_USER:-devops}"; DEVOPS_USER=$PROMPT_RESULT
@@ -877,7 +1009,7 @@ _interactive_uninstall_one() {
       docker)     _danger_msg="将卸载 Docker（不删除 /var/lib/docker）；若已装 LNMP 会一并卸载" ;;
       pm2)        _danger_msg="将卸载 PM2（保留 Node.js / fnm）" ;;
       node)       _danger_msg="将卸载 Node.js / fnm（若已装 PM2 会一并卸载）" ;;
-      java)       _danger_msg="将删除 Spring 容器，并清掉宿主机上残留的 /opt/java、/opt/maven、/opt/gradle（不删除镜像，不删除站点代码）" ;;
+      java)       _danger_msg="将删除 Spring 容器（不删除镜像，不删除站点代码）" ;;
       ssh)        _danger_msg="将恢复首次加固前保存的 sshd 配置" ;;
       firewall)   _danger_msg="将停止并禁用 firewalld" ;;
       bbr)        _danger_msg="将关闭 BBR" ;;
@@ -921,6 +1053,7 @@ _interactive_config() {
       "ACME 邮箱" \
       "ACME SSL 默认 (deploy-site)" \
       "Node.js 版本" \
+      "Node.js 二进制镜像源" \
       "npm registry" \
       "Devops 用户" \
       "返回主菜单"
@@ -962,15 +1095,17 @@ _interactive_config() {
          ;;
       9) collect_acme_ssl_dns_default ;;
       10) collect_node_version; if is_node_ok; then install_node; else ok "已写入配置（执行「安装单个组件 → Node.js」后生效）"; fi ;;
-      11) collect_npm_registry
+      11) collect_node_mirror
+         if is_node_ok && declare -F _node_write_devops_shell &>/dev/null; then _node_write_devops_shell; fi
+         ;;
+      12) collect_npm_registry
          if is_node_ok; then apply_npm_registry; else ok "已写入配置（执行「安装单个组件 → Node.js」后生效）"; fi
          ;;
-      12) prompt "devops 用户名" "${DEVOPS_USER:-devops}"; DEVOPS_USER=$PROMPT_RESULT; setup_devops_user ;;
-      13) return 0 ;;
+      13) prompt "devops 用户名" "${DEVOPS_USER:-devops}"; DEVOPS_USER=$PROMPT_RESULT; setup_devops_user ;;
+      14) return 0 ;;
     esac
     conf_save
     ok "配置已更新"
     echo ""
   done
 }
-

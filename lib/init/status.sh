@@ -33,7 +33,7 @@ show_status() {
 
   if is_firewall_on; then
     _s="运行中"
-  elif command -v firewall-cmd &>/dev/null || systemctl list-unit-files firewalld.service &>/dev/null; then
+  elif command -v firewall-cmd &>/dev/null || systemctl cat firewalld.service &>/dev/null; then
     _s="已安装但未运行"
   else
     _s="未安装"
@@ -99,7 +99,11 @@ show_status() {
   printf "  %-20s %s\n" "等保" "$_s"
 
   local _ssh_port _ssh_root
-  _ssh_port="$(_sshd_effective port)"
+  if declare -F _sshd_effective_ports >/dev/null 2>&1; then
+    _ssh_port="$(_sshd_effective_ports | paste -sd ',' - 2>/dev/null || true)"
+  else
+    _ssh_port="$(_sshd_effective port)"
+  fi
   _ssh_root="$(_sshd_effective permitrootlogin)"
   printf "  %-20s %s\n" "SSH 端口" "${_ssh_port:-${SSH_PORT:-22}}"
   printf "  %-20s %s\n" "SSH Root" "${_ssh_root:-${ROOT_LOGIN:-未配置}}"
@@ -162,4 +166,3 @@ show_status() {
   has_service "acme" && printf "  %-20s %s\n" "ACME SSL 默认" "${ACME_SSL_DNS_DEFAULT:-webroot}"
   echo ""
 }
-
