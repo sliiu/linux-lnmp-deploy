@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+# shellcheck disable=SC1091
+. "${ROOT}/lib/common.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/init/detect.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/init/docker.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/init/java.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/init/lnmp.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/init/node.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/init/pm2.sh"
+
+fail=0
+assert_ok() {
+  local msg="$1"
+  shift
+  if "$@"; then
+    return 0
+  fi
+  echo "FAIL: ${msg}" >&2
+  fail=1
+}
+
+assert_fail() {
+  local msg="$1"
+  shift
+  if "$@"; then
+    echo "FAIL: ${msg}" >&2
+    fail=1
+  fi
+}
+
+assert_eq() {
+  local msg="$1" got="$2" want="$3"
+  if [[ "$got" != "$want" ]]; then
+    echo "FAIL: ${msg} (got '${got}', want '${want}')" >&2
+    fail=1
+  fi
+}
+
+file_mode() {
+  local m
+  m="$(stat -c '%a' "$1" 2>/dev/null || stat -f '%Mp%Lp' "$1")"
+  m="${m#0}"
+  printf '%s' "${m:-0}"
+}
+
+assert_mode_any() {
+  local msg="$1" got="$2" w1="$3" w2="${4:-}"
+  if [[ "$got" = "$w1" || ( -n "$w2" && "$got" = "$w2" ) ]]; then
+    return 0
+  fi
+  echo "FAIL: ${msg} (got '${got}', want '${w1}'${w2:+ or '${w2}'})" >&2
+  fail=1
+}
+
+# ═══════════════════════════════════════════════
+# 1. scripts/lnmp-docker 参数走私、提权与白名单测试
+# ═══════════════════════════════════════════════
+MOCK_DATA="${TMP_ROOT}/data/docker-lnmp"
+MOCK_CONF="${TMP_ROOT}/lnmp-env.conf"
+mkdir -p "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/logs" \
+  "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/storage" \
+  "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/uploads" \
+  "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/data" \
+  "${MOCK_DATA}/cache/home" "${MOCK_DATA}/cache/maven" "${MOCK_DATA}/cache/gradle" \
+  "${MOCK_DATA}/nginx/conf.d"
+printf 'SERVER_PORT=8080\n' > "${MOCK_DATA}/nginx/conf.d/api.example.com.spring-env"
+cat > "$MOCK_CONF" <<EOF
+LNMP_DATA_DIR=${MOCK_DATA}
+DEVOPS_USER=devops
+JAVA_IMAGE=eclipse-temurin:21.0.6_7-jre
+JAVA_JDK_IMAGE=eclipse-temurin:21.0.6_7-jdk
+MAVEN_IMAGE=maven:3.9.11-eclipse-temurin-21
+GRADLE_IMAGE=gradle:8.14.3-jdk21
+EOF
+
+run_lnmp_docker_check() {
+  LNMP_CONF_FILE="$MOCK_CONF" \
+    LNMP_DOCKER_TEST_UID=1001 \
+    LNMP_DOCKER_TEST_GID=1001 \
+    bash "${ROOT}/scripts/lnmp-docker" --check "$@" >/dev/null 2>&1
+}
+
+# P0-13: 拦截未知短选项 -l / 未知长选项参数走私 --privileged
+assert_fail "reject -l flag smuggling with --privileged" \
+  run_lnmp_docker_check run -l eclipse-temurin:21.0.6_7-jre --privileged -v /:/host --name lnmp-x ubuntu sh
+assert_fail "reject exec --detach-keys flag smuggling" \
+  run_lnmp_docker_check exec --detach-keys lnmp-php --privileged evil-ctr sh
+assert_fail "reject unknown --add-host option on run" \
+  run_lnmp_docker_check run --name lnmp-spring-x --add-host=foo:1.2.3.4 eclipse-temurin:21.0.6_7-jre
+assert_fail "reject arbitrary non-lnmp --label" \
+  run_lnmp_docker_check run --name lnmp-spring-x --label evil=1 eclipse-temurin:21.0.6_7-jre
+
+# P0-13: 拦截 -u 0 / -u root / 0:* 提权
+assert_fail "reject exec -u root" \
+  run_lnmp_docker_check exec -u root lnmp-php id
+assert_fail "reject exec -u 0" \
+  run_lnmp_docker_check exec -u 0 lnmp-php id
+assert_fail "reject exec -u 0:0" \
+  run_lnmp_docker_check exec -u 0:0 lnmp-php id
+assert_fail "reject exec -u 0:33" \
+  run_lnmp_docker_check exec -u 0:33 lnmp-php id
+assert_fail "reject run --user=root" \
+  run_lnmp_docker_check run --name lnmp-spring-x --user=root eclipse-temurin:21.0.6_7-jre
+assert_fail "reject run --user=0" \
+  run_lnmp_docker_check run --name lnmp-spring-x --user=0 eclipse-temurin:21.0.6_7-jre
+assert_fail "reject clustered -itu0" \
+  run_lnmp_docker_check exec -itu0 lnmp-php id
+
+# P0-13: 拦截双 --name 绕过与镜像后伪 --name
+assert_fail "reject duplicate --name second invalid" \
+  run_lnmp_docker_check run --name lnmp-spring-ok --name evil-container eclipse-temurin:21.0.6_7-jre
+assert_fail "reject duplicate --name first invalid" \
+  run_lnmp_docker_check run --name evil-container --name lnmp-spring-ok eclipse-temurin:21.0.6_7-jre
+assert_fail "reject --name placed after image operand" \
+  run_lnmp_docker_check run eclipse-temurin:21.0.6_7-jre --name lnmp-spring-ok
+
+# 拦截多容器位置参数越界与宿主机挂载越界
+assert_fail "reject multi-container inspect with non-lnmp target" \
+  run_lnmp_docker_check inspect lnmp-php other-secret-container
+assert_fail "reject multi-container rm with non-lnmp target" \
+  run_lnmp_docker_check rm -f lnmp-spring-ok other-container
+assert_fail "reject mount outside LNMP_DATA_DIR" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v /tmp:/work eclipse-temurin:21.0.6_7-jre
+assert_fail "reject container: network namespace sharing" \
+  run_lnmp_docker_check run --name lnmp-spring-x --network=container:lnmp-mysql eclipse-temurin:21.0.6_7-jre
+
+# 合法 Spring 运行、构建、数据库与站点运维命令必须全部放行
+assert_ok "allow legitimate Spring runtime docker run" \
+  run_lnmp_docker_check run -d \
+    --name lnmp-spring-api_dot_example_dot_com \
+    --restart unless-stopped \
+    --network docker-lnmp_lnmp-net \
+    --label "lnmp.site=api.example.com" \
+    --label "lnmp.role=spring" \
+    --env-file "${MOCK_DATA}/nginx/conf.d/api.example.com.spring-env" \
+    --user 1001:1001 \
+    --entrypoint java \
+    -v "${MOCK_DATA}/www/api.example.com:/app" \
+    -v "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/logs:/app/logs" \
+    -v "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/storage:/app/storage" \
+    -v "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/uploads:/app/uploads" \
+    -v "${MOCK_DATA}/www/api.example.com/.lnmp-spring-data/data:/data" \
+    -w /app \
+    eclipse-temurin:21.0.6_7-jre \
+    -Xmx512m -jar /app/target/demo.jar
+
+assert_ok "allow legitimate Spring Maven build docker run" \
+  run_lnmp_docker_check run --rm \
+    --name lnmp-spring-build-api_example_com \
+    --user 1001:1001 \
+    --entrypoint /bin/sh \
+    -e HOME=/cache/home \
+    -e GRADLE_USER_HOME=/cache/gradle/home \
+    -v "${MOCK_DATA}/cache/home:/cache/home" \
+    -v "${MOCK_DATA}/cache/maven:/cache/maven" \
+    -v "${MOCK_DATA}/cache/gradle:/cache/gradle" \
+    -v "${MOCK_DATA}/www/api.example.com:/work" \
+    -w /work \
+    eclipse-temurin:21.0.6_7-jdk \
+    -c "./mvnw -B -s /cache/maven/settings.xml clean package -DskipTests"
+
+assert_ok "allow inspect with trailing --format" \
+  run_lnmp_docker_check inspect lnmp-php --format '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}'
+
+acme_tmp="$(mktemp /tmp/lnmp-acme-dns.XXXXXX)"
+printf 'CF_Token=abc\n' > "$acme_tmp"
+assert_ok "allow acme exec with /tmp/lnmp-acme-dns.* env-file" \
+  run_lnmp_docker_check exec --env-file "$acme_tmp" lnmp-acme acme.sh --issue -d api.example.com
+rm -f "$acme_tmp"
+
+# ═══════════════════════════════════════════════
+# 2. scripts/lnmp-horizon 提权拦截与配置归一化测试
+# ═══════════════════════════════════════════════
+run_lnmp_horizon_check() {
+  local dom="$1" body="$2"
+  printf '%s\n' "$body" | LNMP_CONF_FILE="$MOCK_CONF" \
+    LNMP_HORIZON_TEST_UID=1001 \
+    LNMP_HORIZON_TEST_GID=1001 \
+    bash "${ROOT}/scripts/lnmp-horizon" --check write "$dom" >/dev/null 2>&1
+}
+
+valid_horizon_conf="[program:laravel-horizon-api.example.com]
+command=docker exec -u 1001:1001 -w \"${MOCK_DATA}/www/api.example.com\" lnmp-php /bin/sh -c 'umask 0002; php artisan horizon'
+process_name=%(program_name)s
+autostart=true
+autorestart=true
+user=root
+numprocs=1
+redirect_stderr=true
+stdout_logfile=${MOCK_DATA}/www/api.example.com/storage/logs/horizon.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=3
+stopwaitsecs=60
+stopsignal=TERM"
+
+root_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u 0:0}"
+web_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u 33:33}"
+
+assert_ok "horizon accepts exact DEVOPS UID:GID config" \
+  run_lnmp_horizon_check "api.example.com" "$valid_horizon_conf"
+assert_fail "horizon rejects -u 0:0 root escalation" \
+  run_lnmp_horizon_check "api.example.com" "$root_horizon_conf"
+assert_fail "horizon rejects -u 33:33 cross-site web user" \
+  run_lnmp_horizon_check "api.example.com" "$web_horizon_conf"
+assert_fail "horizon rejects dotdot domain" \
+  run_lnmp_horizon_check ".." "$valid_horizon_conf"
+
+# ═══════════════════════════════════════════════
+# 3. lnmp.sh umask 零污染、文件权限、OPcache、Caddy admin 与卷名契约测试
+# ═══════════════════════════════════════════════
+DATA_DIR="${TMP_ROOT}/lnmp-umask-case/My.LNMP.Prod"
+COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+CONTAINER_WWW="${DATA_DIR}/www"
+LNMP_SERVICES="php,mysql,postgres,redis,acme"
+PHP_VERSION="8.3"
+EXTRA_PHP_VERSIONS="8.4"
+PHP_EXTENSIONS="pdo_mysql,opcache,redis"
+MYSQL_IMAGE="mariadb:11.4"
+POSTGRES_IMAGE="postgres:16.6"
+REDIS_IMAGE="redis:7.4.2-alpine"
+ACME_IMAGE="neilpang/acme.sh:3.1.1"
+CADDY_IMAGE="caddy:2.9.1-alpine"
+PHPMYADMIN_IMAGE="phpmyadmin:5.2.2"
+PHPMYADMIN_BIND="127.0.0.1"
+PHPMYADMIN_PORT="8080"
+ACME_EMAIL="ops@example.com"
+MYSQL_ROOT_PWD='Strong$Pass123'
+POSTGRES_PWD='Pg$Pass123'
+REDIS_PASSWORD='Redis$Pass123'
+
+umask 0022
+before_umask="$(umask)"
+lnmp_gen_compose
+after_umask="$(umask)"
+assert_eq "lnmp_gen_compose must not mutate caller umask" "$after_umask" "$before_umask"
+
+assert_eq "compose.env mode is 600" "$(file_mode "${DATA_DIR}/compose.env")" "600"
+assert_eq "lnmp-redis.conf mode is 600" "$(file_mode "${DATA_DIR}/redis-docker/lnmp-redis.conf")" "600"
+assert_eq "Caddyfile mode is 644" "$(file_mode "${DATA_DIR}/caddy/Caddyfile")" "644"
+assert_eq "Caddyfile.internal mode is 644" "$(file_mode "${DATA_DIR}/caddy/Caddyfile.internal")" "644"
+assert_eq "99-laravel.ini mode is 644" "$(file_mode "${DATA_DIR}/php/conf.d/99-laravel.ini")" "644"
+assert_eq "lnmp-umask.php mode is 644" "$(file_mode "${DATA_DIR}/php/conf.d/lnmp-umask.php")" "644"
+assert_eq "extra php 99-laravel.ini mode is 644" "$(file_mode "${DATA_DIR}/php-84/conf.d/99-laravel.ini")" "644"
+assert_eq "99-lnmp-low-memory.cnf mode is 644" "$(file_mode "${DATA_DIR}/mysql-docker/conf.d/99-lnmp-low-memory.cnf")" "644"
+
+# 即便主进程预设严苛 umask 077，挂载给 33:33 读取的配置仍须显式为 0644
+(
+  umask 0077
+  _write_caddy_global
+  _write_php_laravel_conf "php"
+)
+assert_eq "Caddyfile stays 644 under umask 077" "$(file_mode "${DATA_DIR}/caddy/Caddyfile")" "644"
+assert_eq "99-laravel.ini stays 644 under umask 077" "$(file_mode "${DATA_DIR}/php/conf.d/99-laravel.ini")" "644"
+assert_eq "lnmp-umask.php stays 644 under umask 077" "$(file_mode "${DATA_DIR}/php/conf.d/lnmp-umask.php")" "644"
+
+# P1-9: Caddyfile.internal 移除 admin off；99-laravel.ini 开启 opcache.validate_timestamps = 1
+assert_fail "Caddyfile.internal must not disable admin API" \
+  grep -qE '^[[:space:]]*admin[[:space:]]+off' "${DATA_DIR}/caddy/Caddyfile.internal"
+assert_ok "99-laravel.ini enables opcache.validate_timestamps = 1" \
+  grep -qE '^opcache\.validate_timestamps[[:space:]]*=[[:space:]]*1$' "${DATA_DIR}/php/conf.d/99-laravel.ini"
+assert_ok "99-laravel.ini sets opcache.revalidate_freq = 2" \
+  grep -qE '^opcache\.revalidate_freq[[:space:]]*=[[:space:]]*2$' "${DATA_DIR}/php/conf.d/99-laravel.ini"
+
+# P0-7 & P2-7 & P1-17: Compose 项目名/卷名归一化、conf.d 卷持久化、MariaDB 11+ 健康检查
+assert_eq "normalized compose project name for My.LNMP.Prod" "$(_compose_project_name)" "mylnmpprod"
+assert_eq "normalized ext volume name" "$(_php_ext_vol_docker "8.3")" "mylnmpprod_php-extensions"
+assert_eq "normalized extra confd volume name" "$(_php_confd_vol_docker "8.4")" "mylnmpprod_php-confd-84"
+assert_eq "default /data/docker-lnmp project name unchanged" \
+  "$(DATA_DIR=/data/docker-lnmp COMPOSE_PROJECT_NAME="" _compose_project_name)" "docker-lnmp"
+assert_ok "compose mounts php-confd volume" \
+  grep -q 'php-confd:/usr/local/etc/php/conf.d' "$COMPOSE_FILE"
+assert_ok "compose mysql healthcheck supports MariaDB 11+ healthcheck.sh / mariadb-admin" \
+  grep -q 'mariadb-admin' "$COMPOSE_FILE"
+
+# P2-7: _redis_conf_quote 与 _compose_env_quote 拒绝换行注入
+assert_fail "redis quote rejects newline injection" \
+  bash -c '. "$1"; . "$2"; _redis_conf_quote "$3"' bash "${ROOT}/lib/common.sh" "${ROOT}/lib/init/lnmp.sh" $'bad\nconfig'
+assert_fail "compose env quote rejects newline injection" \
+  bash -c '. "$1"; . "$2"; _compose_env_quote "$3"' bash "${ROOT}/lib/common.sh" "${ROOT}/lib/init/lnmp.sh" $'bad\rpass'
+
+# P1-17: Postgres Debian vs Alpine UID 推断
+assert_eq "Alpine postgres expected UID:GID" \
+  "$(POSTGRES_IMAGE=postgres:16.6-alpine _postgres_expected_uid_gid)" "70:70"
+assert_eq "Debian postgres expected UID:GID" \
+  "$(POSTGRES_IMAGE=postgres:16.6 _postgres_expected_uid_gid)" "999:999"
+
+# ═══════════════════════════════════════════════
+# 4. docker.sh daemon.json 保留已有 registry-mirrors 与非法 URL 拦截测试
+# ═══════════════════════════════════════════════
+DAEMON_JSON="${TMP_ROOT}/daemon.json"
+cat > "$DAEMON_JSON" <<'EOF'
+{
+  "data-root": "/data/docker-root",
+  "registry-mirrors": [
+    "https://existing-mirror.example.com"
+  ]
+}
+EOF
+
+# 未传 --docker-mirrors（DOCKER_MIRRORS_STR 为空且未显式清空）时必须保留已有 registry-mirrors 与 data-root
+DOCKER_MIRRORS_STR=""
+DOCKER_MIRRORS_CLEAR=0
+DOCKER_MIRRORS_EXPLICIT=0
+assert_ok "merge daemon.json preserves existing mirrors when unset" \
+  _merge_docker_daemon_json "$DAEMON_JSON"
+assert_ok "existing mirror preserved in daemon.json" \
+  grep -q 'https://existing-mirror.example.com' "$DAEMON_JSON"
+assert_ok "existing data-root preserved in daemon.json" \
+  grep -q '/data/docker-root' "$DAEMON_JSON"
+
+# 非法 mirror（如 "-" 或无协议头）必须被拦截且不破坏现有 daemon.json
+DOCKER_MIRRORS_STR="https://ok.example.com, -"
+assert_fail "reject '-' in DOCKER_MIRRORS_STR" \
+  _merge_docker_daemon_json "$DAEMON_JSON"
+DOCKER_MIRRORS_STR="not-a-valid-url"
+assert_fail "reject schemeless mirror URL" \
+  _merge_docker_daemon_json "$DAEMON_JSON"
+assert_ok "existing mirror intact after rejected merge" \
+  grep -q 'https://existing-mirror.example.com' "$DAEMON_JSON"
+
+# 显式传入合法镜像源时正确覆盖更新
+DOCKER_MIRRORS_STR="https://mirror1.example.com/, https://mirror2.example.com"
+assert_ok "merge daemon.json updates explicit valid mirrors" \
+  _merge_docker_daemon_json "$DAEMON_JSON"
+assert_ok "new mirror1 written" \
+  grep -q 'https://mirror1.example.com' "$DAEMON_JSON"
+assert_fail "old mirror replaced when explicit mirrors set" \
+  grep -q 'https://existing-mirror.example.com' "$DAEMON_JSON"
+
+# 显式传入 "-" 时清空 registry-mirrors 并保留 data-root
+DOCKER_MIRRORS_STR="-"
+assert_ok "explicit '-' clears registry-mirrors" \
+  _merge_docker_daemon_json "$DAEMON_JSON"
+assert_fail "registry-mirrors removed on explicit clear" \
+  grep -q 'registry-mirrors' "$DAEMON_JSON"
+assert_ok "data-root still preserved after clearing mirrors" \
+  grep -q '/data/docker-root' "$DAEMON_JSON"
+
+# P1-3: Docker Compose v2 版本号识别（拒绝 v1）
+assert_ok "accept Docker Compose v2.29.2" \
+  _compose_version_is_v2_output "Docker Compose version v2.29.2"
+assert_ok "accept standalone Compose 2.24.5" \
+  _compose_version_is_v2_output "Docker Compose version 2.24.5"
+assert_fail "reject legacy docker-compose 1.29.2" \
+  _compose_version_is_v2_output "docker-compose version 1.29.2, build 5becea4c"
+
+# ═══════════════════════════════════════════════
+# 5. node.sh 单行 index.json 解析与 pm2.sh 单元路径净化测试
+# ═══════════════════════════════════════════════
+IDX_MINIFIED="${TMP_ROOT}/index.min.json"
+printf '%s' '[{"version":"v24.1.0","lts":false},{"version":"v22.16.0","lts":"Jod"},{"version":"v22.15.0","lts":"Jod"},{"version":"v20.19.2","lts":"Iron"}]' > "$IDX_MINIFIED"
+assert_eq "parse Node 22 from single-line minified index.json" \
+  "$(_node_parse_index_version "22" "$IDX_MINIFIED")" "v22.16.0"
+assert_eq "parse Node 20 from single-line minified index.json" \
+  "$(_node_parse_index_version "20" "$IDX_MINIFIED")" "v20.19.2"
+assert_eq "parse Node 22.15 minor from single-line minified index.json" \
+  "$(_node_parse_index_version "22.15" "$IDX_MINIFIED")" "v22.15.0"
+
+PM2_UNIT_TMP="${TMP_ROOT}/pm2-devops.service"
+cat > "$PM2_UNIT_TMP" <<'EOF'
+[Service]
+Environment=PATH=/run/user/0/fnm_multishells/1234_999/bin:/home/devops/.local/state/fnm_multishells/5678_111/bin:/home/devops/.local/share/fnm/node-versions/v22.16.0/installation/bin:/usr/bin:/bin
+ExecStart=/home/devops/.local/share/fnm/node-versions/v22.16.0/installation/lib/node_modules/pm2/bin/pm2 resurrect
+EOF
+_pm2_sanitize_unit_file "$PM2_UNIT_TMP" "/home/devops"
+assert_fail "pm2 unit no longer references fnm_multishells" \
+  grep -q 'fnm_multishells' "$PM2_UNIT_TMP"
+assert_fail "pm2 unit no longer pins node-versions/vX.Y.Z" \
+  grep -q 'node-versions/v22.16.0' "$PM2_UNIT_TMP"
+assert_ok "pm2 unit uses stable aliases/default path" \
+  grep -q '/home/devops/.local/share/fnm/aliases/default/lib/node_modules/pm2/bin/pm2' "$PM2_UNIT_TMP"
+
+# ═══════════════════════════════════════════════
+# 6. lnmp.sh 目录组写权限（2775/2770）、非空 Postgres 保护与 acme-renew.sh 自包含测试
+# ═══════════════════════════════════════════════
+PERM_DATA="${TMP_ROOT}/perm-case"
+mkdir -p "${PERM_DATA}/postgres" "${PERM_DATA}/caddy/sites" "${PERM_DATA}/nginx/conf.d"
+printf '16\n' > "${PERM_DATA}/postgres/PG_VERSION"
+chmod 0640 "${PERM_DATA}/postgres/PG_VERSION"
+printf '# site\n' > "${PERM_DATA}/caddy/sites/demo.example.com.caddy"
+printf 'spring\n' > "${PERM_DATA}/nginx/conf.d/demo.example.com.site-type"
+printf 'SECRET=1\n' > "${PERM_DATA}/nginx/conf.d/demo.example.com.spring-env"
+
+DATA_DIR="$PERM_DATA" DEVOPS_USER="$(id -un)" LNMP_SERVICES="php,postgres" _lnmp_restore_special_perms
+assert_eq "non-empty PG_VERSION mode untouched by _lnmp_restore_special_perms" \
+  "$(file_mode "${PERM_DATA}/postgres/PG_VERSION")" "640"
+assert_mode_any "caddy/sites is 2775/775 for devops group write" \
+  "$(file_mode "${PERM_DATA}/caddy/sites")" "2775" "775"
+assert_mode_any "nginx/conf.d is 2775/775 for devops group write" \
+  "$(file_mode "${PERM_DATA}/nginx/conf.d")" "2775" "775"
+assert_mode_any "logs dir is 2770/770 for devops group write" \
+  "$(file_mode "${PERM_DATA}/logs")" "2770" "770"
+assert_mode_any "webhook/logs dir is 2770/770 for devops group write" \
+  "$(file_mode "${PERM_DATA}/webhook/logs")" "2770" "770"
+assert_eq "spring-env is 640 (readable by devops group, not world)" \
+  "$(file_mode "${PERM_DATA}/nginx/conf.d/demo.example.com.spring-env")" "640"
+
+assert_ok "lnmp.sh schedules daily 15 3 * * * acme cron" \
+  grep -q '15 3 \* \* \* /usr/local/bin/acme-renew.sh' "${ROOT}/lib/init/lnmp.sh"
+assert_fail "acme-renew.sh template no longer depends on external lib/common.sh" \
+  grep -q 'common_q' "${ROOT}/lib/init/lnmp.sh"
+
+if [[ "$fail" -ne 0 ]]; then
+  exit 1
+fi
+echo "init-runtimes ok"
