@@ -14,6 +14,9 @@ COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
 # shellcheck disable=SC2034
 CYBERSEC_MARKER="/etc/cybersecurity-init.done"
 YES="${YES:-0}"
+INIT_JSON="${INIT_JSON:-0}"
+INIT_FIX="${INIT_FIX:-0}"
+INIT_REMOVE="${INIT_REMOVE:-0}"
 
 # 出厂默认（/etc/lnmp-env.conf 与 CLI 会覆盖；NPM_REGISTRY 空 = 官方）
 FNM_NODE_DIST_MIRROR_DEFAULT="https://npmmirror.com/mirrors/node"
@@ -39,30 +42,45 @@ _init_is_help_invocation() {
   return 1
 }
 
-if ! _init_is_help_invocation "$@" && [[ "$(id -u)" -ne 0 ]]; then
+_init_is_json_invocation() {
+  local a
+  for a in "$@"; do
+    [[ "$a" = "--json" ]] && return 0
+  done
+  return 1
+}
+
+_init_allows_nonroot_boot() {
+  _init_is_help_invocation "$@" && return 0
+  local a sub="" want_fix=0
+  for a in "$@"; do
+    case "$a" in
+      --fix) want_fix=1 ;;
+      -*) ;;
+      *)
+        if [[ -z "$sub" ]]; then
+          sub="$a"
+        fi
+        ;;
+    esac
+  done
+  case "$sub" in
+    status) return 0 ;;
+    doctor)
+      if [[ "$want_fix" -eq 0 || -n "${LNMP_DOCTOR_ROOT:-}" ]]; then
+        return 0
+      fi
+      ;;
+    link)
+      [[ -n "${LNMP_BIN_DIR:-}" ]] && return 0
+      ;;
+  esac
+  return 1
+}
+
+if ! _init_allows_nonroot_boot "$@" && [[ "$(id -u)" -ne 0 ]]; then
   echo "✗ 请使用 root 执行" >&2
   exit 1
-fi
-
-if ! _init_is_help_invocation "$@"; then
-  mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
-  LOG_FILE="${DATA_DIR}/logs/init.log"
-  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
-  # 仅在无参交互模式且 /dev/tty 真实可打开时分流到 /dev/tty；
-  # 无控制终端下 [[ -w /dev/tty ]] 会误判为真并触发 ENXIO + SIGPIPE(141)
-  if [[ $# -eq 0 ]] && [[ -e /dev/tty ]] && { : >/dev/tty; } 2>/dev/null; then
-    if command -v stdbuf &>/dev/null; then
-      exec > >(stdbuf -oL tee -a "$LOG_FILE" >/dev/tty) 2>&1
-    else
-      exec > >(tee -a "$LOG_FILE" >/dev/tty) 2>&1
-    fi
-  else
-    if command -v stdbuf &>/dev/null; then
-      exec > >(stdbuf -oL tee -a "$LOG_FILE") 2>&1
-    else
-      exec > >(tee -a "$LOG_FILE") 2>&1
-    fi
-  fi
 fi
 
 _redact_boot_args() {
@@ -89,8 +107,35 @@ _redact_boot_args() {
 }
 
 if ! _init_is_help_invocation "$@"; then
-  echo "===== $(date '+%Y-%m-%d %H:%M:%S') START $0 $(_redact_boot_args "$@") pid=$$ ====="
-  chmod 600 "$LOG_FILE" 2>/dev/null || true
+  mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
+  LOG_FILE="${DATA_DIR}/logs/init.log"
+  chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
+  if _init_is_json_invocation "$@"; then
+    # --json 模式严禁向 stdout 混入启动横幅或将 stderr 重定向进 stdout，仅静默记入日志文件
+    if { : >> "$LOG_FILE"; } 2>/dev/null; then
+      printf '===== %s START %s %s pid=%s =====\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$0" "$(_redact_boot_args "$@")" "$$" >> "$LOG_FILE" 2>/dev/null || true
+      chmod 600 "$LOG_FILE" 2>/dev/null || true
+    fi
+  elif { : >> "$LOG_FILE"; } 2>/dev/null; then
+    # 仅在无参交互模式且 /dev/tty 真实可打开时分流到 /dev/tty；
+    # 无控制终端下 [[ -w /dev/tty ]] 会误判为真并触发 ENXIO + SIGPIPE(141)
+    if [[ $# -eq 0 ]] && [[ -e /dev/tty ]] && { : >/dev/tty; } 2>/dev/null; then
+      if command -v stdbuf &>/dev/null; then
+        exec > >(stdbuf -oL tee -a "$LOG_FILE" >/dev/tty) 2>&1
+      else
+        exec > >(tee -a "$LOG_FILE" >/dev/tty) 2>&1
+      fi
+    else
+      if command -v stdbuf &>/dev/null; then
+        exec > >(stdbuf -oL tee -a "$LOG_FILE") 2>&1
+      else
+        exec > >(tee -a "$LOG_FILE") 2>&1
+      fi
+    fi
+    echo "===== $(date '+%Y-%m-%d %H:%M:%S') START $0 $(_redact_boot_args "$@") pid=$$ ====="
+    chmod 600 "$LOG_FILE" 2>/dev/null || true
+  fi
 fi
 
 _resolve_script_dir() {
@@ -130,6 +175,7 @@ _source_lib lib/init/lnmp.sh
 _source_lib lib/init/node.sh
 _source_lib lib/init/pm2.sh
 _source_lib lib/init/java.sh
+_source_lib lib/init/doctor.sh
 _source_lib lib/init/status.sh
 _source_lib lib/init/interactive.sh
 _source_lib lib/init/saferm.sh
@@ -142,13 +188,15 @@ usage() {
 用法: $0 [命令] [选项]
 
 命令:
-  (无参数)              交互模式
-  status                查看当前状态
-  install <组件>        安装指定组件
-  uninstall <组件>      卸载指定组件
-  update lnmp [组件]    拉取镜像并重建容器；省略组件则全部；组件: caddy|php|mysql|postgres|redis|acme|phpmyadmin
-  update java           重新拉取/更新 Java 运行与构建镜像
-  account [子命令]      账户/组/AllowUsers（见 account help）
+  (无参数)                  交互模式
+  status [--json]           查看当前状态（--json 输出纯净 JSON）
+  doctor [--fix] [--json]   巡检基础设施与配置漂移（--fix 自动修复安全可修项）
+  link [--remove]           注册（或 --remove 移除）全局命令软链（lnmp-init / deploy-site）
+  install <组件>            安装指定组件
+  uninstall <组件>          卸载指定组件
+  update lnmp [组件]        拉取镜像并重建容器；省略组件则全部；组件: caddy|php|mysql|postgres|redis|acme|phpmyadmin
+  update java               重新拉取/更新 Java 运行与构建镜像
+  account [子命令]          账户/组/AllowUsers（见 account help）
 
 组件:
   bbr         TCP BBR 加速
@@ -174,8 +222,11 @@ usage() {
   devops      Devops 部署用户
   saferm      安全删除脚本（/var/trash，安装到 /usr/local/bin/saferm）
 
-安装选项（均支持 --flag=VALUE 与 --flag VALUE 两种写法）:
+通用与安装选项（均支持 --flag=VALUE 与 --flag VALUE 两种写法）:
   --yes, -y               非交互确认（跳过可缺省口令与二次确认）
+  --json                  输出机器可读纯净 JSON（适用于 status / doctor）
+  --fix                   自动修复 doctor 检出的权限、包装器与配置漂移
+  --remove                配合 link 子命令移除已注册的全局软链
   --gh-proxy=URL          GitHub 代理（空或 - = 官方直连）
   --docker-mirrors=URL,.. Docker 镜像源（逗号分隔；空或 - = 清空）
   --alpine-mirror=HOST    PHP 系统源主机名（Debian/Alpine，如 mirrors.cloud.aliyuncs.com）
@@ -211,6 +262,11 @@ usage() {
 示例:
   $0                                    # 交互模式
   $0 status                             # 查看状态
+  $0 status --json                      # 输出纯净 JSON 状态
+  $0 doctor                             # 巡检基础设施与配置漂移
+  $0 doctor --fix                       # 巡检并自动自愈修复
+  $0 link                               # 注册 lnmp-init / deploy-site 全局软链
+  $0 link --remove                      # 移除全局软链
   $0 install docker --docker-mirrors=https://docker.m.daocloud.io
   $0 install node --node-version=22
   $0 install node --node-mirror=- --npm-registry=-
@@ -234,6 +290,7 @@ EOF
 }
 
 _init_ensure_logs_dir_perms() {
+  [[ "$(id -u)" -eq 0 ]] || return 0
   local d="${DATA_DIR}/logs" u="${DEVOPS_USER:-devops}" grp
   mkdir -p "$d" 2>/dev/null || true
   if id "$u" &>/dev/null; then
@@ -250,6 +307,18 @@ _init_assert_no_newline() {
   if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
     die "无效 ${flag}（不允许包含换行符）"
   fi
+}
+
+_init_set_validated_image() {
+  local var_name="$1" flag_name="$2" val="$3"
+  _validate_image_ref "$val" || die "无效 ${flag_name}"
+  printf -v "$var_name" '%s' "$val"
+}
+
+_init_set_secret_var() {
+  local var_name="$1" flag_name="$2" val="$3"
+  _init_assert_no_newline "$flag_name" "$val"
+  printf -v "$var_name" '%s' "$val"
 }
 
 _init_apply_kv_flag() {
@@ -298,22 +367,16 @@ _init_apply_kv_flag() {
         _validate_https_url "$FNM_NODE_DIST_MIRROR" || die "无效 --node-mirror"
       fi
       ;;
-    --java-image)
-      JAVA_IMAGE="$val"
-      _validate_image_ref "$JAVA_IMAGE" || die "无效 --java-image"
-      ;;
-    --java-jdk-image)
-      JAVA_JDK_IMAGE="$val"
-      _validate_image_ref "$JAVA_JDK_IMAGE" || die "无效 --java-jdk-image"
-      ;;
-    --maven-image)
-      MAVEN_IMAGE="$val"
-      _validate_image_ref "$MAVEN_IMAGE" || die "无效 --maven-image"
-      ;;
-    --gradle-image)
-      GRADLE_IMAGE="$val"
-      _validate_image_ref "$GRADLE_IMAGE" || die "无效 --gradle-image"
-      ;;
+    --java-image)       _init_set_validated_image JAVA_IMAGE "$key" "$val" ;;
+    --java-jdk-image)   _init_set_validated_image JAVA_JDK_IMAGE "$key" "$val" ;;
+    --maven-image)      _init_set_validated_image MAVEN_IMAGE "$key" "$val" ;;
+    --gradle-image)     _init_set_validated_image GRADLE_IMAGE "$key" "$val" ;;
+    --caddy-image|--nginx-image) _init_set_validated_image CADDY_IMAGE "$key" "$val" ;;
+    --mysql-image)      _init_set_validated_image MYSQL_IMAGE "$key" "$val" ;;
+    --postgres-image)   _init_set_validated_image POSTGRES_IMAGE "$key" "$val" ;;
+    --redis-image)      _init_set_validated_image REDIS_IMAGE "$key" "$val" ;;
+    --acme-image)       _init_set_validated_image ACME_IMAGE "$key" "$val" ;;
+    --phpmyadmin-image) _init_set_validated_image PHPMYADMIN_IMAGE "$key" "$val" ;;
     --npm-registry)
       if [[ -z "$val" || "$val" = "-" ]]; then
         # shellcheck disable=SC2034
@@ -329,34 +392,6 @@ _init_apply_kv_flag() {
       PHP_EXTENSIONS="$val"
       [[ "$PHP_EXTENSIONS" =~ ^[A-Za-z0-9_,]+$ ]] || die "无效 --php-ext"
       ;;
-    --caddy-image)
-      CADDY_IMAGE="$val"
-      _validate_image_ref "$CADDY_IMAGE" || die "无效 --caddy-image"
-      ;;
-    --nginx-image)
-      CADDY_IMAGE="$val"
-      _validate_image_ref "$CADDY_IMAGE" || die "无效 --nginx-image"
-      ;;
-    --mysql-image)
-      MYSQL_IMAGE="$val"
-      _validate_image_ref "$MYSQL_IMAGE" || die "无效 --mysql-image"
-      ;;
-    --postgres-image)
-      POSTGRES_IMAGE="$val"
-      _validate_image_ref "$POSTGRES_IMAGE" || die "无效 --postgres-image"
-      ;;
-    --redis-image)
-      REDIS_IMAGE="$val"
-      _validate_image_ref "$REDIS_IMAGE" || die "无效 --redis-image"
-      ;;
-    --acme-image)
-      ACME_IMAGE="$val"
-      _validate_image_ref "$ACME_IMAGE" || die "无效 --acme-image"
-      ;;
-    --phpmyadmin-image)
-      PHPMYADMIN_IMAGE="$val"
-      _validate_image_ref "$PHPMYADMIN_IMAGE" || die "无效 --phpmyadmin-image"
-      ;;
     --phpmyadmin-bind)
       PHPMYADMIN_BIND="$val"
       _validate_ipv4_addr "$PHPMYADMIN_BIND" || die "无效 --phpmyadmin-bind"
@@ -365,28 +400,11 @@ _init_apply_kv_flag() {
       PHPMYADMIN_PORT="$val"
       _validate_port "$PHPMYADMIN_PORT" || die "无效 --phpmyadmin-port"
       ;;
-    --mysql-pwd)
-      _init_assert_no_newline "$key" "$val"
-      MYSQL_ROOT_PWD="$val"
-      ;;
-    --postgres-pwd)
-      _init_assert_no_newline "$key" "$val"
-      POSTGRES_PWD="$val"
-      ;;
-    --redis-pwd|--redis-password)
-      _init_assert_no_newline "$key" "$val"
-      REDIS_PASSWORD="$val"
-      ;;
-    --devops-pwd)
-      _init_assert_no_newline "$key" "$val"
-      # shellcheck disable=SC2034
-      DEVOPS_PWD="$val"
-      ;;
-    --wheel-pwd)
-      _init_assert_no_newline "$key" "$val"
-      # shellcheck disable=SC2034
-      WHEEL_PWD="$val"
-      ;;
+    --mysql-pwd)                  _init_set_secret_var MYSQL_ROOT_PWD "$key" "$val" ;;
+    --postgres-pwd)               _init_set_secret_var POSTGRES_PWD "$key" "$val" ;;
+    --redis-pwd|--redis-password) _init_set_secret_var REDIS_PASSWORD "$key" "$val" ;;
+    --devops-pwd)                 _init_set_secret_var DEVOPS_PWD "$key" "$val" ;;
+    --wheel-pwd)                  _init_set_secret_var WHEEL_PWD "$key" "$val" ;;
     --acme-email)
       ACME_EMAIL="$val"
       [[ "$ACME_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "无效 --acme-email"
@@ -441,6 +459,18 @@ _init_is_secret_flag() {
   esac
 }
 
+_init_need_flag_value() {
+  local flag="$1" argc="$2" next_val="${3:-}"
+  if declare -F _require_opt_val >/dev/null 2>&1; then
+    _require_opt_val "$flag" "$argc" "$next_val"
+  elif (( argc < 2 )) || [[ -z "$next_val" ]]; then
+    die "${flag} 需要参数"
+  fi
+  if ! _init_is_secret_flag "$flag" && [[ "$next_val" == --* ]]; then
+    die "${flag} 需要参数"
+  fi
+}
+
 _init_parse_cli_args() {
   INIT_POS_ARGS=()
   local arg key val
@@ -456,6 +486,25 @@ _init_parse_cli_args() {
         YES=1
         shift
         ;;
+      --json)
+        # shellcheck disable=SC2034
+        INIT_JSON=1
+        # shellcheck disable=SC2034
+        DOCTOR_JSON=1
+        shift
+        ;;
+      --fix)
+        # shellcheck disable=SC2034
+        INIT_FIX=1
+        # shellcheck disable=SC2034
+        DOCTOR_FIX=1
+        shift
+        ;;
+      --remove)
+        # shellcheck disable=SC2034
+        INIT_REMOVE=1
+        shift
+        ;;
       --*=*)
         key="${arg%%=*}"
         val="${arg#*=}"
@@ -464,10 +513,7 @@ _init_parse_cli_args() {
         ;;
       --*)
         if _init_flag_takes_value "$arg"; then
-          [[ $# -ge 2 ]] || die "选项 ${arg} 缺少参数值"
-          if ! _init_is_secret_flag "$arg" && [[ "$2" == --* ]]; then
-            die "选项 ${arg} 缺少参数值"
-          fi
+          _init_need_flag_value "$arg" "$#" "${2:-}"
           _init_apply_kv_flag "$arg" "$2"
           shift 2
         else
@@ -489,19 +535,20 @@ _init_parse_cli_args() {
 #  主函数
 # ═══════════════════════════════════════════════
 main() {
-  local cmd="${1:-}"
-  if [[ "$cmd" = "-h" || "$cmd" = "--help" || "$cmd" = "help" ]]; then usage; exit 0; fi
+  if [[ "${1:-}" = "-h" || "${1:-}" = "--help" || "${1:-}" = "help" ]]; then usage; exit 0; fi
 
-  if [[ "$cmd" = "account" && ( "${2:-}" = "help" || "${2:-}" = "-h" || "${2:-}" = "--help" ) ]]; then
+  if [[ "${1:-}" = "account" && ( "${2:-}" = "help" || "${2:-}" = "-h" || "${2:-}" = "--help" ) ]]; then
     shift
     cmd_account_cli "$@"
     exit 0
   fi
 
   INIT_WANT_HELP=0
-  if [[ -n "$cmd" ]]; then
-    shift
+  local cmd=""
+  local -a orig_args=("$@")
+  if [[ $# -gt 0 ]]; then
     _init_parse_cli_args "$@"
+    cmd="${INIT_POS_ARGS[0]:-}"
     if [[ "$INIT_WANT_HELP" -eq 1 ]]; then
       if [[ "$cmd" = "account" ]]; then
         cmd_account_cli help
@@ -512,7 +559,9 @@ main() {
     fi
   fi
 
-  if [[ "$(id -u)" -ne 0 ]]; then die "请使用 root 执行"; fi
+  if ( ! declare -F _init_allows_nonroot_boot >/dev/null 2>&1 || ! _init_allows_nonroot_boot ${orig_args[@]+"${orig_args[@]}"} ) && [[ "$(id -u)" -ne 0 ]]; then
+    die "请使用 root 执行"
+  fi
 
   conf_load
   export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD 2>/dev/null || true
@@ -521,21 +570,38 @@ main() {
   COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
   _init_ensure_logs_dir_perms
   LOG_FILE="${DATA_DIR}/logs/init.log"
-  _fix_alinux4_docker_repo
+  [[ "$(id -u)" -eq 0 ]] && _fix_alinux4_docker_repo
 
   if [[ -z "$cmd" ]]; then
     interactive_setup
     exit 0
   fi
 
-  # 重放 CLI 参数以覆盖 conf_load 加载的落盘旧值
-  _init_parse_cli_args "$@"
+  # 重放 CLI 参数以覆盖 conf_load 加载的落盘旧值，并剥离首项子命令保留子位置参数
+  _init_parse_cli_args ${orig_args[@]+"${orig_args[@]}"}
+  INIT_POS_ARGS=("${INIT_POS_ARGS[@]:1}")
 
   [[ -z "${ALPINE_MIRROR:-}" || "$ALPINE_MIRROR" =~ ^[A-Za-z0-9.-]+$ ]] || die "无效 ALPINE_MIRROR"
 
   case "$cmd" in
     status)
       show_status
+      ;;
+    doctor)
+      # shellcheck disable=SC2034
+      DOCTOR_JSON="${INIT_JSON:-0}"
+      # shellcheck disable=SC2034
+      DOCTOR_FIX="${INIT_FIX:-0}"
+      run_init_doctor
+      ;;
+    link)
+      local link_mode="install"
+      if [[ "${INIT_REMOVE:-0}" = "1" || "${INIT_POS_ARGS[0]:-}" = "remove" ]]; then
+        link_mode="remove"
+      elif [[ -n "${INIT_POS_ARGS[0]:-}" && "${INIT_POS_ARGS[0]}" != "install" ]]; then
+        die "未知 link 参数: ${INIT_POS_ARGS[0]}（用法: $0 link [--remove]）"
+      fi
+      lnmp_install_cli_links "${SCRIPT_DIR}" "$link_mode" || die "全局命令软链操作失败 (${link_mode})"
       ;;
     install)
       local target="${INIT_POS_ARGS[0]:-}"

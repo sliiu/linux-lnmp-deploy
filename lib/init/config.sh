@@ -71,29 +71,31 @@ conf_load() {
   _normalize_lnmp_web_services
 }
 
-_lnmp_service_remove() {
-  local target="$1" out="" item
+_csv_list_remove() {
+  local csv="${1:-}" target="${2:-}" out="" item
   local -a _items=()
-  IFS=',' read -ra _items <<< "${LNMP_SERVICES:-}"
+  IFS=',' read -ra _items <<< "$csv"
   for item in ${_items[@]+"${_items[@]}"}; do
     item="${item//[[:space:]]/}"
     [[ -z "$item" || "$item" = "$target" ]] && continue
     case ",${out}," in *,"${item}",*) continue ;; esac
     out+="${out:+,}${item}"
   done
-  LNMP_SERVICES="$out"
+  printf '%s' "$out"
+}
+
+_lnmp_service_remove() {
+  LNMP_SERVICES="$(_csv_list_remove "${LNMP_SERVICES:-}" "${1:-}")"
 }
 
 _append_service() {
-  local svc="${1:-}"
+  local svc="${1:-}" cur=""
   [[ -n "$svc" ]] || return 0
   [[ "$svc" = "nginx" ]] && svc="caddy"
   if [[ "$svc" = "php" ]]; then
     _lnmp_service_remove "caddy"
   fi
   _lnmp_service_remove "nginx"
-  local cur=""
-  _lnmp_service_remove ""
   cur="${LNMP_SERVICES:-}"
   case ",${cur}," in
     *,"${svc}",*) ;;

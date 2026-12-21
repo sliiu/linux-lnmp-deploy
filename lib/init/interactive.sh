@@ -595,6 +595,34 @@ _interactive_pm2_gateway_install() {
   info "下一步: deploy-site.sh add --type=pm2 --domain=api.example.com ..."
 }
 
+_interactive_doctor() {
+  DOCTOR_FIX=0 DOCTOR_JSON=0 run_init_doctor || true
+  if (( DOCTOR_WARN_COUNT + DOCTOR_FAIL_COUNT > 0 )); then
+    echo ""
+    if confirm "检测到待修复/告警项，是否立即执行安全自愈 (doctor --fix)？" "y"; then
+      DOCTOR_FIX=1 DOCTOR_JSON=0 run_init_doctor || true
+    fi
+  fi
+}
+
+_interactive_cli_links() {
+  local idx bin_dir="${LNMP_BIN_DIR:-/usr/local/bin}"
+  menu_select "全局命令软链 (${bin_dir})" \
+    "注册/更新全局软链 (lnmp-init / deploy-site.sh / deploy-site)" \
+    "移除全局命令软链 (--remove)" \
+    "返回主菜单"
+  idx=$MENU_SELECT_RESULT
+  case "$idx" in
+    0)
+      lnmp_install_cli_links "${SCRIPT_DIR}" install || warn "注册全局命令软链失败"
+      ;;
+    1)
+      lnmp_install_cli_links "${SCRIPT_DIR}" remove || warn "移除全局命令软链失败"
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 # ═══════════════════════════════════════════════
 #  交互模式
 # ═══════════════════════════════════════════════
@@ -609,26 +637,30 @@ interactive_setup() {
     local _i
     menu_select "请选择操作" \
       "查看状态" \
+      "巡检与自愈 (Doctor)" \
       "PM2 网关栈（Docker + caddy + PM2；库/缓存可选）" \
       "全新安装（完整向导）" \
       "一键重装 LNMP（沿用上次配置，跳过所有问询）" \
       "更新配置（含 PHP 多版本、镜像源、SSH 等）" \
       "安装单个组件" \
       "账户管理（用户/组/密码/SSH 公钥/AllowUsers）" \
+      "注册全局命令软链" \
       "卸载单个组件" \
       "退出"
     _i=$MENU_SELECT_RESULT
     echo ""
     case "$_i" in
       0) show_status ;;
-      1) _interactive_pm2_gateway_install ;;
-      2) _interactive_full_install ;;
-      3) _interactive_oneclick_reinstall ;;
-      4) _interactive_config ;;
-      5) _interactive_install_one ;;
-      6) _interactive_account_mgmt ;;
-      7) _interactive_uninstall_one ;;
-      8) echo ""; ok "退出"; exit 0 ;;
+      1) _interactive_doctor ;;
+      2) _interactive_pm2_gateway_install ;;
+      3) _interactive_full_install ;;
+      4) _interactive_oneclick_reinstall ;;
+      5) _interactive_config ;;
+      6) _interactive_install_one ;;
+      7) _interactive_account_mgmt ;;
+      8) _interactive_cli_links ;;
+      9) _interactive_uninstall_one ;;
+      10) echo ""; ok "退出"; exit 0 ;;
     esac
     echo ""
     _ui_wait_enter
