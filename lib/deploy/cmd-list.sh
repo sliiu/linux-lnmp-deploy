@@ -83,6 +83,48 @@ _status_tls_mode() {
   fi
 }
 
+_site_local_cert_file() {
+  local dom="$1"
+  if [[ -f "${SSL_DIR}/${dom}/fullchain.pem" ]]; then
+    printf '%s' "${SSL_DIR}/${dom}/fullchain.pem"
+    return 0
+  fi
+  if [[ -f "${SSL_DIR}/${dom}/fullchain.cer" ]]; then
+    printf '%s' "${SSL_DIR}/${dom}/fullchain.cer"
+    return 0
+  fi
+  return 1
+}
+
+_cert_notafter_to_epoch() {
+  local notafter="${1:-}" ep=""
+  [[ -n "$notafter" ]] || { printf '0'; return 0; }
+  ep="$(date -d "$notafter" +%s 2>/dev/null || true)"
+  if [[ -z "$ep" || ! "$ep" =~ ^[0-9]+$ ]]; then
+    ep="$(LC_ALL=C date -j -f "%b %e %T %Y %Z" "$notafter" +%s 2>/dev/null \
+      || LC_ALL=C date -j -f "%b %d %T %Y %Z" "$notafter" +%s 2>/dev/null || true)"
+  fi
+  if [[ -z "$ep" || ! "$ep" =~ ^[0-9]+$ ]] && command -v python3 >/dev/null 2>&1; then
+    ep="$(python3 -c '
+import datetime, email.utils, sys
+s = " ".join(sys.argv[1].split())
+for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y"):
+    try:
+        dt = datetime.datetime.strptime(s.replace(" GMT", ""), "%b %d %H:%M:%S %Y").replace(tzinfo=datetime.timezone.utc)
+        print(int(dt.timestamp()))
+        sys.exit(0)
+    except Exception:
+        pass
+try:
+    dt = email.utils.parsedate_to_datetime(s)
+    print(int(dt.timestamp()))
+except Exception:
+    print(0)
+' "$notafter" 2>/dev/null || echo 0)"
+  fi
+  [[ "$ep" =~ ^[0-9]+$ ]] && printf '%s' "$ep" || printf '0'
+}
+
 _status_presented_pem() {
   local dom="$1" raw pem="" line in_cert=0
   if command -v timeout &>/dev/null; then
@@ -112,9 +154,9 @@ _status_presented_notafter() {
 }
 
 _list_ssl_label() {
-  local name="$1" mode cert pem subj
+  local name="$1" mode cert="" pem subj
   mode="$(_status_tls_mode "$name")"
-  if [[ "$mode" = "auto" ]] && command -v openssl >/dev/null 2>&1; then
+  if [[ "$mode" = "auto" ]] && command -v openssl >/dev/null 2>&1 && container_ok "$(_web_container)"; then
     pem="$(_status_presented_pem "$name" || true)"
     if [[ -n "$pem" ]]; then
       subj="$(printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null || true)"
@@ -124,8 +166,8 @@ _list_ssl_label() {
       fi
     fi
   fi
-  cert="${SSL_DIR}/${name}/fullchain.cer"
-  if [[ -f "$cert" ]]; then
+  cert="$(_site_local_cert_file "$name" || true)"
+  if [[ -n "$cert" && -f "$cert" ]]; then
     subj="$(openssl x509 -in "$cert" -noout -subject 2>/dev/null || true)"
     if [[ "$subj" =~ CN[[:space:]]*=[[:space:]]*[Pp]laceholder ]]; then
       printf '占位'
@@ -137,11 +179,281 @@ _list_ssl_label() {
   printf '无'
 }
 
+_SITE_SSL_MODE="auto"
+_SITE_SSL_STATUS="missing"
+_SITE_SSL_DAYS_JSON="null"
+
+_site_inspect_ssl() {
+  local dom="$1" allow_live="${2:-0}" cert="" pem="" subj="" notafter="" end_ep=0 now_ep=0 diff_sec=0 days=0
+  _SITE_SSL_MODE="$(_status_tls_mode "$dom")"
+  _SITE_SSL_STATUS="missing"
+  _SITE_SSL_DAYS_JSON="null"
+
+  if ! command -v openssl >/dev/null 2>&1; then
+    cert="$(_site_local_cert_file "$dom" || true)"
+    [[ -n "$cert" ]] && _SITE_SSL_STATUS="present" || _SITE_SSL_STATUS="no_openssl"
+    return 0
+  fi
+
+  cert="$(_site_local_cert_file "$dom" || true)"
+  if [[ "$_SITE_SSL_MODE" = "file" || -n "$cert" ]]; then
+    if [[ -n "$cert" && -f "$cert" ]]; then
+      subj="$(openssl x509 -in "$cert" -noout -subject 2>/dev/null || true)"
+      if [[ "$subj" =~ CN[[:space:]]*=[[:space:]]*[Pp]laceholder ]]; then
+        _SITE_SSL_STATUS="placeholder"
+        _SITE_SSL_DAYS_JSON="null"
+        return 0
+      fi
+      notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
+    elif [[ "$_SITE_SSL_MODE" = "file" ]]; then
+      _SITE_SSL_STATUS="missing"
+      return 0
+    fi
+  fi
+
+  if [[ -z "$notafter" && "$_SITE_SSL_MODE" = "auto" ]]; then
+    if [[ "$allow_live" = "1" ]] && container_ok "$(_web_container)"; then
+      pem="$(_status_presented_pem "$dom" || true)"
+      if [[ -n "$pem" ]]; then
+        subj="$(printf '%s\n' "$pem" | openssl x509 -noout -subject 2>/dev/null || true)"
+        if [[ "$subj" =~ CN[[:space:]]*=[[:space:]]*[Pp]laceholder ]]; then
+          _SITE_SSL_STATUS="placeholder"
+          return 0
+        fi
+        notafter="$(printf '%s\n' "$pem" | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
+      else
+        _SITE_SSL_STATUS="auto"
+        return 0
+      fi
+    else
+      _SITE_SSL_STATUS="auto"
+      return 0
+    fi
+  fi
+
+  if [[ -n "$notafter" ]]; then
+    end_ep="$(_cert_notafter_to_epoch "$notafter")"
+    now_ep="$(date +%s)"
+    if [[ "$end_ep" -gt 0 ]]; then
+      diff_sec=$((end_ep - now_ep))
+      if (( diff_sec < 0 )); then
+        days=$(( (diff_sec - 86399) / 86400 ))
+        _SITE_SSL_STATUS="expired"
+        _SITE_SSL_DAYS_JSON="$days"
+      else
+        days=$(( diff_sec / 86400 ))
+        _SITE_SSL_DAYS_JSON="$days"
+        if (( days < 14 )); then
+          _SITE_SSL_STATUS="expiring_soon"
+        else
+          _SITE_SSL_STATUS="valid"
+        fi
+      fi
+    else
+      _SITE_SSL_STATUS="parse_error"
+    fi
+  fi
+}
+
+_SITE_GIT_BRANCH=""
+_SITE_GIT_SHA=""
+
+_site_inspect_git() {
+  local dom="$1" site_dir="${WWW_ROOT}/${1}"
+  _SITE_GIT_BRANCH=""
+  _SITE_GIT_SHA=""
+  if [[ -d "${site_dir}/.git" ]] && command -v git >/dev/null 2>&1; then
+    _SITE_GIT_BRANCH="$(git -c "safe.directory=${site_dir}" -C "$site_dir" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+    _SITE_GIT_SHA="$(git -c "safe.directory=${site_dir}" -C "$site_dir" rev-parse --short=7 HEAD 2>/dev/null || true)"
+  fi
+  if [[ -z "$_SITE_GIT_BRANCH" ]] && declare -F _git_recorded_branch >/dev/null 2>&1; then
+    _SITE_GIT_BRANCH="$(_git_recorded_branch "$site_dir" 2>/dev/null || true)"
+  fi
+}
+
+_SITE_WEBHOOK_ENABLED="false"
+_SITE_WEBHOOK_MODE=""
+
+_site_inspect_webhook() {
+  local dom="$1" wf
+  _SITE_WEBHOOK_ENABLED="false"
+  _SITE_WEBHOOK_MODE=""
+  wf="$(site_webhook_file "$dom")"
+  if [[ -f "$wf" ]] && [[ "$(_webhook_read_kv "$wf" enabled 2>/dev/null || true)" = "1" ]]; then
+    _SITE_WEBHOOK_ENABLED="true"
+    _SITE_WEBHOOK_MODE="$(_webhook_read_kv "$wf" mode 2>/dev/null || true)"
+  fi
+}
+
+_SITE_JSON_HEALTHY=1
+
+_site_build_json_object() {
+  local dom="$1" with_probes="${2:-0}" code_http="${3:-}" code_https="${4:-}" cr_all="${5:-}"
+  local site_dir="${WWW_ROOT}/${dom}" site_type fe_sub="" doc_host dir_exists="false"
+  local maint="false" port_json="null" runtime_st="unknown" php_v="" cron_bool="false"
+  local web_up=0 health="healthy" healthy_bool="true"
+  local -a issues=()
+
+  _SITE_JSON_HEALTHY=1
+  site_type="$(_site_type_for_domain "$dom")"
+  [[ -d "$site_dir" ]] && dir_exists="true"
+  if site_is_in_maintenance "$dom"; then
+    maint="true"
+  fi
+  container_ok "$(_web_container)" && web_up=1
+
+  if [[ ! -f "$(site_caddy_file "$dom")" && ! -f "${NGINX_CONF}/${dom}.conf" ]]; then
+    issues+=("missing_caddy_config")
+  fi
+
+  case "$site_type" in
+    laravel)
+      php_v="$(_php_ver_resolved_for_site "$dom")"
+      local php_c; php_c="$(_php_container_for_site "$dom")"
+      if [[ ! -d "$site_dir" || ! -f "${site_dir}/public/index.php" ]]; then
+        runtime_st="missing_code"
+        issues+=("missing_public_index_php")
+      elif container_ok "$php_c"; then
+        runtime_st="running"
+      elif [[ "$web_up" -eq 1 ]]; then
+        runtime_st="stopped"
+        issues+=("php_container_not_running:${php_c}")
+      else
+        runtime_st="ready"
+      fi
+      ;;
+    pm2)
+      local pport="" papp="" pst=""
+      pport="$(pm2_port_for_site "$dom" 2>/dev/null || true)"
+      [[ "$pport" =~ ^[0-9]+$ ]] && port_json="$pport"
+      papp="$(pm2_app_name "$dom")"
+      if _pm2_devops_bash_c "command -v pm2 >/dev/null 2>&1" 2>/dev/null; then
+        if _pm2_devops_bash_c "pm2 describe $(_shell_quote "$papp") &>/dev/null" 2>/dev/null; then
+          pst="$(_pm2_get_app_status "$papp" 2>/dev/null || true)"
+          runtime_st="${pst:-unknown}"
+          [[ "$runtime_st" = "online" ]] || issues+=("pm2_not_online:${runtime_st}")
+        else
+          runtime_st="stopped"
+          if [[ "$with_probes" = "1" ]]; then
+            issues+=("pm2_process_missing:${papp}")
+          fi
+        fi
+      else
+        [[ -f "${site_dir}/package.json" || -d "$site_dir" ]] && runtime_st="configured" || runtime_st="missing_code"
+      fi
+      ;;
+    spring)
+      local sport="" sstate=""
+      sport="$(spring_listen_port "$dom")"
+      [[ "$sport" =~ ^[0-9]+$ ]] && port_json="$sport"
+      sstate="$(spring_container_state "$dom")"
+      runtime_st="$sstate"
+      if [[ "$sstate" != "running" && "$web_up" -eq 1 ]]; then
+        issues+=("spring_container_not_running:${sstate}")
+      fi
+      ;;
+    frontend)
+      fe_sub="$(effective_frontend_subdir "$dom")"
+      doc_host="${site_dir}${fe_sub:+/}${fe_sub}"
+      if [[ -f "${doc_host}/index.html" ]]; then
+        runtime_st="ready"
+      elif frontend_release_webhook_site "$dom" 2>/dev/null; then
+        runtime_st="awaiting_release"
+      else
+        runtime_st="missing_index"
+        issues+=("missing_index_html")
+      fi
+      ;;
+    proxy)
+      runtime_st="proxy"
+      ;;
+    webhook)
+      runtime_st="webhook"
+      ;;
+  esac
+
+  _site_inspect_ssl "$dom" "$with_probes"
+  if [[ "$_SITE_SSL_STATUS" = "expired" ]]; then
+    issues+=("ssl_expired")
+  elif [[ "$_SITE_SSL_MODE" = "file" && "$_SITE_SSL_STATUS" = "missing" ]]; then
+    issues+=("ssl_cert_missing")
+  fi
+
+  _site_inspect_git "$dom"
+  _site_inspect_webhook "$dom"
+
+  if _cron_text_has_site "$cr_all" "$dom" "${WWW_ROOT}/${dom}/storage/logs/cron.log" "${CONTAINER_WWW}/${dom}/artisan"; then
+    cron_bool="true"
+  fi
+
+  if [[ "$with_probes" = "1" ]]; then
+    if [[ "$web_up" -eq 1 ]]; then
+      if [[ -z "$code_http" || -z "$code_https" ]]; then
+        local probe_path
+        probe_path="$(_status_probe_path_for_site "$dom" "$site_type")"
+        code_http="$(_status_http_code "$dom" 0 "$site_type" "$probe_path")"
+        code_https="$(_status_http_code "$dom" 1 "$site_type" "$probe_path")"
+      fi
+      if [[ "$maint" = "true" && "$code_https" = "503" ]]; then
+        :
+      elif [[ ! "$code_https" =~ ^(200|301|302|304)$ ]]; then
+        issues+=("https_status:${code_https}")
+      fi
+    else
+      code_http="000"
+      code_https="000"
+    fi
+  fi
+
+  if [[ ${#issues[@]} -gt 0 ]]; then
+    healthy_bool="false"
+    health="unhealthy"
+    _SITE_JSON_HEALTHY=0
+  elif [[ "$maint" = "true" ]]; then
+    health="maintenance"
+  elif [[ "$_SITE_SSL_STATUS" = "expiring_soon" || "$_SITE_SSL_STATUS" = "placeholder" ]]; then
+    health="degraded"
+  fi
+
+  local issues_json="" idx
+  for idx in "${!issues[@]}"; do
+    [[ "$idx" -gt 0 ]] && issues_json+=","
+    issues_json+="\"$(_json_escape "${issues[$idx]}")\""
+  done
+
+  local probe_fields=""
+  if [[ "$with_probes" = "1" ]]; then
+    probe_fields=",\"http_code\":\"$(_json_escape "${code_http:-000}")\",\"https_code\":\"$(_json_escape "${code_https:-000}")\""
+  fi
+
+  printf '{"domain":"%s","type":"%s","site_dir":"%s","site_dir_exists":%s,"maintenance":%s,"ssl_mode":"%s","ssl_status":"%s","ssl_days_left":%s,"port":%s,"runtime_status":"%s","php_version":"%s","git_branch":"%s","git_sha":"%s","webhook_enabled":%s,"webhook_mode":"%s","crontab":%s%s,"healthy":%s,"health":"%s","issues":[%s]}' \
+    "$(_json_escape "$dom")" \
+    "$(_json_escape "$site_type")" \
+    "$(_json_escape "$site_dir")" \
+    "$dir_exists" \
+    "$maint" \
+    "$(_json_escape "$_SITE_SSL_MODE")" \
+    "$(_json_escape "$_SITE_SSL_STATUS")" \
+    "$_SITE_SSL_DAYS_JSON" \
+    "$port_json" \
+    "$(_json_escape "$runtime_st")" \
+    "$(_json_escape "$php_v")" \
+    "$(_json_escape "$_SITE_GIT_BRANCH")" \
+    "$(_json_escape "$_SITE_GIT_SHA")" \
+    "$_SITE_WEBHOOK_ENABLED" \
+    "$(_json_escape "$_SITE_WEBHOOK_MODE")" \
+    "$cron_bool" \
+    "$probe_fields" \
+    "$healthy_bool" \
+    "$(_json_escape "$health")" \
+    "$issues_json"
+}
+
 _status_report_notafter() {
   local label="$1" notafter="$2" recover="$3"
   local enddate_epoch now_epoch days_left
   [[ -n "$notafter" ]] || { warn "无法解析证书到期时间: ${label}"; return 0; }
-  enddate_epoch="$(date -d "$notafter" +%s 2>/dev/null || date -j -f "%b %d %T %Y %Z" "$notafter" +%s 2>/dev/null || echo 0)"
+  enddate_epoch="$(_cert_notafter_to_epoch "$notafter")"
   now_epoch="$(date +%s)"
   if [[ "$enddate_epoch" -gt 0 && "$now_epoch" -gt "$enddate_epoch" ]]; then
     warn "✗ 证书已过期: ${label}，notAfter=${notafter}。恢复: ${recover}"
@@ -161,7 +473,96 @@ _status_report_notafter() {
 
 cmd_status() {
   local status_exit_code=0
-  
+
+  if [[ "${OUTPUT_JSON:-0}" -eq 1 ]]; then
+    if [[ "${STATUS_ALL:-0}" -ne 1 && -z "${DOMAIN:-}" ]]; then
+      STATUS_ALL=1
+    fi
+    [[ "${STATUS_ALL:-0}" -eq 1 || -z "${DOMAIN:-}" ]] || require_domain "$DOMAIN"
+    if [[ "${STATUS_ALL:-0}" -eq 1 ]]; then
+      _STATUS_HTTP_MAX=8
+    else
+      _STATUS_HTTP_MAX=25
+    fi
+
+    local -a _jdomains=()
+    local bn
+    if [[ "${STATUS_ALL:-0}" -eq 1 ]]; then
+      while IFS= read -r bn; do
+        [[ -n "$bn" ]] && _jdomains+=("$bn")
+      done < <(_list_deployed_domains)
+    else
+      _jdomains=("$DOMAIN")
+    fi
+
+    local web_c web_running="false"
+    web_c="$(_web_container)"
+    container_ok "$web_c" && web_running="true"
+
+    local c _cst containers_json="" cidx=0
+    local -a _cstack=(lnmp-caddy lnmp-php lnmp-redis lnmp-mysql lnmp-postgres)
+    while IFS= read -r c; do
+      [[ -z "$c" || "$c" = "lnmp-php" ]] && continue
+      _cstack+=("$c")
+    done < <(_iter_php_containers)
+    for c in "${_cstack[@]}"; do
+      if container_ok "$c"; then
+        _cst="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || echo "running")"
+      else
+        _cst="stopped"
+      fi
+      [[ "$cidx" -gt 0 ]] && containers_json+=","
+      containers_json+="\"$(_json_escape "$c")\":\"$(_json_escape "$_cst")\""
+      cidx=$((cidx + 1))
+    done
+
+    local _jprobe_dir=""
+    if [[ "$web_running" = "true" && "${STATUS_ALL:-0}" -eq 1 && ${#_jdomains[@]} -gt 0 ]]; then
+      local _pd _pp _pst
+      _jprobe_dir="$(mktemp -d)"
+      for _pd in "${_jdomains[@]}"; do
+        _pst="$(_site_type_for_domain "$_pd")"
+        _pp="$(_status_probe_path_for_site "$_pd" "$_pst")"
+        (
+          printf '%s' "$(_status_http_code "$_pd" 0 "$_pst" "$_pp")" > "${_jprobe_dir}/${_pd}.http"
+          printf '%s' "$(_status_http_code "$_pd" 1 "$_pst" "$_pp")" > "${_jprobe_dir}/${_pd}.https"
+        ) &
+      done
+      wait
+    fi
+
+    local _cr_all sites_json="" sidx=0 all_healthy="true" item_json ph="" ps=""
+    _cr_all="$(_devops_crontab -l 2>/dev/null || true)"
+    for bn in "${_jdomains[@]+"${_jdomains[@]}"}"; do
+      ph=""
+      ps=""
+      if [[ -n "$_jprobe_dir" && -f "${_jprobe_dir}/${bn}.http" ]]; then
+        ph="$(cat "${_jprobe_dir}/${bn}.http")"
+        ps="$(cat "${_jprobe_dir}/${bn}.https")"
+      fi
+      item_json="$(_site_build_json_object "$bn" 1 "$ph" "$ps" "$_cr_all")"
+      if [[ "$item_json" == *'"healthy":false'* ]]; then
+        all_healthy="false"
+        status_exit_code=1
+      fi
+      [[ "$sidx" -gt 0 ]] && sites_json+=","
+      sites_json+="$item_json"
+      sidx=$((sidx + 1))
+    done
+    [[ -n "$_jprobe_dir" ]] && rm -rf "$_jprobe_dir"
+
+    printf '{"version":"%s","data_dir":"%s","web_container":"%s","web_running":%s,"containers":{%s},"count":%d,"healthy":%s,"sites":[%s]}\n' \
+      "$(_json_escape "${VERSION:-2.0.0}")" \
+      "$(_json_escape "${DATA_DIR}")" \
+      "$(_json_escape "$web_c")" \
+      "$web_running" \
+      "$containers_json" \
+      "${#_jdomains[@]}" \
+      "$all_healthy" \
+      "$sites_json"
+    return "$status_exit_code"
+  fi
+
   if [[ "${STATUS_ALL:-0}" -ne 1 && -z "${DOMAIN:-}" ]]; then
     local -a _doms=()
     while IFS= read -r d; do _doms+=("$d"); done < <(_list_deployed_domains)
@@ -242,7 +643,11 @@ cmd_status() {
   local dom
   for dom in "${_domains[@]}"; do
     echo ""
-    hr; info "站点: ${dom}"; echo ""
+    local _maint_hdr=""
+    if site_is_in_maintenance "$dom"; then
+      _maint_hdr=" [维护中]"
+    fi
+    hr; info "站点: ${dom}${_maint_hdr}"; echo ""
 
     local site_dir="${WWW_ROOT}/${dom}"
     local site_type fe_sub="" doc_host code_http code_https
@@ -252,6 +657,10 @@ cmd_status() {
       doc_host="${site_dir}${fe_sub:+/}${fe_sub}"
     else
       doc_host="${site_dir}/public"
+    fi
+
+    if site_is_in_maintenance "$dom"; then
+      warn "维护模式: [维护中]（标记文件: $(site_maintenance_file "$dom")；关闭: $0 maintenance --domain=${dom} off）"
     fi
 
     if [[ -f "$(site_caddy_file "$dom")" ]]; then
@@ -317,7 +726,7 @@ cmd_status() {
     local tls_mode cert notafter recover
     tls_mode="$(_status_tls_mode "$dom")"
     if [[ "$tls_mode" = "file" ]]; then
-      cert="${SSL_DIR}/${dom}/fullchain.cer"
+      cert="$(_site_local_cert_file "$dom" || printf '%s' "${SSL_DIR}/${dom}/fullchain.cer")"
       recover="$0 ssl --domain=${dom} --force-ssl"
       if [[ -f "$cert" ]] && command -v openssl &>/dev/null; then
         notafter="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true)"
@@ -349,9 +758,11 @@ cmd_status() {
       code_https=$(_status_http_code "$dom" 1 "$site_type" "$_probe_path")
     fi
     info "本机探测（127.0.0.1 + --resolve，路径: ${_probe_path}） HTTP=${code_http}  HTTPS=${code_https}"
-    [[ "$code_http" =~ ^(301|302|307|308|200)$ ]] || [[ "$code_http" = "000" ]] || warn "HTTP 状态非预期（常见为 301 跳转 HTTPS）"
+    [[ "$code_http" =~ ^(301|302|307|308|200|503)$ ]] || [[ "$code_http" = "000" ]] || warn "HTTP 状态非预期（常见为 301 跳转 HTTPS）"
     if [[ "$code_https" =~ ^(200|301|302|304)$ ]]; then
       :
+    elif site_is_in_maintenance "$dom" && [[ "$code_https" = "503" ]]; then
+      info "HTTPS 返回 503（站点处于 [维护中] 预期响应）"
     else
       warn "HTTPS 状态异常: ${code_https}"
       status_exit_code=1
@@ -406,7 +817,7 @@ cmd_status() {
     info "单站详细诊断与「可能原因」说明请执行: $0 status --domain=<域名>"
   fi
   echo ""
-  
+
   if [[ "$status_exit_code" -ne 0 ]]; then
     if interactive_tty_ok; then
       warn "状态检查发现问题（见上方 ✗ 标记），需要人工修复"
@@ -421,20 +832,41 @@ cmd_status() {
 #  子命令: list
 # ═══════════════════════════════════════════════
 cmd_list() {
+  local _cr_all name
+  _cr_all=$(_devops_crontab -l 2>/dev/null || true)
+
+  if [[ "${OUTPUT_JSON:-0}" -eq 1 ]]; then
+    local -a _ldoms=()
+    while IFS= read -r name; do
+      [[ -n "$name" ]] && _ldoms+=("$name")
+    done < <(_list_deployed_domains)
+    local sites_json="" idx=0 item
+    for name in "${_ldoms[@]+"${_ldoms[@]}"}"; do
+      item="$(_site_build_json_object "$name" 0 "" "" "$_cr_all")"
+      [[ "$idx" -gt 0 ]] && sites_json+=","
+      sites_json+="$item"
+      idx=$((idx + 1))
+    done
+    printf '{"version":"%s","data_dir":"%s","count":%d,"sites":[%s]}\n' \
+      "$(_json_escape "${VERSION:-2.0.0}")" \
+      "$(_json_escape "${DATA_DIR}")" \
+      "${#_ldoms[@]}" \
+      "$sites_json"
+    return 0
+  fi
+
   echo ""
   hr; info "已部署站点"; hr; echo ""
 
-  local found=0 name
-  local _cr_all
-  _cr_all=$(_devops_crontab -l 2>/dev/null || true)
+  local found=0
   while IFS= read -r name; do
     [[ -z "$name" ]] && continue
     found=1
-    local type="unknown" status="无代码"
+    local type="unknown" status="无代码" maint_tag=""
     local site_dir="${WWW_ROOT}/${name}"
 
     type="$(_site_type_for_domain "$name")"
-    [[ "$type" = "frontend" && ! -d "${site_dir}" ]] && type="unknown"
+    [[ "$type" = "frontend" && ! -d "${site_dir}" && ! -f "$(site_type_file "$name")" ]] && type="unknown"
 
     if [[ "$type" = "proxy" ]]; then
       status="已部署"
@@ -443,6 +875,10 @@ cmd_list() {
     elif [[ -d "${site_dir}/.git" ]] || [[ -f "${site_dir}/artisan" ]] \
       || { [[ -d "${site_dir}" ]] && [[ -n "$(ls -A "${site_dir}" 2>/dev/null)" ]]; }; then
       status="已部署"
+    fi
+
+    if site_is_in_maintenance "$name"; then
+      maint_tag=" [维护中]"
     fi
 
     local ssl
@@ -471,28 +907,27 @@ cmd_list() {
       php_v="-"
     fi
     if [[ "$type" = "pm2" ]]; then
-      printf "  %-30s 类型:%-10s 端口:%-6s 状态:%-8s SSL:%-4s Cron:%-4s\n" \
-        "$name" "$type" "$pm2_p" "$status" "$ssl" "$cron"
+      printf "  %-30s 类型:%-10s 端口:%-6s 状态:%-8s SSL:%-4s Cron:%-4s%s\n" \
+        "$name" "$type" "$pm2_p" "$status" "$ssl" "$cron" "$maint_tag"
     elif [[ "$type" = "spring" ]]; then
       local spring_p spring_state
       spring_p="$(spring_listen_port "$name")"
       spring_state="$(spring_container_state "$name")"
-      printf "  %-30s 类型:%-10s 端口:%-6s 容器:%-10s 状态:%-8s SSL:%-4s\n" \
-        "$name" "$type" "$spring_p" "$spring_state" "$status" "$ssl"
+      printf "  %-30s 类型:%-10s 端口:%-6s 容器:%-10s 状态:%-8s SSL:%-4s%s\n" \
+        "$name" "$type" "$spring_p" "$spring_state" "$status" "$ssl" "$maint_tag"
     elif [[ "$type" = "proxy" ]]; then
-      printf "  %-30s 类型:%-10s 上游:%-40s 状态:%-8s SSL:%-4s\n" \
-        "$name" "$type" "$(proxy_pass_for_site "$name")" "$status" "$ssl"
+      printf "  %-30s 类型:%-10s 上游:%-40s 状态:%-8s SSL:%-4s%s\n" \
+        "$name" "$type" "$(proxy_pass_for_site "$name")" "$status" "$ssl" "$maint_tag"
     elif [[ "$type" = "webhook" ]]; then
       _webhook_load_listener_env 2>/dev/null || true
-      printf "  %-30s 类型:%-10s 路径:%-40s 状态:%-8s SSL:%-4s\n" \
-        "$name" "$type" "${WEBHOOK_PATH:-/hooks}" "$status" "$ssl"
+      printf "  %-30s 类型:%-10s 路径:%-40s 状态:%-8s SSL:%-4s%s\n" \
+        "$name" "$type" "${WEBHOOK_PATH:-/hooks}" "$status" "$ssl" "$maint_tag"
     else
-      printf "  %-30s 类型:%-10s Laravel:%-6s PHP:%-8s 状态:%-8s SSL:%-4s Cron:%-4s\n" \
-        "$name" "$type" "$lv_v" "$php_v" "$status" "$ssl" "$cron"
+      printf "  %-30s 类型:%-10s Laravel:%-6s PHP:%-8s 状态:%-8s SSL:%-4s Cron:%-4s%s\n" \
+        "$name" "$type" "$lv_v" "$php_v" "$status" "$ssl" "$cron" "$maint_tag"
     fi
   done < <(_list_deployed_domains)
 
   [[ $found -eq 0 ]] && info "暂无站点"
   echo ""
 }
-

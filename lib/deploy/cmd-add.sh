@@ -278,6 +278,13 @@ SKIP_GIT=0
 SKIP_PRE_UPDATE_BACKUP=0
 DROP_DB=0
 PURGE_CODE=0
+OUTPUT_JSON=0
+DOCTOR_FIX=0
+DOCTOR_JSON=0
+BACKUP_NOTE=""
+LOG_SOURCE="all"
+LOG_LINES=100
+LOG_FOLLOW=0
 }
 
 # 主菜单每次操作前调用，避免 DOMAIN / SITE_TYPE 等残留导致跳过交互
@@ -364,14 +371,33 @@ reset_menu_deploy_state() {
   SKIP_PRE_UPDATE_BACKUP=0
   DROP_DB=0
   PURGE_CODE=0
+  OUTPUT_JSON=0
+  DOCTOR_FIX=0
+  DOCTOR_JSON=0
+  export DEPLOY_LOG_QUIET_STDOUT=0
+  BACKUP_NOTE=""
+  LOG_SOURCE="all"
+  LOG_LINES=100
+  LOG_FOLLOW=0
+}
+
+_validate_log_source() {
+  case "${1:-}" in
+    all|deploy|caddy|app|webhook) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_validate_positive_int() {
+  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
 }
 
 _is_known_deploy_cli_flag() {
   local f="${1:-}"
-  [[ "$f" == --* ]] || return 1
+  [[ "$f" == --* || "$f" == "-f" ]] || return 1
   local k="${f%%=*}"
   case "$k" in
-    --|--domain|--sse-prefixes|--git|--git-branch|--git-ref|--git-tag|--type|--php-version|--app-name|--redis-host|--redis-port|--redis-password|--need-db|--db-connection|--db-host|--db-port|--db-user|--db-name|--db-password|--create-db|--run-migrate|--run-seed|--add-crontab|--need-horizon|--frontend-root|--pm2-port|--pm2-cmd|--pm2-build|--spring-port|--spring-jar|--spring-build|--spring-profiles|--spring-java-opts|--proxy-pass|--webhook|--webhook-release-name|--webhook-secret|--webhook-github-token|--webhook-gitee-token|--webhook-asset-name|--webhook-incremental|--webhook-no-incremental|--webhook-only|--webhook-bind|--webhook-port|--webhook-path|--webhook-proxy-domain|--webhook-public-mode|--webhook-notify-url|--rollback-to|--rollback-index|--body-file|--headers-file|--event|--github-signature|--gitee-token|--env|--dns|--cf-token|--ali-key|--ali-secret|--dp-id|--dp-key|--gd-key|--gd-secret|--aws-access-key|--aws-secret-key|--tencent-secret-id|--tencent-secret-key|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--yes|--all)
+    -f|--|--domain|--sse-prefixes|--git|--git-branch|--git-ref|--git-tag|--type|--php-version|--app-name|--redis-host|--redis-port|--redis-password|--need-db|--db-connection|--db-host|--db-port|--db-user|--db-name|--db-password|--create-db|--run-migrate|--run-seed|--add-crontab|--need-horizon|--frontend-root|--pm2-port|--pm2-cmd|--pm2-build|--spring-port|--spring-jar|--spring-build|--spring-profiles|--spring-java-opts|--proxy-pass|--webhook|--webhook-release-name|--webhook-secret|--webhook-github-token|--webhook-gitee-token|--webhook-asset-name|--webhook-incremental|--webhook-no-incremental|--webhook-only|--webhook-bind|--webhook-port|--webhook-path|--webhook-proxy-domain|--webhook-public-mode|--webhook-notify-url|--rollback-to|--rollback-index|--body-file|--headers-file|--event|--github-signature|--gitee-token|--env|--dns|--cf-token|--ali-key|--ali-secret|--dp-id|--dp-key|--gd-key|--gd-secret|--aws-access-key|--aws-secret-key|--tencent-secret-id|--tencent-secret-key|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--yes|--all|--json|--fix|--note|--source|--lines|--follow)
       return 0
       ;;
   esac
@@ -381,7 +407,7 @@ _is_known_deploy_cli_flag() {
 _parse_flag_needs_value() {
   case "$1" in
     --*=*) return 1 ;;
-    --yes|--all|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--webhook-no-incremental|--webhook-only) return 1 ;;
+    -f|--follow|--json|--fix|--yes|--all|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--webhook-no-incremental|--webhook-only) return 1 ;;
     --sse-prefixes|--php-version|--redis-password|--db-password|--pm2-port|--pm2-cmd|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts) return 1 ;;
     --*) return 0 ;;
     *) return 1 ;;
@@ -392,7 +418,8 @@ _parse_flag_needs_value() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     if _parse_flag_needs_value "$1"; then
-      if [[ $# -lt 2 || "$2" == --* ]]; then
+      _require_opt_val "$1" "$#" "${2:-}"
+      if [[ "$2" == --* ]]; then
         die "$1 需要参数"
       fi
     fi
@@ -629,13 +656,52 @@ parse_args() {
       --purge-code)      PURGE_CODE=1 ;;
       --yes)             YES=1 ;;
       --all)             STATUS_ALL=1 ;;
+      --json)            OUTPUT_JSON=1; DOCTOR_JSON=1; export DEPLOY_LOG_QUIET_STDOUT=1 ;;
+      --fix)             DOCTOR_FIX=1 ;;
+      --note=*)
+        BACKUP_NOTE="${1#*=}"
+        [[ "$BACKUP_NOTE" != *$'\n'* && "$BACKUP_NOTE" != *$'\r'* && "$BACKUP_NOTE" != *'|'* ]] \
+          || die "无效 --note：不能含换行符或管道符 |"
+        ;;
+      --note)
+        _require_opt_val "$1" "$#" "${2:-}"
+        shift
+        BACKUP_NOTE="$1"
+        [[ "$BACKUP_NOTE" != *$'\n'* && "$BACKUP_NOTE" != *$'\r'* && "$BACKUP_NOTE" != *'|'* ]] \
+          || die "无效 --note：不能含换行符或管道符 |"
+        ;;
+      --source=*)
+        LOG_SOURCE="${1#*=}"
+        _validate_log_source "$LOG_SOURCE" || die "无效 --source: ${LOG_SOURCE}（可选: all|deploy|caddy|app|webhook）"
+        ;;
+      --source)
+        _require_opt_val "$1" "$#" "${2:-}"
+        shift
+        LOG_SOURCE="$1"
+        _validate_log_source "$LOG_SOURCE" || die "无效 --source: ${LOG_SOURCE}（可选: all|deploy|caddy|app|webhook）"
+        ;;
+      --lines=*)
+        LOG_LINES="${1#*=}"
+        _validate_positive_int "$LOG_LINES" || die "无效 --lines: ${LOG_LINES}（须为正整数）"
+        ;;
+      --lines)
+        _require_opt_val "$1" "$#" "${2:-}"
+        shift
+        LOG_LINES="$1"
+        _validate_positive_int "$LOG_LINES" || die "无效 --lines: ${LOG_LINES}（须为正整数）"
+        ;;
+      -f|--follow)       LOG_FOLLOW=1 ;;
       --)                shift; break ;;
       -*)                die "未知选项: $1" ;;
       *)                 die "多余参数: $1" ;;
     esac
     shift
   done
-  deploy_log_bind_domain "${DOMAIN:-}"
+  if [[ "${OUTPUT_JSON:-0}" -eq 1 || "${DEPLOY_JSON_MODE:-0}" -eq 1 ]]; then
+    deploy_log_bind_domain "${DOMAIN:-}" >/dev/null
+  else
+    deploy_log_bind_domain "${DOMAIN:-}"
+  fi
 }
 
 # 列出 ${NGINX_CONF}/*.conf 已部署站点（去掉 default）

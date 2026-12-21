@@ -4,6 +4,138 @@ site_caddy_file() {
   printf '%s/%s.caddy' "${CADDY_SITES:-${DATA_DIR}/caddy/sites}" "$1"
 }
 
+site_maintenance_file() {
+  printf '%s/%s.maintenance' "$NGINX_CONF" "$1"
+}
+
+site_is_in_maintenance() {
+  [[ -f "$(site_maintenance_file "$1")" ]]
+}
+
+_caddy_maintenance_webhook_path() {
+  local conf="${1:-}" line
+  if [[ -n "$conf" && -f "$conf" ]]; then
+    line="$(awk '/^[[:space:]]*@deploy_site_webhook[[:space:]]+path[[:space:]]+/ { print $3; exit }' "$conf" 2>/dev/null || true)"
+    if [[ -n "$line" ]]; then
+      printf '%s' "${line%/}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+_caddy_maintenance_block() {
+  local hook_path="${1:-}" has_hook=0
+  if [[ -n "$hook_path" ]] && declare -F _webhook_validate_path >/dev/null 2>&1 && _webhook_validate_path "$hook_path"; then
+    has_hook=1
+  fi
+  printf '\t# deploy-site maintenance BEGIN\n'
+  printf '\t# 放行 @deploy_site_webhook 与 ACME HTTP-01 验证路径，其余请求返回 503 维护响应\n'
+  printf '\t@lnmp_maint_json {\n'
+  printf '\t\tnot path /.well-known/acme-challenge/*\n'
+  if [[ "$has_hook" -eq 1 ]]; then
+    printf '\t\tnot path %s %s/*\n' "$hook_path" "$hook_path"
+  fi
+  printf '\t\theader Accept *application/json*\n'
+  printf '\t}\n'
+  cat <<'CADDY'
+	handle @lnmp_maint_json {
+		header Retry-After "60"
+		header Content-Type "application/json; charset=utf-8"
+		respond `{"error":"Service Temporarily Unavailable","maintenance":true}` 503
+	}
+CADDY
+  printf '\t@lnmp_maintenance {\n'
+  printf '\t\tnot path /.well-known/acme-challenge/*\n'
+  if [[ "$has_hook" -eq 1 ]]; then
+    printf '\t\tnot path %s %s/*\n' "$hook_path" "$hook_path"
+  fi
+  printf '\t}\n'
+  cat <<'CADDY'
+	handle @lnmp_maintenance {
+		header Retry-After "60"
+		header Content-Type "text/html; charset=utf-8"
+		respond `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>503 站点维护中</title><style>body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}main{max-width:460px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:32px;box-shadow:0 4px 16px rgba(15,23,42,.06);text-align:center}h1{font-size:20px;margin:0 0 12px}p{font-size:14px;line-height:1.6;color:#475569;margin:0}</style></head><body><main><h1>站点正在维护升级</h1><p>系统正在进行例行维护与版本升级，请稍后再试。</p></main></body></html>` 503
+	}
+	# deploy-site maintenance END
+CADDY
+}
+
+_caddy_strip_maintenance() {
+  local conf="$1" dir tmp
+  [[ -f "$conf" ]] || return 0
+  dir="$(dirname "$conf")"
+  tmp="$(mktemp "${dir}/.$(basename "$conf").mstrip.XXXXXX")"
+  awk '
+    /# deploy-site maintenance BEGIN/ { skip = 1; next }
+    /# deploy-site maintenance END/   { skip = 0; next }
+    !skip { print }
+  ' "$conf" > "$tmp"
+  fix_nginx_conf_d_file "$tmp"
+  mv "$tmp" "$conf"
+  fix_nginx_conf_d_file "$conf"
+}
+
+_caddy_merge_maintenance() {
+  local conf="$1"
+  local dir stripped_tmp blk_file out_tmp hook_path="" has_wh_block=0
+  [[ -f "$conf" ]] || return 1
+  dir="$(dirname "$conf")"
+  _ensure_shared_conf_dir "$dir"
+  blk_file="$(mktemp "${dir}/.maint-blk.XXXXXX")"
+  stripped_tmp="$(mktemp "${dir}/.maint-stripped.XXXXXX")"
+  out_tmp="$(mktemp "${dir}/.$(basename "$conf").mmerge.XXXXXX")"
+  awk '
+    /# deploy-site maintenance BEGIN/ { skip = 1; next }
+    /# deploy-site maintenance END/   { skip = 0; next }
+    !skip { print }
+  ' "$conf" > "$stripped_tmp"
+  if grep -Fq "# deploy-site webhook-proxy END" "$stripped_tmp" 2>/dev/null; then
+    has_wh_block=1
+  fi
+  hook_path="$(_caddy_maintenance_webhook_path "$stripped_tmp" || true)"
+  _caddy_maintenance_block "$hook_path" > "$blk_file"
+  if ! awk -v bf="$blk_file" -v after_wh="$has_wh_block" '
+    BEGIN { inserted = 0 }
+    after_wh == 1 && /# deploy-site webhook-proxy END/ && !inserted {
+      print
+      while ((getline bline < bf) > 0) {
+        print bline
+      }
+      close(bf)
+      inserted = 1
+      next
+    }
+    after_wh == 0 && /^[^#{\n]+ \{[[:space:]]*$/ && !inserted {
+      print
+      while ((getline bline < bf) > 0) {
+        print bline
+      }
+      close(bf)
+      inserted = 1
+      next
+    }
+    { print }
+    END { if (!inserted) exit 1 }
+  ' "$stripped_tmp" > "$out_tmp"; then
+    rm -f "$blk_file" "$stripped_tmp" "$out_tmp"
+    die "无法向 ${conf} 注入维护模式响应块（未找到合法的 Caddy 站点块起始行）"
+  fi
+  rm -f "$blk_file" "$stripped_tmp"
+  fix_nginx_conf_d_file "$out_tmp"
+  mv "$out_tmp" "$conf"
+  fix_nginx_conf_d_file "$conf"
+}
+
+_caddy_restore_maintenance() {
+  local domain="$1" conf
+  [[ -n "$domain" ]] || return 0
+  site_is_in_maintenance "$domain" || return 0
+  conf="$(site_caddy_file "$domain")"
+  [[ -f "$conf" ]] || return 0
+  _caddy_merge_maintenance "$conf"
+}
+
 _laravel_sse_prefixes_resolve() {
   local domain="$1"
   local f="${NGINX_CONF}/${domain}.sse-prefixes"
@@ -480,6 +612,9 @@ CADDY
   fix_nginx_conf_d_file "$dest"
   if declare -F _caddy_restore_webhook_proxy >/dev/null 2>&1; then
     _caddy_restore_webhook_proxy "$domain"
+  fi
+  if declare -F _caddy_restore_maintenance >/dev/null 2>&1; then
+    _caddy_restore_maintenance "$domain"
   fi
 }
 

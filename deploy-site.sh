@@ -4,13 +4,22 @@ set -euo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 VERSION="2.0.0"
-CONF_FILE="/etc/lnmp-env.conf"
+CONF_FILE="${LNMP_CONF_FILE:-/etc/lnmp-env.conf}"
 
 DEPLOY_HELP_ONLY=0
 DEPLOY_WEBHOOK_SERVE=0
 DEPLOY_WEBHOOK_HANDLE=0
-if [[ "${1:-}" = "-h" || "${1:-}" = "--help" || "${2:-}" = "-h" || "${2:-}" = "--help" ]]; then
-  DEPLOY_HELP_ONLY=1
+DEPLOY_JSON_MODE=0
+for _boot_arg in "$@"; do
+  [[ "$_boot_arg" = "--" ]] && break
+  case "$_boot_arg" in
+    -h|--help) DEPLOY_HELP_ONLY=1 ;;
+    --json)    DEPLOY_JSON_MODE=1 ;;
+  esac
+done
+
+if [[ "$DEPLOY_HELP_ONLY" -eq 1 ]]; then
+  :
 elif [[ "${1:-}" = "webhook" && "${2:-}" = "serve" ]]; then
   DEPLOY_WEBHOOK_SERVE=1
 elif [[ "${1:-}" = "webhook" && "${2:-}" = "handle" ]]; then
@@ -106,6 +115,8 @@ _source_lib lib/deploy/cmd-remove.sh
 _source_lib lib/deploy/cmd-list.sh
 _source_lib lib/deploy/cmd-ssl.sh
 _source_lib lib/deploy/cmd-webhook.sh
+_source_lib lib/deploy/cmd-doctor.sh
+_source_lib lib/deploy/cmd-ops.sh
 
 if [[ "$DEPLOY_HELP_ONLY" -eq 1 ]]; then
   usage
@@ -121,43 +132,16 @@ if [[ "$(id -u)" -eq 0 ]]; then
   _drop_devops_docker_group
 fi
 
-if [[ "$DEPLOY_WEBHOOK_SERVE" -eq 1 && "$(id -u)" -ne 0 ]]; then
-  export DEPLOY_LOG_TEE=0
-  LOG_FILE=""
-  export LOG_FILE
-elif [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 && "$(id -u)" -ne 0 ]]; then
-  export DEPLOY_SESSION_CMD="$0"
-  DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
-  export DEPLOY_SESSION_ARGS
-  if [[ -d "${DATA_DIR}/logs" && -w "${DATA_DIR}/logs" ]]; then
-    export DEPLOY_LOG_TEE=1
-    deploy_log_init ""
-    deploy_log_session_start "$0" "${DEPLOY_SESSION_ARGS}"
-  elif mkdir -p "${DATA_DIR}/webhook/logs/_global" 2>/dev/null; then
-    chmod 700 "${DATA_DIR}/webhook/logs" 2>/dev/null || true
-    export DEPLOY_LOG_TEE=1
-    LOG_FILE="${DATA_DIR}/webhook/logs/_global/$(date '+%Y-%m-%d').log"
-    export LOG_FILE
-    deploy_log_session_start "$0" "${DEPLOY_SESSION_ARGS}"
-  else
-    export DEPLOY_LOG_TEE=0
-    LOG_FILE=""
-    export LOG_FILE
-  fi
+_deploy_entry_mode="normal"
+if [[ "$DEPLOY_WEBHOOK_SERVE" -eq 1 ]]; then
+  _deploy_entry_mode="webhook_serve"
+elif [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 ]]; then
+  _deploy_entry_mode="webhook_handle"
+fi
+if [[ "$DEPLOY_JSON_MODE" -eq 1 ]]; then
+  deploy_log_bootstrap_entrypoint "$_deploy_entry_mode" "$0" "$@" >/dev/null
 else
-  mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
-  if id "${DEVOPS_USER:-devops}" &>/dev/null; then
-    chown "root:$(_devops_primary_group)" "${DATA_DIR}/logs" 2>/dev/null || true
-    chmod 2770 "${DATA_DIR}/logs" 2>/dev/null || true
-  else
-    chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true
-  fi
-  export DEPLOY_LOG_TEE=1
-  export DEPLOY_SESSION_CMD="$0"
-  DEPLOY_SESSION_ARGS="$(_redact_cli_argv "$@")"
-  export DEPLOY_SESSION_ARGS
-  deploy_log_init ""
-  deploy_log_session_start "$0" "${DEPLOY_SESSION_ARGS}"
+  deploy_log_bootstrap_entrypoint "$_deploy_entry_mode" "$0" "$@"
 fi
 
 # ═══════════════════════════════════════════════
@@ -167,15 +151,20 @@ main() {
   local cmd="${1:-}"
 
   case "$cmd" in
-    -h|--help) usage; exit 0 ;;
-    add)    shift; parse_args "$@"; cmd_add ;;
-    update) shift; parse_args "$@"; cmd_update ;;
-    rollback) shift; parse_args "$@"; cmd_rollback ;;
-    webhook) shift; cmd_webhook "$@" ;;
-    remove) shift; parse_args "$@"; cmd_remove ;;
-    list)   cmd_list ;;
-    status) shift; parse_args "$@"; cmd_status ;;
-    ssl)    shift; parse_args "$@"; cmd_ssl ;;
+    -h|--help)   usage; exit 0 ;;
+    add)         shift; parse_args "$@"; cmd_add ;;
+    update)      shift; parse_args "$@"; cmd_update ;;
+    rollback)    shift; parse_args "$@"; cmd_rollback ;;
+    backup)      shift; parse_args "$@"; cmd_backup ;;
+    logs)        shift; parse_args "$@"; cmd_logs ;;
+    restart)     shift; parse_args "$@"; cmd_restart ;;
+    maintenance) shift; cmd_maintenance "$@" ;;
+    doctor)      shift; parse_args "$@"; cmd_doctor ;;
+    webhook)     shift; cmd_webhook "$@" ;;
+    remove)      shift; parse_args "$@"; cmd_remove ;;
+    list)        shift; parse_args "$@"; cmd_list ;;
+    status)      shift; parse_args "$@"; cmd_status ;;
+    ssl)         shift; parse_args "$@"; cmd_ssl ;;
     "")
       while true; do
         clear 2>/dev/null || true
@@ -188,28 +177,38 @@ main() {
           "部署新站点" \
           "更新站点" \
           "Webhook 自动部署" \
+          "手动备份站点快照" \
           "回退站点版本" \
           "站点运行状态（含证书 / Caddy 日志）" \
+          "站点健康巡检与自愈 (Doctor)" \
+          "查看站点聚合日志" \
+          "重启/重载站点服务" \
+          "站点维护模式开关" \
           "SSL 证书签发/续期" \
           "移除站点" \
           "退出"
         _idx=$MENU_SELECT_RESULT
         echo ""
         case "$_idx" in
-          0) _run_errexit_tx cmd_list ;;
-          1) reset_menu_deploy_state; _run_errexit_tx cmd_add ;;
-          2) reset_menu_deploy_state; _run_errexit_tx cmd_update ;;
-          3) reset_menu_deploy_state; _run_errexit_tx cmd_webhook; echo ""; continue ;;
-          4) reset_menu_deploy_state; _run_errexit_tx cmd_rollback ;;
-          5)
+          0)  reset_menu_deploy_state; _run_errexit_tx cmd_list ;;
+          1)  reset_menu_deploy_state; _run_errexit_tx cmd_add ;;
+          2)  reset_menu_deploy_state; _run_errexit_tx cmd_update ;;
+          3)  reset_menu_deploy_state; _run_errexit_tx cmd_webhook; echo ""; continue ;;
+          4)  reset_menu_deploy_state; _run_errexit_tx cmd_backup ;;
+          5)  reset_menu_deploy_state; _run_errexit_tx cmd_rollback ;;
+          6)
             reset_menu_deploy_state
             # shellcheck disable=SC2034
             STATUS_ALL=0
             _run_errexit_tx cmd_status
             ;;
-          6) reset_menu_deploy_state; _run_errexit_tx cmd_ssl ;;
-          7) reset_menu_deploy_state; _run_errexit_tx cmd_remove ;;
-          8) ok "再见"; exit 0 ;;
+          7)  reset_menu_deploy_state; _run_errexit_tx cmd_doctor ;;
+          8)  reset_menu_deploy_state; _run_errexit_tx cmd_logs ;;
+          9)  reset_menu_deploy_state; _run_errexit_tx cmd_restart ;;
+          10) reset_menu_deploy_state; _run_errexit_tx cmd_maintenance ;;
+          11) reset_menu_deploy_state; _run_errexit_tx cmd_ssl ;;
+          12) reset_menu_deploy_state; _run_errexit_tx cmd_remove ;;
+          13) ok "再见"; exit 0 ;;
         esac
         echo ""
         _ui_wait_enter
