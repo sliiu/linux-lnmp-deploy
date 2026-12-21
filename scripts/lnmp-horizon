@@ -1,20 +1,71 @@
 #!/bin/bash
 set -euo pipefail
 
-[[ "$(id -u)" -eq 0 ]] || { echo "lnmp-horizon must run as root" >&2; exit 1; }
+_check_only=0
+if [[ "${1:-}" = "--check" ]]; then
+  _check_only=1
+  shift
+fi
+if [[ "$_check_only" -eq 0 ]]; then
+  [[ "$(id -u)" -eq 0 ]] || { echo "lnmp-horizon must run as root" >&2; exit 1; }
+fi
 
 action="${1:-}"
 domain="${2:-}"
-[[ "$domain" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "无效域名" >&2; exit 1; }
+if [[ -z "$domain" || "$domain" == *".."* || "$domain" == *"/"* || "$domain" == *" "* ]]; then
+  echo "无效域名" >&2
+  exit 1
+fi
+[[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9-]{2,63}$ ]] || {
+  echo "无效域名" >&2
+  exit 1
+}
+
+_conf_file="${LNMP_CONF_FILE:-/etc/lnmp-env.conf}"
+
+_unquote_conf_val() {
+  local raw="$1"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+    raw="${raw//\\\"/\"}"
+    raw="${raw//\\\\/\\}"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    raw="${raw:1:${#raw}-2}"
+  else
+    raw="${raw//\\ / }"
+  fi
+  printf '%s' "$raw"
+}
+
+_conf_val() {
+  local key="$1" line
+  [[ -r "$_conf_file" ]] || return 0
+  line="$(grep -E "^${key}=" "$_conf_file" 2>/dev/null | tail -n 1 || true)"
+  [[ -n "$line" ]] || return 0
+  _unquote_conf_val "${line#*=}"
+}
 
 _data_dir="/data/docker-lnmp"
-_www_dir=""
-if [[ -r /etc/lnmp-env.conf ]]; then
-  _cfg_dir="$(awk -F= '/^LNMP_DATA_DIR=/{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'")"
-  [[ -n "$_cfg_dir" ]] && _data_dir="$_cfg_dir"
-  _www_dir="$(awk -F= '/^CONTAINER_WWW=/{print $2; exit}' /etc/lnmp-env.conf | tr -d "\"'")"
-fi
+_cfg_dir="$(_conf_val LNMP_DATA_DIR)"
+[[ -n "$_cfg_dir" ]] && _data_dir="$_cfg_dir"
+
+_www_dir="$(_conf_val CONTAINER_WWW)"
 [[ -n "$_www_dir" ]] || _www_dir="${_data_dir}/www"
+
+_devops_user="devops"
+_cfg_user="$(_conf_val DEVOPS_USER)"
+[[ -n "$_cfg_user" ]] && _devops_user="$_cfg_user"
+
+_devops_uid="${LNMP_HORIZON_TEST_UID:-$(id -u "$_devops_user" 2>/dev/null || echo "")}"
+_devops_gid="${LNMP_HORIZON_TEST_GID:-$(id -g "$_devops_user" 2>/dev/null || echo "")}"
+if [[ -z "$_devops_uid" || -z "$_devops_gid" || ! "$_devops_uid" =~ ^[1-9][0-9]*$ || ! "$_devops_gid" =~ ^[1-9][0-9]*$ ]]; then
+  echo "无效或特权 DEVOPS_USER (${_devops_user}): uid=${_devops_uid:-?} gid=${_devops_gid:-?}" >&2
+  exit 1
+fi
+
+_ere_escape() {
+  printf '%s' "$1" | sed -e 's/[][\\.^$*+?(){}|]/\\&/g'
+}
 
 _conf_path() {
   local dir
@@ -33,11 +84,30 @@ _conf_path() {
   fi
 }
 
+_find_existing_conf() {
+  local d ext f
+  for d in /etc/supervisor/conf.d /etc/supervisord.d; do
+    for ext in conf ini; do
+      f="${d}/${domain}-horizon.${ext}"
+      if [[ -f "$f" ]]; then
+        printf '%s' "$f"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+_HORIZON_PARSED_CONTAINER="lnmp-php"
+
 _horizon_conf_ok() {
   local f="$1" line key val seen_header=0 commands=0
-  local _dom_re="${domain//./\\.}"
-  local _www_re="${_www_dir//./\\.}"
-  local _log_re="${_data_dir//./\\.}/www/${_dom_re}/storage/logs/horizon\\.log"
+  local _dom_re _www_re _log_re _cmd_re
+  _dom_re="$(_ere_escape "$domain")"
+  _www_re="$(_ere_escape "$_www_dir")"
+  _log_re="$(_ere_escape "${_data_dir}/www/${domain}/storage/logs/horizon.log")"
+  _cmd_re="^command=docker exec -u ${_devops_uid}:${_devops_gid} -w \"?${_www_re}/${_dom_re}\"? (lnmp-php[0-9]*) /bin/sh -c 'umask 0002; (exec )?php artisan horizon'$"
+
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" ]] && continue
     if [[ "$seen_header" -eq 0 ]]; then
@@ -53,16 +123,21 @@ _horizon_conf_ok() {
       command)
         commands=$((commands + 1))
         [[ "$commands" -eq 1 ]] || return 1
-        [[ "$line" =~ ^command=docker\ exec\ -u\ [0-9]+:[0-9]+\ -w\ \"?${_www_re}/${_dom_re}\"?\ lnmp-php[0-9]*\ /bin/sh\ -c\ \'umask\ 0002\;\ php\ artisan\ horizon\'$ ]] || return 1
+        [[ "$line" =~ $_cmd_re ]] || return 1
+        _HORIZON_PARSED_CONTAINER="${BASH_REMATCH[1]}"
         ;;
       process_name) [[ "$val" = '%(program_name)s' ]] || return 1 ;;
-      autostart|autorestart|redirect_stderr) [[ "$val" = true ]] || return 1 ;;
+      autostart|autorestart|redirect_stderr|stopasgroup|killasgroup) [[ "$val" = true ]] || return 1 ;;
       user) [[ "$val" = root ]] || return 1 ;;
       numprocs) [[ "$val" = 1 ]] || return 1 ;;
-      stdout_logfile) [[ "$val" =~ ^${_log_re}$ || "$val" =~ ^${_www_re}/${_dom_re}/storage/logs/horizon\.log$ ]] || return 1 ;;
+      stdout_logfile)
+        local _alt_log_re
+        _alt_log_re="$(_ere_escape "${_www_dir}/${domain}/storage/logs/horizon.log")"
+        [[ "$val" =~ ^${_log_re}$ || "$val" =~ ^${_alt_log_re}$ ]] || return 1
+        ;;
       stdout_logfile_maxbytes) [[ "$val" = 10MB ]] || return 1 ;;
       stdout_logfile_backups) [[ "$val" = 3 ]] || return 1 ;;
-      stopwaitsecs) [[ "$val" = 60 ]] || return 1 ;;
+      stopwaitsecs) [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 10 && val <= 300 )) || return 1 ;;
       stopsignal) [[ "$val" = TERM ]] || return 1 ;;
       *) return 1 ;;
     esac
@@ -70,26 +145,88 @@ _horizon_conf_ok() {
   [[ "$seen_header" -eq 1 && "$commands" -eq 1 ]]
 }
 
+# 统一写入带 exec 的容器启动命令以及 stopasgroup/killasgroup，防止信号不穿透。
+_normalize_horizon_conf() {
+  local src="$1" dst="$2" line has_stopgrp=0 has_killgrp=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      command=*"; php artisan horizon'")
+        line="${line%; php artisan horizon\'}; exec php artisan horizon'"
+        ;;
+      stopasgroup=*) has_stopgrp=1 ;;
+      killasgroup=*) has_killgrp=1 ;;
+    esac
+    printf '%s\n' "$line"
+  done < "$src" > "$dst"
+  if [[ "$has_stopgrp" -eq 0 ]]; then
+    printf 'stopasgroup=true\n' >> "$dst"
+  fi
+  if [[ "$has_killgrp" -eq 0 ]]; then
+    printf 'killasgroup=true\n' >> "$dst"
+  fi
+}
+
+# 杀宿主机 docker exec 不会将 SIGTERM 传进容器；重载前先在容器内优雅执行 horizon:terminate。
+_terminate_container_horizon() {
+  local conf_file="" cname="lnmp-php"
+  if conf_file="$(_find_existing_conf)" && _horizon_conf_ok "$conf_file"; then
+    cname="$_HORIZON_PARSED_CONTAINER"
+  fi
+  command -v docker >/dev/null 2>&1 || return 0
+  local names
+  names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
+  if grep -qxF "$cname" <<< "$names"; then
+    docker exec -u "${_devops_uid}:${_devops_gid}" -w "${_www_dir}/${domain}" "$cname" \
+      php artisan horizon:terminate >/dev/null 2>&1 || true
+  fi
+}
+
 case "$action" in
   write)
-    dest="$(_conf_path)"
     tmp="$(mktemp)"
+    norm="$(mktemp)"
     cat > "$tmp"
-    [[ -s "$tmp" ]] || { rm -f "$tmp"; echo "空 Horizon 配置" >&2; exit 1; }
-    _horizon_conf_ok "$tmp" || { rm -f "$tmp"; echo "Horizon 配置与域名不匹配" >&2; exit 1; }
-    mv "$tmp" "$dest"
-    chmod 644 "$dest"
+    if [[ ! -s "$tmp" ]]; then
+      rm -f "$tmp" "$norm"
+      echo "空 Horizon 配置" >&2
+      exit 1
+    fi
+    if ! _horizon_conf_ok "$tmp"; then
+      rm -f "$tmp" "$norm"
+      echo "Horizon 配置校验失败（域名或非特权 DEVOPS UID:GID 不匹配）" >&2
+      exit 1
+    fi
+    _normalize_horizon_conf "$tmp" "$norm"
+    rm -f "$tmp"
+    if [[ "$_check_only" -eq 1 ]]; then
+      rm -f "$norm"
+      exit 0
+    fi
+    dest="$(_conf_path)"
+    mv "$norm" "$dest"
+    chmod 0644 "$dest"
     ;;
   reload)
-    if command -v supervisorctl >/dev/null 2>&1; then
-      supervisorctl reread >/dev/null 2>&1 || true
-      supervisorctl update >/dev/null 2>&1 || true
-      supervisorctl start "laravel-horizon-${domain}" >/dev/null 2>&1 \
-        || supervisorctl restart "laravel-horizon-${domain}" >/dev/null 2>&1 || true
+    if [[ "$_check_only" -eq 1 ]]; then
+      exit 0
+    fi
+    if ! command -v supervisorctl >/dev/null 2>&1; then
+      echo "未找到 supervisorctl，无法重载 Horizon (${domain})" >&2
+      exit 1
+    fi
+    _terminate_container_horizon
+    supervisorctl reread >/dev/null
+    supervisorctl update >/dev/null
+    prog="laravel-horizon-${domain}"
+    status_out="$(supervisorctl status "$prog" 2>&1 || true)"
+    if [[ "$status_out" == *"RUNNING"* ]]; then
+      supervisorctl restart "$prog" >/dev/null
+    else
+      supervisorctl start "$prog" >/dev/null
     fi
     ;;
   *)
-    echo "用法: lnmp-horizon write|reload <domain>" >&2
+    echo "用法: lnmp-horizon [--check] write|reload <domain>" >&2
     exit 1
     ;;
 esac

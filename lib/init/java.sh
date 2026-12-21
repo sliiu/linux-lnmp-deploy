@@ -37,13 +37,16 @@ is_java_ok() {
   java_image_present "$(java_gradle_image_name)" || return 1
 }
 
+# 仅清理包含本工具明确归属标记 (.lnmp-managed) 的历史残留目录，绝不无条件删除宿主机自建 /opt/{java,maven,gradle}。
 _java_remove_host_tools() {
-  local removed=0
-  if [[ -e /opt/java || -e /opt/maven || -e /opt/gradle ]]; then
-    rm -rf /opt/java /opt/maven /opt/gradle
+  local d removed=0
+  for d in /opt/java /opt/maven /opt/gradle; do
+    [[ -d "$d" && -f "${d}/.lnmp-managed" ]] || continue
+    rm -rf "${d:?}"
     removed=1
-  fi
-  [[ "$removed" -eq 1 ]] && ok "已删除宿主机上的 /opt/java、/opt/maven、/opt/gradle"
+  done
+  [[ "$removed" -eq 1 ]] && ok "已清理带 .lnmp-managed 归属标记的历史宿主机工具目录"
+  return 0
 }
 
 _java_remove_legacy_units() {
@@ -104,8 +107,8 @@ install_java() {
   done
 
   _java_remove_host_tools
-  _java_remove_legacy_units
   : > "$JAVA_MARKER"
+  chmod 0644 "$JAVA_MARKER" 2>/dev/null || true
   ok "Java 运行时就绪（运行 ${JAVA_IMAGE}，构建 JDK ${JAVA_JDK_IMAGE}）"
 }
 

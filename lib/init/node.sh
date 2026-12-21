@@ -74,8 +74,8 @@ apply_npm_registry() {
     devops_bash_c "npm config delete registry 2>/dev/null || true" || true
   else
     info "npm registry → ${NPM_REGISTRY}"
-    q=$(printf '%q' "$NPM_REGISTRY")
-    _node_run_devops "npm config set registry ${q} 2>/dev/null || true"
+    q="$(printf '%q' "$NPM_REGISTRY")"
+    _node_run_devops "npm config set registry ${q}"
   fi
 }
 
@@ -87,8 +87,12 @@ _node_shell_block() {
 export FNM_DIR="${FNM_DATA_DIR_REL}"
 export FNM_NODE_DIST_MIRROR=${mirror_q}
 export PATH="${FNM_BIN_DIR}:\${HOME}/.local/share/fnm/aliases/default/bin:\${PATH}"
-mkdir -p "\${HOME}/.local/share/fnm" "\${HOME}/.local/state/fnm_multishells" 2>/dev/null || true
-command -v fnm >/dev/null 2>&1 && eval "\$(fnm env --shell ${shell})"
+case "\$-" in
+  *i*)
+    mkdir -p "\${HOME}/.local/share/fnm" "\${HOME}/.local/state/fnm_multishells" 2>/dev/null || true
+    command -v fnm >/dev/null 2>&1 && eval "\$(fnm env --shell ${shell})"
+    ;;
+esac
 # <<< node init.sh <<<
 EOF
 }
@@ -123,17 +127,39 @@ _node_fnm_expected_sha256() {
   esac
 }
 
+# 确保解压 fnm (.zip) 与 Node 发行包 (.tar.xz) 所需工具已安装
+_node_ensure_extract_tools() {
+  local need_install=0
+  local cmd
+  for cmd in curl unzip tar xz; do
+    command -v "$cmd" &>/dev/null || { need_install=1; break; }
+  done
+  if [[ "$need_install" -eq 1 ]]; then
+    if command -v apt-get &>/dev/null; then
+      run_pkg install -y curl unzip tar xz-utils 2>/dev/null || true
+    else
+      run_pkg install -y curl unzip tar xz 2>/dev/null || true
+    fi
+  fi
+  command -v unzip &>/dev/null || die "缺少 unzip，无法解压 fnm"
+  command -v tar &>/dev/null || die "缺少 tar，无法解压 Node.js 发行包"
+  command -v xz &>/dev/null || die "缺少 xz（xz-utils），无法解压 Node.js .tar.xz 发行包"
+}
+
 _node_install_fnm_binary() {
-  local arch fnm_ver="${FNM_VERSION:-v1.39.0}" asset url tmpzip expect got api_json
-  arch=$(uname -m)
+  local arch fnm_ver="${FNM_VERSION:-v1.39.0}" asset ghp url tmpzip expect got api_json
+  arch="$(uname -m)"
   case "$arch" in
     x86_64)        asset="fnm-linux.zip" ;;
     aarch64|arm64) asset="fnm-arm64.zip" ;;
     armv7l|armv6l) asset="fnm-arm32.zip" ;;
     *) die "不支持的架构: ${arch}" ;;
   esac
-  url="${GH_PROXY:+${GH_PROXY}/}https://github.com/Schniz/fnm/releases/download/${fnm_ver}/${asset}"
+  ghp="${GH_PROXY:-}"
+  ghp="${ghp%/}"
+  url="${ghp:+${ghp}/}https://github.com/Schniz/fnm/releases/download/${fnm_ver}/${asset}"
   mkdir -p "${FNM_BIN_DIR}"
+  chmod 0755 "${FNM_BIN_DIR}"
   tmpzip="$(mktemp)"
   info "下载 fnm ${fnm_ver} ..."
   fetch_url "$url" "$tmpzip" || { rm -f "$tmpzip"; die "下载 fnm 失败（可配置 --gh-proxy 或 GitHub 代理）"; }
@@ -153,56 +179,85 @@ _node_install_fnm_binary() {
   [[ -n "$expect" ]] || { rm -f "$tmpzip"; die "无法获取 fnm ${fnm_ver} ${asset} 的校验和"; }
   got="$(_node_sha256_file "$tmpzip")" || { rm -f "$tmpzip"; die "缺少 sha256sum/shasum，无法校验 fnm"; }
   [[ "$got" = "$expect" ]] || { rm -f "$tmpzip"; die "fnm 校验和不匹配"; }
-  run_pkg install -y unzip 2>/dev/null || true
+  _node_ensure_extract_tools
   unzip -oq "$tmpzip" -d "${FNM_BIN_DIR}"
-  chmod +x "${FNM_BIN_DIR}/fnm"
+  chmod 0755 "${FNM_BIN_DIR}" "${FNM_BIN_DIR}/fnm"
+  mkdir -p /usr/local/bin
+  chmod 0755 /usr/local/bin 2>/dev/null || true
   ln -sf "${FNM_BIN_DIR}/fnm" /usr/local/bin/fnm 2>/dev/null || true
   rm -f "$tmpzip"
   ok "fnm 已安装: ${FNM_BIN_DIR}/fnm"
 }
 
 _node_write_devops_shell() {
-  local home rc profile zshrc
+  local home grp rc profile zshrc zshenv tmp_rc
   home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
   [[ -n "$home" && -d "$home" ]] || die "devops 家目录不存在: ${DEVOPS_USER}"
+  grp="$(id -gn "${DEVOPS_USER}" 2>/dev/null || printf '%s' "${DEVOPS_USER}")"
   rc="${home}/.bashrc"
   profile="${home}/.bash_profile"
   zshrc="${home}/.zshrc"
-  touch "$rc" "$profile" "$zshrc"
-  chown "${DEVOPS_USER}:${DEVOPS_USER}" "$rc" "$profile" "$zshrc"
-  _node_strip_shell_block "$rc" "$zshrc"
+  zshenv="${home}/.zshenv"
+  touch "$rc" "$profile" "$zshrc" "$zshenv"
+  _node_strip_shell_block "$rc" "$zshrc" "$zshenv"
+
+  # 置于 ~/.bashrc 顶部，避免 Debian/Ubuntu 默认 .bashrc 顶部非交互 return 跳过 PATH 设置
+  tmp_rc="$(mktemp)"
   {
-    printf '\n'
     _node_shell_block bash
-  } >> "$rc"
+    printf '\n'
+    cat "$rc"
+  } > "$tmp_rc"
+  mv "$tmp_rc" "$rc"
+
   {
     printf '\n'
     _node_shell_block zsh
   } >> "$zshrc"
+
+  {
+    printf '\n'
+    _node_shell_block zsh
+  } >> "$zshenv"
+
   if ! grep -q 'source ~/.bashrc' "$profile" 2>/dev/null \
     && ! grep -q '\. ~/.bashrc' "$profile" 2>/dev/null; then
     cat >> "$profile" <<'EOF'
 
 [[ -f ~/.bashrc ]] && . ~/.bashrc
 EOF
-    chown "${DEVOPS_USER}:${DEVOPS_USER}" "$profile"
   fi
+
+  chmod 0644 "$rc" "$profile" "$zshrc" "$zshenv" 2>/dev/null || true
+  chown "${DEVOPS_USER}:${grp}" "$rc" "$profile" "$zshrc" "$zshenv"
+
   if [[ -f /etc/zshenv ]]; then
     _node_strip_shell_block /etc/zshenv
     {
       printf '\n'
       _node_shell_block zsh
     } >> /etc/zshenv
+    chmod 0644 /etc/zshenv 2>/dev/null || true
   fi
-  ok "已写入 ${DEVOPS_USER} shell 配置（fnm env）"
+  if [[ -d /etc/zsh ]]; then
+    touch /etc/zsh/zshenv
+    _node_strip_shell_block /etc/zsh/zshenv
+    {
+      printf '\n'
+      _node_shell_block zsh
+    } >> /etc/zsh/zshenv
+    chmod 0644 /etc/zsh/zshenv 2>/dev/null || true
+  fi
+  ok "已写入 ${DEVOPS_USER} shell 配置（fnm PATH / ~/.zshenv）"
 }
 
 _node_prepare_devops_fnm_data() {
-  local home
+  local home grp
   home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
   [[ -n "$home" && -d "$home" ]] || die "devops 家目录不存在: ${DEVOPS_USER}"
+  grp="$(id -gn "${DEVOPS_USER}" 2>/dev/null || printf '%s' "${DEVOPS_USER}")"
   mkdir -p "${home}/.local/share/fnm" "${home}/.local/state/fnm_multishells"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${home}/.local"
+  chown -R "${DEVOPS_USER}:${grp}" "${home}/.local"
 }
 
 _node_run_devops() {
@@ -218,9 +273,31 @@ _node_linux_arch() {
   esac
 }
 
+# 按 JSON 对象分隔符 RS="{" 解析版本，同时兼容多行与单行压缩版 index.json
+_node_parse_index_version() {
+  local major="$1" idx_file="$2"
+  [[ -f "$idx_file" ]] || return 1
+  major="${major#v}"
+  awk -v RS='{' -v m="v${major}." -v exact="v${major}" '
+    match($0, /"version"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+"/) {
+      v = substr($0, RSTART, RLENGTH)
+      sub(/.*"v/, "v", v)
+      sub(/".*/, "", v)
+      if (v == exact || index(v, m) == 1) {
+        print v
+        exit
+      }
+    }
+  ' "$idx_file"
+}
+
+_NODE_VERIFIED_FULL=""
+
 _node_verify_dist_checksum() {
   local major="${1:-${NODE_VERSION:-22}}" mirror arch full idx sums tar expect got tmpd
+  _NODE_VERIFIED_FULL=""
   mirror="$(_node_dist_mirror)"
+  mirror="${mirror%/}"
   arch="$(_node_linux_arch)" || { warn "当前架构无 Node 官方校验文件，跳过 Node 发行包校验"; return 0; }
   tmpd="$(mktemp -d)"
   idx="${tmpd}/index.json"
@@ -229,15 +306,7 @@ _node_verify_dist_checksum() {
     rm -rf "$tmpd"
     die "下载 Node index.json 失败"
   fi
-  full="$(awk -v m="v${major}." '
-    {
-      if (match($0, /"version":[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+"/)) {
-        v=substr($0, RSTART, RLENGTH)
-        gsub(/.*"v/, "v", v); gsub(/".*/, "", v)
-        if (index(v, m) == 1) { print v; exit }
-      }
-    }
-  ' "$idx")"
+  full="$(_node_parse_index_version "$major" "$idx")"
   [[ -n "$full" ]] || { rm -rf "$tmpd"; die "无法解析 Node ${major} 的完整版本号"; }
   fetch_url "${mirror}/${full}/SHASUMS256.txt" "$sums" || { rm -rf "$tmpd"; die "下载 Node SHASUMS256.txt 失败"; }
   tar="node-${full}-linux-${arch}.tar.xz"
@@ -247,7 +316,23 @@ _node_verify_dist_checksum() {
   got="$(_node_sha256_file "${tmpd}/${tar}")" || { rm -rf "$tmpd"; die "缺少 sha256sum/shasum，无法校验 Node 发行包"; }
   [[ "$got" = "$expect" ]] || { rm -rf "$tmpd"; die "Node 发行包校验和不匹配: ${tar}"; }
   rm -rf "$tmpd"
+  _NODE_VERIFIED_FULL="$full"
   ok "Node ${full} 发行包校验通过"
+}
+
+_node_enable_corepack() {
+  local reg_env=""
+  if [[ -n "${NPM_REGISTRY:-}" ]]; then
+    reg_env="COREPACK_NPM_REGISTRY=$(printf '%q' "${NPM_REGISTRY}") "
+  fi
+  info "启用 corepack（pnpm / yarn）..."
+  if ! devops_bash_c "${reg_env}COREPACK_DEFAULT_TO_LATEST=0 corepack enable" >/dev/null 2>&1; then
+    _node_run_devops "npm install -g corepack && ${reg_env}COREPACK_DEFAULT_TO_LATEST=0 corepack enable"
+  fi
+  if ! devops_bash_c 'command -v pnpm >/dev/null 2>&1 && command -v yarn >/dev/null 2>&1'; then
+    _node_run_devops "npm install -g pnpm yarn"
+  fi
+  ok "包管理器已就绪: npm / pnpm / yarn"
 }
 
 install_node() {
@@ -262,11 +347,13 @@ install_node() {
     setup_devops_user
   fi
 
-  run_pkg install -y curl unzip 2>/dev/null || true
+  _node_ensure_extract_tools
 
   if ! is_fnm_ok; then
     _node_install_fnm_binary
   else
+    [[ -d "${FNM_BIN_DIR}" ]] && chmod 0755 "${FNM_BIN_DIR}" 2>/dev/null || true
+    [[ -f "${FNM_BIN_DIR}/fnm" ]] && chmod 0755 "${FNM_BIN_DIR}/fnm" 2>/dev/null || true
     ok "fnm 已存在: $(command -v fnm 2>/dev/null || echo "${FNM_BIN_DIR}/fnm")"
   fi
 
@@ -275,11 +362,24 @@ install_node() {
 
   info "安装 Node.js ${NODE_VERSION}（用户 ${DEVOPS_USER}）..."
   _node_verify_dist_checksum "$NODE_VERSION"
-  _node_run_devops "fnm install ${NODE_VERSION} && fnm default ${NODE_VERSION}"
+  local target_ver="${_NODE_VERIFIED_FULL:-${NODE_VERSION}}"
+  _node_run_devops "fnm install $(printf '%q' "$target_ver") && fnm default $(printf '%q' "$target_ver")"
   apply_npm_registry
+  _node_enable_corepack
+
+  # 若已标记安装过 PM2 但切换新 Node 版本后新环境无 pm2，自动迁移补装并刷新 systemd 自启单元
+  if [[ -f "${PM2_MARKER:-/etc/pm2-init.done}" ]] && ! devops_bash_c 'command -v pm2 >/dev/null 2>&1'; then
+    info "检测到新 Node 版本尚未安装 PM2，自动补装..."
+    _node_run_devops "npm install -g pm2@6.0.8"
+    if declare -F _pm2_setup_startup >/dev/null 2>&1; then
+      _pm2_setup_startup || warn "PM2 systemd 单元刷新失败，请重新执行 init.sh install pm2"
+    fi
+  fi
+
   ok "Node.js: $(devops_bash_c 'node -v' 2>/dev/null || echo '?')"
 
   : > "$NODE_MARKER"
+  chmod 0644 "$NODE_MARKER" 2>/dev/null || true
   ok "Node.js 就绪"
 }
 
@@ -294,8 +394,10 @@ uninstall_node() {
   if id "${DEVOPS_USER}" &>/dev/null; then
     local home
     home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
-    _node_strip_shell_block "${home}/.bashrc" "${home}/.zshrc" /etc/zshenv
+    _node_strip_shell_block "${home}/.bashrc" "${home}/.zshrc" "${home}/.zshenv" /etc/zshenv /etc/zsh/zshenv
     rm -rf "${home}/.local/share/fnm" "${home}/.local/state/fnm_multishells" "${home}/.fnm" 2>/dev/null || true
+  else
+    _node_strip_shell_block /etc/zshenv /etc/zsh/zshenv
   fi
 
   rm -rf "${FNM_BIN_DIR}" /usr/local/bin/fnm "$NODE_MARKER" 2>/dev/null || true
