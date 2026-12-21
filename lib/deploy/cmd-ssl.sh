@@ -42,15 +42,20 @@ usage() {
 用法: $0 <命令> [选项]
 
 命令:
-  add       部署新站点（无参数进入交互模式）
-  update    更新已有站点（有 .git 则 pull；Laravel：composer、migrate、optimize、Horizon）
-            已有站点可 --webhook=release|tag 恢复/更新 Webhook 配置；--webhook-only 仅写配置
-  rollback  回退到历史部署版本（webhook/自动部署前会保留快照）
-  webhook   Webhook 自动部署（enable | disable | setup | serve | list）
-  remove    移除站点（Caddy、SSL、crontab、Horizon、代码）
-  list      列出已部署站点
-  status    站点运行状态（本机 curl、容器、证书、日志；可加 --all）
-  ssl       SSL 证书签发/续期
+  add          部署新站点（无参数进入交互模式）
+  update       更新已有站点（有 .git 则 pull；Laravel：composer、migrate、optimize、Horizon）
+               已有站点可 --webhook=release|tag 恢复/更新 Webhook 配置；--webhook-only 仅写配置
+  rollback     回退到历史部署版本（webhook/自动部署或手动 backup 快照）
+  backup       手动创建站点代码 + 数据库完整快照并记入 history.tsv（可用 rollback 一键恢复）
+  logs         聚合查看站点日志（--source=all|deploy|caddy|app|webhook --lines=N [-f|--follow]）
+  restart      按站点类型优雅重启/重载运行时与 Caddy（laravel | pm2 | spring | frontend）
+  maintenance  站点网关级维护模式开关（maintenance [--domain=...] <on|off|status>）
+  doctor       站点深度健康巡检与自愈（doctor [--domain=...] [--fix] [--json]）
+  webhook      Webhook 自动部署（enable | disable | setup | serve | list）
+  remove       移除站点（Caddy、SSL、crontab、Horizon、代码）
+  list         列出已部署站点（支持 --json）
+  status       站点运行状态（本机 curl、容器、证书、日志；支持 --all 与 --json）
+  ssl          SSL 证书签发/续期
 
 选项:
   --domain=域名         站点域名
@@ -120,11 +125,29 @@ usage() {
   --drop-db             remove 时一并删除该站点的数据库与独占用户（若他站共享则自动跳过）
   --purge-code          remove 时一并删除 ${DATA_DIR:-/data/docker-lnmp}/www/<域名> 代码目录
   --all                 status：检查 caddy/sites 中全部站点（简略；详单用 --domain）
+  --json                list / status / doctor：向 stdout 输出纯净 JSON（便于 jq 与监控脚本解析）
+  --fix                 doctor：自动修复目录/配置文件/证书密钥/Laravel storage 等权限漂移
+  --note=备注           backup：记录到部署历史的备份说明 [默认: manual]
+  --source=来源         logs：all | deploy | caddy | app | webhook [默认: all]
+  --lines=N             logs：每个日志源显示的末尾行数（正整数）[默认: 100]
+  -f, --follow          logs：实时追踪目标日志文件或容器日志流
 
 示例:
   $0 add --domain=api.example.com --git=git@gitee.com:user/repo.git --git-branch=develop --need-db=y --db-name=app --db-password=secret
   $0 update --domain=api.example.com
   $0 update --domain=api.example.com --git-ref=v1.2.0
+  $0 backup --domain=api.example.com --note=pre-upgrade
+  $0 rollback --domain=api.example.com --rollback-to=1
+  $0 logs --domain=api.example.com --source=all --lines=100
+  $0 logs --domain=api.example.com --source=app -f
+  $0 restart --domain=api.example.com
+  $0 maintenance --domain=api.example.com on
+  $0 maintenance --domain=api.example.com status
+  $0 maintenance --domain=api.example.com off
+  $0 doctor --fix
+  $0 doctor --domain=api.example.com --json
+  $0 list --json
+  $0 status --all --json
   $0 update --domain=www.example.com --webhook=release --webhook-release-name=production --git=git@github.com:org/repo.git --webhook-only
   $0 webhook enable --domain=www.example.com --webhook=release --webhook-release-name=production --git=git@github.com:org/repo.git
   $0 webhook setup

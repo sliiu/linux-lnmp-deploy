@@ -58,6 +58,10 @@ mkdir -p "$WWW_ROOT" "$NGINX_CONF" "$CADDY_SITES" "$SSL_DIR" "${DATA_DIR}/logs"
 . "${ROOT}/lib/deploy/cmd-ssl.sh"
 # shellcheck disable=SC1091
 . "${ROOT}/lib/deploy/cmd-webhook.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/deploy/cmd-doctor.sh"
+# shellcheck disable=SC1091
+. "${ROOT}/lib/deploy/cmd-ops.sh"
 
 fail=0
 fail_msg() {
@@ -460,6 +464,482 @@ tx_trap_marker="${TEST_BASE}/parent-trap-fired"
   _run_errexit_tx true
 )
 [[ ! -e "$tx_trap_marker" ]] || fail_msg "_run_errexit_tx subshell must not prematurely fire parent _LIB_EXIT_PREV trap"
+
+# ─── 12. New CLI flags validation (--json, --fix, --note, --source, --lines, -f/--follow) ───
+(
+  reset_menu_deploy_state
+  parse_args --domain=fe.example.com --json --fix --note "pre-upgrade v2" --source=app --lines=25 -f
+  [[ "$OUTPUT_JSON" -eq 1 && "$DOCTOR_JSON" -eq 1 && "$DOCTOR_FIX" -eq 1 \
+     && "$BACKUP_NOTE" == "pre-upgrade v2" && "$LOG_SOURCE" == "app" \
+     && "$LOG_LINES" == "25" && "$LOG_FOLLOW" -eq 1 ]]
+) || fail_msg "new CLI flags (--json/--fix/--note/--source/--lines/-f) parsed incorrectly"
+
+assert_fail "--lines=0 rejected" bash -c '
+  . "'"${ROOT}"'/lib/common.sh"
+  . "'"${ROOT}"'/lib/deploy/tools.sh"
+  . "'"${ROOT}"'/lib/deploy/pm2.sh"
+  . "'"${ROOT}"'/lib/deploy/webhook.sh"
+  . "'"${ROOT}"'/lib/deploy/cmd-add.sh"
+  parse_args --lines=0
+' >/dev/null 2>&1
+
+assert_fail "--lines command injection rejected" bash -c '
+  . "'"${ROOT}"'/lib/common.sh"
+  . "'"${ROOT}"'/lib/deploy/tools.sh"
+  . "'"${ROOT}"'/lib/deploy/pm2.sh"
+  . "'"${ROOT}"'/lib/deploy/webhook.sh"
+  . "'"${ROOT}"'/lib/deploy/cmd-add.sh"
+  parse_args "--lines=10;id"
+' >/dev/null 2>&1
+
+assert_fail "--source invalid value rejected" bash -c '
+  . "'"${ROOT}"'/lib/common.sh"
+  . "'"${ROOT}"'/lib/deploy/tools.sh"
+  . "'"${ROOT}"'/lib/deploy/pm2.sh"
+  . "'"${ROOT}"'/lib/deploy/webhook.sh"
+  . "'"${ROOT}"'/lib/deploy/cmd-add.sh"
+  parse_args --source=system
+' >/dev/null 2>&1
+
+assert_fail "--note containing pipe rejected" bash -c '
+  . "'"${ROOT}"'/lib/common.sh"
+  . "'"${ROOT}"'/lib/deploy/tools.sh"
+  . "'"${ROOT}"'/lib/deploy/pm2.sh"
+  . "'"${ROOT}"'/lib/deploy/webhook.sh"
+  . "'"${ROOT}"'/lib/deploy/cmd-add.sh"
+  parse_args "--note=bad|pipe"
+' >/dev/null 2>&1
+
+# ─── 13. maintenance on/status/off, webhook passthrough, .caddy regen persistence & atomic rollback ───
+maint_dom="fe.example.com"
+maint_cf="$(site_caddy_file "$maint_dom")"
+WEBHOOK_PUBLIC_MODE="nginx"
+WEBHOOK_PROXY_DOMAIN="$maint_dom"
+WEBHOOK_PATH="/hooks"
+WEBHOOK_PORT="9080"
+gen_caddy_frontend "$maint_dom" ""
+_caddy_backup_commit
+
+(
+  reset_menu_deploy_state
+  cmd_maintenance --domain="$maint_dom" on >/dev/null
+) || fail_msg "maintenance on failed"
+
+[[ -f "$(site_maintenance_file "$maint_dom")" ]] || fail_msg "maintenance file was not created"
+grep -Fq "# deploy-site maintenance BEGIN" "$maint_cf" || fail_msg "maintenance BEGIN marker missing in .caddy"
+grep -Fq "# deploy-site webhook-proxy BEGIN" "$maint_cf" || fail_msg "webhook-proxy block lost during maintenance on"
+grep -Fq 'not path /hooks /hooks/*' "$maint_cf" || fail_msg "maintenance matcher must exclude @deploy_site_webhook path"
+grep -Fq '{"error":"Service Temporarily Unavailable","maintenance":true}' "$maint_cf" || fail_msg "503 JSON body missing"
+grep -Fq 'header Retry-After "60"' "$maint_cf" || fail_msg "Retry-After 60 header missing"
+
+# Verify webhook-proxy handle appears BEFORE maintenance handle in .caddy
+wh_end_line="$(grep -n "# deploy-site webhook-proxy END" "$maint_cf" | head -n1 | cut -d: -f1)"
+mt_beg_line="$(grep -n "# deploy-site maintenance BEGIN" "$maint_cf" | head -n1 | cut -d: -f1)"
+[[ -n "$wh_end_line" && -n "$mt_beg_line" && "$wh_end_line" -lt "$mt_beg_line" ]] \
+  || fail_msg "webhook-proxy block must precede maintenance block so @deploy_site_webhook stays reachable"
+
+# Regenerating .caddy (as during update/ssl) must preserve maintenance block while .maintenance exists
+gen_caddy_frontend "$maint_dom" ""
+_caddy_backup_commit
+grep -Fq "# deploy-site maintenance BEGIN" "$maint_cf" \
+  || fail_msg "regenerating .caddy lost active maintenance block"
+grep -Fq "# deploy-site webhook-proxy BEGIN" "$maint_cf" \
+  || fail_msg "regenerating .caddy lost active webhook-proxy block"
+
+maint_status_out="$(reset_menu_deploy_state; cmd_maintenance --domain="$maint_dom" status)"
+[[ "$maint_status_out" == *"[维护中]"* ]] || fail_msg "maintenance status did not show [维护中]"
+
+list_text_out="$(reset_menu_deploy_state; _devops_crontab() { return 0; }; cmd_list)"
+[[ "$list_text_out" == *"[维护中]"* ]] || fail_msg "cmd_list terminal output did not display [维护中]"
+
+# Atomic rollback if caddy_validate fails during maintenance off
+snap_maint_caddy="$(cat "$maint_cf")"
+if (
+  reset_menu_deploy_state
+  caddy_validate() { return 1; }
+  cmd_maintenance --domain="$maint_dom" off >/dev/null 2>&1
+); then
+  fail_msg "maintenance off should fail when caddy_validate fails"
+fi
+[[ -f "$(site_maintenance_file "$maint_dom")" ]] \
+  || fail_msg "failed maintenance off must atomically restore .maintenance file"
+assert_eq "$snap_maint_caddy" "$(cat "$maint_cf")" \
+  "failed maintenance off must atomically restore .caddy file"
+
+# Normal maintenance off restores traffic
+(
+  reset_menu_deploy_state
+  cmd_maintenance --domain="$maint_dom" off >/dev/null
+) || fail_msg "maintenance off failed"
+[[ ! -e "$(site_maintenance_file "$maint_dom")" ]] || fail_msg ".maintenance marker remained after off"
+if grep -Fq "# deploy-site maintenance" "$maint_cf"; then
+  fail_msg "maintenance block remained in .caddy after off"
+fi
+grep -Fq "# deploy-site webhook-proxy BEGIN" "$maint_cf" \
+  || fail_msg "maintenance off must preserve webhook-proxy block"
+
+# Atomic rollback if caddy_validate fails during maintenance on
+snap_normal_caddy="$(cat "$maint_cf")"
+if (
+  reset_menu_deploy_state
+  caddy_validate() { return 1; }
+  cmd_maintenance --domain="$maint_dom" on >/dev/null 2>&1
+); then
+  fail_msg "maintenance on should fail when caddy_validate fails"
+fi
+[[ ! -e "$(site_maintenance_file "$maint_dom")" ]] \
+  || fail_msg "failed maintenance on must remove newly created .maintenance file"
+assert_eq "$snap_normal_caddy" "$(cat "$maint_cf")" \
+  "failed maintenance on must restore pre-maintenance .caddy"
+
+WEBHOOK_PUBLIC_MODE="local"
+WEBHOOK_PROXY_DOMAIN=""
+
+# ─── 14. list --json & status --all --json (pure JSON + accurate fields) ───
+# Replace section-4 0-byte stub cert on spa.example.com with a realistic CN=placeholder cert
+openssl req -x509 -nodes -days 1 -newkey rsa:2048 \
+  -keyout "${SSL_DIR}/spa.example.com/spa.example.com.key" \
+  -out "${SSL_DIR}/spa.example.com/fullchain.cer" \
+  -subj "/CN=placeholder" >/dev/null 2>&1
+chmod 640 "${SSL_DIR}/spa.example.com/spa.example.com.key"
+
+mkdir -p "${WWW_ROOT}/lv.example.com/public" "${WWW_ROOT}/lv.example.com/storage/logs" "${WWW_ROOT}/lv.example.com/bootstrap/cache"
+printf '<?php echo "ok";\n' > "${WWW_ROOT}/lv.example.com/public/index.php"
+printf '<?php\n' > "${WWW_ROOT}/lv.example.com/artisan"
+printf 'APP_NAME="Demo \"Quote\" App"\nAPP_KEY=base64:dGVzdA==\n' > "${WWW_ROOT}/lv.example.com/.env"
+write_site_type_file "lv.example.com" "laravel"
+_write_site_meta_atomic "${NGINX_CONF}/lv.example.com.tls-mode" "file" 664
+gen_caddy_laravel "lv.example.com"
+_caddy_backup_commit
+mkdir -p "${SSL_DIR}/lv.example.com"
+openssl req -x509 -nodes -days 45 -newkey rsa:2048 \
+  -keyout "${SSL_DIR}/lv.example.com/lv.example.com.key" \
+  -out "${SSL_DIR}/lv.example.com/fullchain.cer" \
+  -subj "/CN=lv.example.com" >/dev/null 2>&1
+chmod 640 "${SSL_DIR}/lv.example.com/lv.example.com.key"
+
+git -C "${WWW_ROOT}/lv.example.com" init -q -b main 2>/dev/null || {
+  git -C "${WWW_ROOT}/lv.example.com" init -q
+  git -C "${WWW_ROOT}/lv.example.com" checkout -q -b main
+}
+git -C "${WWW_ROOT}/lv.example.com" config user.email "ci@example.com"
+git -C "${WWW_ROOT}/lv.example.com" config user.name "CI"
+git -C "${WWW_ROOT}/lv.example.com" add public/index.php
+git -C "${WWW_ROOT}/lv.example.com" commit -q -m "initial commit"
+lv_expected_sha="$(git -C "${WWW_ROOT}/lv.example.com" rev-parse --short=7 HEAD)"
+
+cat > "$(site_webhook_file "lv.example.com")" <<'EOF'
+enabled=1
+mode=tag
+git_repo=git@github.com:org/lv-app.git
+secret=supersecret
+EOF
+chmod 640 "$(site_webhook_file "lv.example.com")"
+
+# Put fe.example.com in maintenance for JSON assertion
+cmd_maintenance --domain="fe.example.com" on >/dev/null
+
+list_json_out="$(
+  export DEPLOY_LOG_TEE=1
+  reset_menu_deploy_state
+  _devops_crontab() { return 0; }
+  container_ok() { [[ "$1" == "lnmp-php" ]]; }
+  parse_args --json
+  cmd_list
+)"
+printf '%s\n' "$list_json_out" | python3 -m json.tool >/dev/null \
+  || fail_msg "list --json did not produce valid JSON"
+
+python3 - "$list_json_out" "$lv_expected_sha" <<'PY' || fail_msg "list --json field assertions failed"
+import json, sys
+data = json.loads(sys.argv[1])
+want_sha = sys.argv[2]
+assert data["count"] >= 2, data
+by_dom = {s["domain"]: s for s in data["sites"]}
+assert "lv.example.com" in by_dom, by_dom.keys()
+lv = by_dom["lv.example.com"]
+assert lv["type"] == "laravel", lv
+assert lv["ssl_mode"] == "file", lv
+assert isinstance(lv["ssl_days_left"], int) and 40 <= lv["ssl_days_left"] <= 46, lv
+assert lv["git_branch"] == "main", lv
+assert lv["git_sha"] == want_sha, lv
+assert lv["webhook_enabled"] is True and lv["webhook_mode"] == "tag", lv
+assert lv["maintenance"] is False, lv
+assert lv["healthy"] is True, lv
+
+fe = by_dom["fe.example.com"]
+assert fe["type"] == "frontend", fe
+assert fe["maintenance"] is True, fe
+assert fe["health"] == "maintenance", fe
+PY
+
+status_json_out="$(
+  export DEPLOY_LOG_TEE=1
+  reset_menu_deploy_state
+  _devops_crontab() { return 0; }
+  container_ok() { [[ "$1" == "lnmp-php" || "$1" == "lnmp-redis" ]]; }
+  docker() {
+    if [[ "${1:-}" == "inspect" ]]; then
+      echo "running"
+      return 0
+    fi
+    return 0
+  }
+  _status_http_code() {
+    local host="$1" use_https="$2"
+    if [[ "$host" == "fe.example.com" && "$use_https" == "1" ]]; then
+      printf '503'
+    elif [[ "$use_https" == "1" ]]; then
+      printf '200'
+    else
+      printf '301'
+    fi
+  }
+  parse_args --all --json
+  cmd_status
+)"
+printf '%s\n' "$status_json_out" | python3 -m json.tool >/dev/null \
+  || fail_msg "status --all --json did not produce valid JSON"
+
+python3 - "$status_json_out" <<'PY' || fail_msg "status --all --json field assertions failed"
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["web_running"] is True, data
+assert data["containers"]["lnmp-php"] == "running", data["containers"]
+by_dom = {s["domain"]: s for s in data["sites"]}
+assert by_dom["lv.example.com"]["https_code"] == "200", by_dom["lv.example.com"]
+assert by_dom["fe.example.com"]["https_code"] == "503", by_dom["fe.example.com"]
+assert by_dom["fe.example.com"]["maintenance"] is True, by_dom["fe.example.com"]
+assert by_dom["fe.example.com"]["healthy"] is True, by_dom["fe.example.com"]
+PY
+
+cmd_maintenance --domain="fe.example.com" off >/dev/null
+
+# ─── 15. doctor --json detection (port conflict, expiring cert, .spring-env drift) & doctor --fix self-healing ───
+# Clean up earlier partial test artifacts so full-server doctor scan focuses on realistic state
+rm -f "${NGINX_CONF}/other.example.com.pm2-port" "${NGINX_CONF}/node.example.com.pm2-cmd"
+
+# Site sp.example.com (Spring) + pm2c.example.com (PM2) with conflicting port 3088
+write_site_type_file "sp.example.com" "spring"
+printf '3088\n' > "$(site_spring_port_file "sp.example.com")"
+printf 'JWT_SECRET=drift_test\nSERVER_PORT=3088\n' > "$(site_spring_env_file "sp.example.com")"
+chmod 664 "$(site_spring_env_file "sp.example.com")"
+gen_caddy_spring "sp.example.com" "3088"
+_caddy_backup_commit
+
+mkdir -p "${WWW_ROOT}/pm2c.example.com"
+printf '{"name":"pm2c","scripts":{"start":"node app.js"}}\n' > "${WWW_ROOT}/pm2c.example.com/package.json"
+write_site_type_file "pm2c.example.com" "pm2"
+printf '3088\n' > "$(site_pm2_port_file "pm2c.example.com")"
+gen_caddy_pm2 "pm2c.example.com" "3088"
+_caddy_backup_commit
+
+# Expiring self-signed cert (< 14 days) + drifted .key (0666) on fe.example.com
+mkdir -p "${SSL_DIR}/fe.example.com"
+_write_site_meta_atomic "${NGINX_CONF}/fe.example.com.tls-mode" "file" 664
+openssl req -x509 -nodes -days 5 -newkey rsa:2048 \
+  -keyout "${SSL_DIR}/fe.example.com/fe.example.com.key" \
+  -out "${SSL_DIR}/fe.example.com/fullchain.pem" \
+  -subj "/CN=fe.example.com" >/dev/null 2>&1
+chmod 666 "${SSL_DIR}/fe.example.com/fe.example.com.key"
+
+# Drift Laravel storage permissions to 0755 (non-group-writable)
+chmod 755 "${WWW_ROOT}/lv.example.com/storage" "${WWW_ROOT}/lv.example.com/bootstrap/cache"
+
+doc_rc=0
+doc_json_1="$(
+  reset_menu_deploy_state
+  parse_args --json
+  cmd_doctor
+)" || doc_rc=$?
+[[ "$doc_rc" -ne 0 ]] || fail_msg "doctor --json must return non-zero when port conflicts & secret perm drift exist"
+printf '%s\n' "$doc_json_1" | python3 -m json.tool >/dev/null \
+  || fail_msg "doctor --json output is not valid JSON"
+
+python3 - "$doc_json_1" <<'PY' || fail_msg "doctor --json did not detect expected issues"
+import json, sys
+rep = json.loads(sys.argv[1])
+assert rep["fail"] >= 3, rep
+by_id = {c["id"]: c for c in rep["checks"]}
+assert "port_conflict:3088" in by_id and by_id["port_conflict:3088"]["status"] == "fail", by_id
+assert "perms_secret_meta" in by_id and by_id["perms_secret_meta"]["status"] == "fail", by_id
+assert "ssl_expiry:fe.example.com" in by_id and by_id["ssl_expiry:fe.example.com"]["status"] == "warn", by_id
+assert "ssl_key_perms:fe.example.com" in by_id and by_id["ssl_key_perms:fe.example.com"]["status"] == "fail", by_id
+PY
+
+# Resolve cross-site port conflict, run doctor --fix, then re-verify doctor --json passes cleanly & idempotently
+printf '8088\n' > "$(site_spring_port_file "sp.example.com")"
+gen_caddy_spring "sp.example.com" "8088"
+_caddy_backup_commit
+
+doc_fix_json="$(
+  reset_menu_deploy_state
+  _pm2_devops_bash_c() { return 0; }
+  _pm2_get_app_status() { printf 'online'; }
+  parse_args --fix --json
+  cmd_doctor
+)" || fail_msg "doctor --fix --json should return 0 once unfixable port conflict is resolved"
+printf '%s\n' "$doc_fix_json" | python3 -m json.tool >/dev/null \
+  || fail_msg "doctor --fix --json output is not valid JSON"
+
+doc_recheck_json="$(
+  reset_menu_deploy_state
+  _pm2_devops_bash_c() { return 0; }
+  _pm2_get_app_status() { printf 'online'; }
+  parse_args --json
+  cmd_doctor
+)" || fail_msg "doctor --json recheck after --fix failed"
+printf '%s\n' "$doc_recheck_json" | python3 -m json.tool >/dev/null \
+  || fail_msg "doctor --json recheck output is not valid JSON"
+
+python3 - "$doc_fix_json" "$doc_recheck_json" <<'PY' || fail_msg "doctor --fix self-healing & idempotency assertions failed"
+import json, sys
+fixed_rep = json.loads(sys.argv[1])
+recheck_rep = json.loads(sys.argv[2])
+assert fixed_rep["fixed"] >= 2 and fixed_rep["fail"] == 0, fixed_rep
+assert recheck_rep["fail"] == 0 and recheck_rep["fixed"] == 0, recheck_rep
+by_id = {c["id"]: c for c in recheck_rep["checks"]}
+assert by_id["perms_secret_meta"]["status"] == "ok", by_id["perms_secret_meta"]
+assert by_id["ssl_key_perms:fe.example.com"]["status"] == "ok", by_id["ssl_key_perms:fe.example.com"]
+assert by_id["port_conflicts"]["status"] == "ok", by_id["port_conflicts"]
+assert by_id["laravel_perms:lv.example.com"]["status"] == "ok", by_id["laravel_perms:lv.example.com"]
+PY
+
+assert_eq "640" "$(_doctor_mode_octal "$(site_spring_env_file "sp.example.com")")" ".spring-env repaired to 0640"
+assert_eq "640" "$(_doctor_mode_octal "${SSL_DIR}/fe.example.com/fe.example.com.key")" ".key repaired to 0640"
+
+# ─── 16. backup --domain=... --note=pre-upgrade + rollback round-trip ───
+printf 'before-manual-upgrade\n' > "${WWW_ROOT}/fe.example.com/index.html"
+backup_out="$(
+  reset_menu_deploy_state
+  parse_args --domain=fe.example.com --note=pre-upgrade --yes
+  cmd_backup
+)" || fail_msg "cmd_backup --note=pre-upgrade failed"
+[[ "$backup_out" == *"pre-upgrade"* ]] || fail_msg "cmd_backup output missing backup note"
+grep -Fq "|manual|pre-upgrade|" "$(_webhook_history_file "fe.example.com")" \
+  || fail_msg "manual backup note not recorded in history.tsv"
+
+printf 'corrupted-after-upgrade\n' > "${WWW_ROOT}/fe.example.com/index.html"
+(
+  reset_menu_deploy_state
+  parse_args --domain=fe.example.com --yes
+  cmd_rollback >/dev/null 2>&1
+) || fail_msg "cmd_rollback to manual pre-upgrade backup failed"
+assert_eq "before-manual-upgrade" "$(cat "${WWW_ROOT}/fe.example.com/index.html")" \
+  "rollback should restore manual backup snapshot"
+
+# ─── 17. logs --domain=... --source=all --lines=15 & restart --domain=... ───
+mkdir -p "${DATA_DIR}/logs/lv.example.com" "${DATA_DIR}/logs/caddy"
+printf '[2026-12-21 12:00:00] deploy_marker_line_lv\n' > "${DATA_DIR}/logs/lv.example.com/2026-12-21.log"
+printf '[2026-12-21 12:01:00] production.ERROR: laravel_app_marker_line\n' > "${WWW_ROOT}/lv.example.com/storage/logs/laravel-2026-12-21.log"
+printf '[2026-12-21 12:02:00] horizon_worker_marker_line\n' > "${WWW_ROOT}/lv.example.com/storage/logs/horizon.log"
+printf '2026/12/21 12:03:00 caddy_access_marker_line lv.example.com\n' > "${DATA_DIR}/logs/caddy/lv.example.com.log"
+
+logs_out="$(
+  reset_menu_deploy_state
+  container_ok() { return 1; }
+  parse_args --domain=lv.example.com --source=all --lines=15
+  cmd_logs
+)" || fail_msg "cmd_logs --source=all --lines=15 failed"
+[[ "$logs_out" == *"deploy_marker_line_lv"* ]] || fail_msg "cmd_logs missing deploy log content"
+[[ "$logs_out" == *"laravel_app_marker_line"* ]] || fail_msg "cmd_logs missing laravel app log content"
+[[ "$logs_out" == *"horizon_worker_marker_line"* ]] || fail_msg "cmd_logs missing horizon log content"
+[[ "$logs_out" == *"caddy_access_marker_line"* ]] || fail_msg "cmd_logs missing caddy log content"
+
+assert_fail "cmd_logs rejects path traversal domain" bash -c '
+  export DEPLOY_HELP_ONLY=1 DATA_DIR="'"${DATA_DIR}"'" WWW_ROOT="'"${WWW_ROOT}"'" NGINX_CONF="'"${NGINX_CONF}"'" CADDY_SITES="'"${CADDY_SITES}"'" SSL_DIR="'"${SSL_DIR}"'"
+  . "'"${ROOT}"'/lib/common.sh"
+  . "'"${ROOT}"'/lib/deploy/tools.sh"
+  . "'"${ROOT}"'/lib/deploy/nginx.sh"
+  . "'"${ROOT}"'/lib/deploy/pm2.sh"
+  . "'"${ROOT}"'/lib/deploy/spring.sh"
+  . "'"${ROOT}"'/lib/deploy/webhook.sh"
+  . "'"${ROOT}"'/lib/deploy/cmd-add.sh"
+  . "'"${ROOT}"'/lib/deploy/cmd-ops.sh"
+  parse_args --domain=../etc/passwd --lines=10
+  cmd_logs
+' >/dev/null 2>&1
+
+# Test cmd_restart on frontend, laravel, spring, and error code propagation
+(
+  reset_menu_deploy_state
+  container_ok() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { echo "reloaded-fe" > "${TEST_BASE}/restart-fe.marker"; return 0; }
+  parse_args --domain=fe.example.com
+  cmd_restart >/dev/null
+) || fail_msg "cmd_restart frontend failed"
+[[ -f "${TEST_BASE}/restart-fe.marker" ]] || fail_msg "cmd_restart frontend did not reload Caddy"
+
+(
+  reset_menu_deploy_state
+  container_ok() { [[ "$1" == "lnmp-php" ]]; }
+  caddy_validate() { return 0; }
+  caddy_reload() { echo "reloaded-$1" > "${TEST_BASE}/restart-lv.marker"; return 0; }
+  parse_args --domain=lv.example.com
+  cmd_restart >/dev/null
+) || fail_msg "cmd_restart laravel failed"
+assert_eq "reloaded-lnmp-php" "$(cat "${TEST_BASE}/restart-lv.marker")" "cmd_restart laravel reloaded FrankenPHP"
+
+(
+  reset_menu_deploy_state
+  container_ok() { return 0; }
+  docker() {
+    case "${1:-}" in
+      inspect)
+        if [[ "$*" == *"lnmp.site"* ]]; then echo "sp.example.com"; else echo "running"; fi
+        return 0
+        ;;
+      restart)
+        echo "restarted-$2" > "${TEST_BASE}/restart-sp.marker"
+        return 0
+        ;;
+    esac
+    return 0
+  }
+  _spring_wait_ready() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  parse_args --domain=sp.example.com
+  cmd_restart >/dev/null
+) || fail_msg "cmd_restart spring failed"
+assert_eq "restarted-lnmp-spring-sp_dot_example_dot_com" "$(cat "${TEST_BASE}/restart-sp.marker")" \
+  "cmd_restart spring restarted container"
+
+(
+  reset_menu_deploy_state
+  container_ok() { return 0; }
+  _pm2_devops_bash_c() {
+    if [[ "$1" == *"pm2 describe"* ]]; then
+      return 0
+    fi
+    if [[ "$1" == *"pm2 reload"* ]]; then
+      echo "reloaded-pm2" > "${TEST_BASE}/restart-pm2.marker"
+      return 0
+    fi
+    return 0
+  }
+  _pm2_wait_app_online() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  parse_args --domain=pm2c.example.com
+  cmd_restart >/dev/null
+) || fail_msg "cmd_restart pm2 failed"
+assert_eq "reloaded-pm2" "$(cat "${TEST_BASE}/restart-pm2.marker")" \
+  "cmd_restart pm2 reloaded process"
+
+if (
+  reset_menu_deploy_state
+  container_ok() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 1; }
+  parse_args --domain=fe.example.com
+  cmd_restart >/dev/null 2>&1
+); then
+  fail_msg "cmd_restart must propagate non-zero exit code when caddy_reload fails"
+fi
+[[ ! -f "$(_webhook_lock_file "fe.example.com")" ]] \
+  || fail_msg "cmd_restart must release site lock even when restart fails"
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

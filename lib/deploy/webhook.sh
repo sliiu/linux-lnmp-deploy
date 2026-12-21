@@ -558,7 +558,8 @@ _webhook_acquire_lock() {
     _webhook_chown_devops -R "${ff}.lk"
     _WEBHOOK_MKDIR_LOCK="${ff}.lk"
   fi
-  holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
+  holder=""
+  [[ -f "$lf" ]] && holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
   if [[ -n "$holder" && "$holder" =~ ^[0-9]+$ && "$holder" != "$$" ]] && kill -0 "$holder" 2>/dev/null; then
     warn "站点 ${domain} 部署锁前序持有者 pid ${holder}"
   fi
@@ -571,9 +572,9 @@ _webhook_acquire_lock() {
 
 _webhook_release_lock() {
   local domain="$1"
-  local lf holder
+  local lf holder=""
   lf="$(_webhook_lock_file "$domain")"
-  holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
+  [[ -f "$lf" ]] && holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
   if [[ "$holder" = "$$" ]]; then
     rm -f "$lf" 2>/dev/null || true
   fi
@@ -625,8 +626,11 @@ _webhook_backup_site() {
   local ts bid hf meta st_now ref=""
   ts="$(date '+%Y%m%d%H%M%S')"
   bid="${WEBHOOK_HISTORY_DIR}/${domain}/${ts}_${version//\//_}"
+  if [[ -e "$bid" ]]; then
+    bid="${bid}_$$_${RANDOM:-0}"
+  fi
   hf="$(_webhook_history_file "$domain")"
-  mkdir -p "$bid" "$(dirname "$hf")" || { warn "无法创建备份目录 ${bid}"; return 1; }
+  mkdir -p "$bid" "$(dirname "$hf")" || { warn "无法创建备份目录 ${bid}" >&2; return 1; }
   chmod 700 "${WEBHOOK_HISTORY_DIR}" "$(dirname "$hf")" "$bid" 2>/dev/null || true
   _webhook_chown_devops "${WEBHOOK_HISTORY_DIR}" "$(dirname "$hf")"
 
@@ -635,23 +639,37 @@ _webhook_backup_site() {
   case "$st_now" in
     laravel|spring)
       if [[ -d "${site_dir}/.git" ]]; then
-        ref="$(_devops_git "$site_dir" rev-parse HEAD 2>/dev/null || true)"
+        ref="$(_devops_git "$site_dir" rev-parse HEAD 2>/dev/null || git -c "safe.directory=${site_dir}" -C "$site_dir" rev-parse HEAD 2>/dev/null || true)"
       fi
-      if [[ -z "$ref" ]]; then
-        warn "站点 ${domain} 预部署备份失败：无法记录 git_ref"
+      if [[ -n "$ref" ]] && ! _validate_git_ref "$ref"; then
+        ref=""
+      fi
+      if [[ -z "$ref" && "$version" != "manual" && ! -d "$site_dir" ]]; then
+        warn "站点 ${domain} 预部署备份失败：无法记录 git_ref" >&2
         rm -rf "$bid"
         return 1
       fi
-      _validate_git_ref "$ref" || { warn "站点 ${domain} 预部署备份失败：无效 git_ref"; rm -rf "$bid"; return 1; }
       if [[ "$st_now" = "laravel" ]] && declare -F dump_site_database >/dev/null 2>&1; then
-        dump_site_database "$domain" "${bid}/db.sql" || { warn "站点 ${domain} 预部署数据库备份失败"; rm -rf "$bid"; return 1; }
+        dump_site_database "$domain" "${bid}/db.sql" || { warn "站点 ${domain} 预部署数据库备份失败" >&2; rm -rf "$bid"; return 1; }
       fi
-      cat > "$meta" <<EOF
-mode=${mode}
-version=${version}
-git_ref=${ref}
-site_type=${st_now}
-EOF
+      if [[ "$version" = "manual" || -z "$ref" ]]; then
+        if [[ -d "$site_dir" ]]; then
+          mkdir -p "${bid}/snapshot" || { warn "无法创建 snapshot 目录" >&2; rm -rf "$bid"; return 1; }
+          if ! rsync -a --delete "${site_dir}/" "${bid}/snapshot/" 2>/dev/null; then
+            if ! cp -a "${site_dir}/." "${bid}/snapshot/"; then
+              warn "站点 ${domain} 快照备份失败" >&2
+              rm -rf "$bid"
+              return 1
+            fi
+          fi
+        fi
+      fi
+      {
+        printf 'mode=%s\n' "$mode"
+        printf 'version=%s\n' "$version"
+        [[ -n "$ref" ]] && printf 'git_ref=%s\n' "$ref"
+        printf 'site_type=%s\n' "$st_now"
+      } > "$meta"
       ;;
     *)
       cat > "$meta" <<EOF
@@ -660,10 +678,10 @@ version=${version}
 site_type=${st_now}
 EOF
       if [[ -d "$site_dir" ]]; then
-        mkdir -p "${bid}/snapshot" || { warn "无法创建 snapshot 目录"; rm -rf "$bid"; return 1; }
+        mkdir -p "${bid}/snapshot" || { warn "无法创建 snapshot 目录" >&2; rm -rf "$bid"; return 1; }
         if ! rsync -a --delete "${site_dir}/" "${bid}/snapshot/" 2>/dev/null; then
           if ! cp -a "${site_dir}/." "${bid}/snapshot/"; then
-            warn "站点 ${domain} 预部署备份失败"
+            warn "站点 ${domain} 预部署备份失败" >&2
             rm -rf "$bid"
             return 1
           fi
@@ -671,13 +689,13 @@ EOF
       fi
       ;;
   esac
-  [[ -f "$meta" ]] || { warn "写入备份 meta 失败"; rm -rf "$bid"; return 1; }
+  [[ -f "$meta" ]] || { warn "写入备份 meta 失败" >&2; rm -rf "$bid"; return 1; }
 
-  printf '%s|%s|%s|%s\n' "$ts" "$version" "$mode" "$bid" >> "$hf" || { warn "写入部署历史失败"; rm -rf "$bid"; return 1; }
+  printf '%s|%s|%s|%s\n' "$ts" "$version" "$mode" "$bid" >> "$hf" || { warn "写入部署历史失败" >&2; rm -rf "$bid"; return 1; }
   chmod 600 "$hf" 2>/dev/null || true
   _webhook_chown_devops "$hf"
   _webhook_chown_devops -R "$bid"
-  _webhook_trim_history "$domain" || warn "清理过期备份目录失败"
+  _webhook_trim_history "$domain" || warn "清理过期备份目录失败" >&2
   printf '%s' "$bid"
 }
 
@@ -726,11 +744,20 @@ _webhook_restore_backup() {
   st="$(_webhook_read_kv "$meta" site_type)"
   [[ -n "$st" ]] || st="$(_site_type_for_domain "$domain")"
   if [[ "$st" = "laravel" || "$st" = "spring" ]]; then
-    local ref; ref="$(_webhook_read_kv "$meta" git_ref)"
-    [[ -n "$ref" ]] || die "备份无 git_ref"
-    _validate_git_ref "$ref" || die "无效 git ref: ${ref}"
-    [[ -d "${site_dir}/.git" ]] || die "站点无 .git，无法回退 git ref"
-    _git_fetch_checkout "$site_dir" "$ref"
+    if [[ -d "${backup_dir}/snapshot" ]]; then
+      mkdir -p "$site_dir"
+      if ! rsync -aI --delete "${backup_dir}/snapshot/" "${site_dir}/" 2>/dev/null; then
+        find "$site_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || die "清理站点目录失败"
+        cp -a "${backup_dir}/snapshot/." "${site_dir}/" || die "恢复站点备份文件失败"
+      fi
+      chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
+    else
+      local ref; ref="$(_webhook_read_kv "$meta" git_ref)"
+      [[ -n "$ref" ]] || die "备份无 git_ref 或 snapshot"
+      _validate_git_ref "$ref" || die "无效 git ref: ${ref}"
+      [[ -d "${site_dir}/.git" ]] || die "站点无 .git，无法回退 git ref"
+      _git_fetch_checkout "$site_dir" "$ref"
+    fi
     if [[ "$st" = "laravel" && -f "${backup_dir}/db.sql" ]] && declare -F restore_site_database >/dev/null 2>&1; then
       restore_site_database "$domain" "${backup_dir}/db.sql" || die "回退站点数据库失败"
     fi
@@ -2534,6 +2561,9 @@ _caddy_strip_webhook_proxy() {
   fix_nginx_conf_d_file "$tmp"
   mv "$tmp" "$conf"
   fix_nginx_conf_d_file "$conf"
+  if grep -Fq "# deploy-site maintenance BEGIN" "$conf" 2>/dev/null && declare -F _caddy_merge_maintenance >/dev/null 2>&1; then
+    _caddy_merge_maintenance "$conf"
+  fi
 }
 
 _caddy_webhook_proxy_block() {
@@ -2589,6 +2619,9 @@ _caddy_merge_webhook_proxy() {
   fix_nginx_conf_d_file "$out_tmp"
   mv "$out_tmp" "$conf"
   fix_nginx_conf_d_file "$conf"
+  if grep -Fq "# deploy-site maintenance BEGIN" "$conf" 2>/dev/null && declare -F _caddy_merge_maintenance >/dev/null 2>&1; then
+    _caddy_merge_maintenance "$conf"
+  fi
 }
 
 _webhook_gen_standalone_caddy() {
