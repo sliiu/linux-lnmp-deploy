@@ -138,6 +138,28 @@ assert_fail "reject missing value before next flag" "$BASH_BIN" -c '
   _init_parse_cli_args install ssh --ssh-port --yes 2>/dev/null
 ' _ "$ROOT"
 
+update_java_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2"
+    DATA_DIR="${TMP}/java-upd-data"
+    . "${ROOT}/lib/common.sh"
+    . "${ROOT}/lib/init/accounts.sh"
+    . "${ROOT}/lib/init/interactive.sh"
+    eval "$(awk "/^_init_assert_no_newline\(\)/,/^main \"\\\$@\"/" "${ROOT}/init.sh" | sed "\$d")"
+    id() { if [[ "${1:-}" = "-u" ]]; then echo 0; else command id "$@"; fi; }
+    conf_load() { return 0; }
+    conf_save() { return 0; }
+    _init_ensure_logs_dir_perms() { return 0; }
+    _fix_alinux4_docker_repo() { return 0; }
+    JAVA_CALL_ARG="<none>"
+    install_java() { JAVA_CALL_ARG="${1:-<empty>}"; }
+    main update java
+    printf "%s" "$JAVA_CALL_ARG"
+  ' _ "$ROOT" "$TMP_ROOT"
+)"
+assert_eq "init.sh update java dispatches install_java update" "$update_java_probe" "update"
+
 # ── 4. config.sh 契约：LNMP_SERVICES 默认为空、环境变量 LNMP_DATA_DIR 优先级、secrets 0600、不污染 umask ──
 conf_probe="$(
   "$BASH_BIN" -c '

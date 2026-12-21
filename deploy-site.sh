@@ -147,7 +147,7 @@ elif [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 && "$(id -u)" -ne 0 ]]; then
 else
   mkdir -p "${DATA_DIR}/logs" 2>/dev/null || true
   if id "${DEVOPS_USER:-devops}" &>/dev/null; then
-    chown "root:${DEVOPS_USER:-devops}" "${DATA_DIR}/logs" 2>/dev/null || true
+    chown "root:$(_devops_primary_group)" "${DATA_DIR}/logs" 2>/dev/null || true
     chmod 2770 "${DATA_DIR}/logs" 2>/dev/null || true
   else
     chmod 700 "${DATA_DIR}/logs" 2>/dev/null || true

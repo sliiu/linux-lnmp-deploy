@@ -221,7 +221,7 @@ sudo ./init.sh install java --java-image=eclipse-temurin:21.0.6_7-jre
 
 - **全新安装**：多选里 Java 运行时默认不勾。回车仍是 Docker + FrankenPHP。没有单独的「Spring 栈」预设。勾选 Java 且本机还没有 Docker 时，会补上 Docker。
 - **状态**：`sudo ./init.sh status` 用 `docker image inspect` 显示这四张镜像是否已在本机。
-- **卸载**：删掉 Spring 容器（`lnmp.role=spring` 或名称 `lnmp-spring-*`），清掉配置里的镜像名和 `/etc/java-init.done`。若以前装过宿主机 JDK，会删掉 `/opt/java`、`/opt/maven`、`/opt/gradle`，并停掉带 `# lnmp-spring-site` 标记的旧 systemd 单元。不 `docker rmi`，不删站点代码。
+- **卸载**：删掉 Spring 容器（`lnmp.role=spring` 或名称 `lnmp-spring-*`），清掉配置里的镜像名和 `/etc/java-init.done`。若历史目录 `/opt/java`、`/opt/maven`、`/opt/gradle` 带有本工具写入的 `.lnmp-managed` 归属标记则一并清理（不触碰无标记的宿主机自建目录），并停掉带 `# lnmp-spring-site` 标记的旧 systemd 单元。不 `docker rmi`，不删站点代码。
 
 ### saferm（安全删除）
 

@@ -58,6 +58,8 @@ _run_errexit_tx() {
     # shellcheck disable=SC2034
     _LIB_TMP_FOR_CLEANUP=""
     # shellcheck disable=SC2034
+    _LIB_EXIT_PREV=""
+    # shellcheck disable=SC2034
     _CMD_UPDATE_RESTORE=0
     trap '_lib_cleanup_run' EXIT
     "$@"
@@ -662,7 +664,7 @@ fix_laravel_readable_for_web() {
       setfacl -m "u:${PHP_C_UID}:r" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
     fi
     if [[ -d "${base}/storage" ]]; then
-      chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+      chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
       find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
       find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
       setfacl -R  -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true

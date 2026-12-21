@@ -178,7 +178,38 @@ acme_tmp="$(mktemp /tmp/lnmp-acme-dns.XXXXXX)"
 printf 'CF_Token=abc\n' > "$acme_tmp"
 assert_ok "allow acme exec with /tmp/lnmp-acme-dns.* env-file" \
   run_lnmp_docker_check exec --env-file "$acme_tmp" lnmp-acme acme.sh --issue -d api.example.com
+assert_ok "allow acme --install-cert with --reloadcmd true" \
+  run_lnmp_docker_check exec lnmp-acme acme.sh --install-cert -d api.example.com --reloadcmd true
+assert_fail "reject non-acme.sh command on lnmp-acme" \
+  run_lnmp_docker_check exec lnmp-acme sh -c 'id'
+assert_fail "reject arbitrary --reloadcmd shell hook on lnmp-acme" \
+  run_lnmp_docker_check exec lnmp-acme acme.sh --install-cert -d api.example.com --reloadcmd 'cp /bin/sh /www/suid'
+assert_fail "reject --post-hook shell command on lnmp-acme" \
+  run_lnmp_docker_check exec lnmp-acme acme.sh --issue -d api.example.com --post-hook 'id'
 rm -f "$acme_tmp"
+
+run_lnmp_docker_argv() {
+  LNMP_CONF_FILE="$MOCK_CONF" \
+    LNMP_DOCKER_TEST_UID=1001 \
+    LNMP_DOCKER_TEST_GID=1001 \
+    bash "${ROOT}/scripts/lnmp-docker" --dry-run-argv "$@" | tr '\n' ' '
+}
+
+mysql_exec_argv="$(run_lnmp_docker_argv exec lnmp-mysql cat /proc/1/environ)"
+assert_eq "exec without -u forces non-root --user 1001:1001 on lnmp-mysql" \
+  "$mysql_exec_argv" "exec --user 1001:1001 lnmp-mysql cat /proc/1/environ "
+
+caddy_sh_argv="$(run_lnmp_docker_argv exec lnmp-caddy sh -c id)"
+assert_eq "exec without -u forces non-root --user 1001:1001 on lnmp-caddy arbitrary command" \
+  "$caddy_sh_argv" "exec --user 1001:1001 lnmp-caddy sh -c id "
+
+caddy_env_reload_argv="$(run_lnmp_docker_argv exec -e LD_PRELOAD=/evil.so lnmp-caddy /usr/bin/caddy reload --config /etc/caddy/Caddyfile)"
+assert_eq "exec with -e on lnmp-caddy still forces non-root --user 1001:1001" \
+  "$caddy_env_reload_argv" "exec --user 1001:1001 -e LD_PRELOAD=/evil.so lnmp-caddy /usr/bin/caddy reload --config /etc/caddy/Caddyfile "
+
+caddy_admin_argv="$(run_lnmp_docker_argv exec lnmp-caddy /usr/bin/caddy reload --config /etc/caddy/Caddyfile)"
+assert_eq "exact lnmp-caddy reload --config /etc/caddy/Caddyfile preserves container user" \
+  "$caddy_admin_argv" "exec lnmp-caddy /usr/bin/caddy reload --config /etc/caddy/Caddyfile "
 
 # ═══════════════════════════════════════════════
 # 2. scripts/lnmp-horizon 提权拦截与配置归一化测试

@@ -481,7 +481,7 @@ _pm2_apply_custom_env() {
     v="${kv#*=}"
     env_set "$k" "$v" "$envfile"
   done
-  chown "${DEVOPS_USER}:${DEVOPS_USER}" "$envfile" 2>/dev/null || true
+  chown "${DEVOPS_USER}:$(_devops_primary_group)" "$envfile" 2>/dev/null || true
   chmod 640 "$envfile" 2>/dev/null || true
 }
 

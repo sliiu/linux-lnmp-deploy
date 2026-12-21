@@ -624,7 +624,7 @@ main() {
           fi
           ;;
         java)
-          install_java
+          install_java update
           conf_save
           ;;
         *) die "未知 update 目标: $u_target（仅支持 lnmp | java）" ;;

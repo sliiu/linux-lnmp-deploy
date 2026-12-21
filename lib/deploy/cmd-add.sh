@@ -67,7 +67,7 @@ setup_laravel() {
     env_set "$k" "$v" "$envfile"
   done
 
-  chown "${DEVOPS_USER}:${PHP_C_GID}" "$envfile" 2>/dev/null || chown "${DEVOPS_USER}:${DEVOPS_USER}" "$envfile"
+  chown "${DEVOPS_USER}:${PHP_C_GID}" "$envfile" 2>/dev/null || chown "${DEVOPS_USER}:$(_devops_primary_group)" "$envfile"
   chmod 640 "$envfile"
   if command -v setfacl &>/dev/null; then
     setfacl -m "u:${PHP_C_UID}:r" "$envfile" 2>/dev/null || true
@@ -81,7 +81,7 @@ setup_laravel() {
     mkdir -p "${site_dir}/storage/framework/${_s}"
   done
   mkdir -p "${site_dir}/storage/logs" "${site_dir}/storage/app/public" "${site_dir}/bootstrap/cache"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}/storage" "${site_dir}/bootstrap/cache"
+  chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${site_dir}/storage" "${site_dir}/bootstrap/cache"
 
   info "composer install..."
   local uid gid
@@ -99,7 +99,7 @@ setup_laravel() {
     || die "composer install 失败（${domain}）"
   [[ -f "${site_dir}/vendor/autoload.php" ]] || die "composer install 后仍缺少 ${site_dir}/vendor/autoload.php"
 
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}/storage" "${site_dir}/bootstrap/cache"
+  chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${site_dir}/storage" "${site_dir}/bootstrap/cache"
   find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
   find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
   if command -v setfacl &>/dev/null; then
@@ -908,7 +908,7 @@ _cmd_add_webhook_release_site() {
 
   if [[ "$SITE_TYPE" = "pm2" ]]; then
     mkdir -p "${WWW_ROOT}/${domain}/.well-known/acme-challenge"
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${domain}/.well-known" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${domain}/.well-known" 2>/dev/null || true
     apply_site_pm2_port_cli "$domain"
     apply_site_pm2_cmd_cli "$domain"
     port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-3000}")"
@@ -1384,7 +1384,7 @@ cmd_add() {
     write_site_type_file "$DOMAIN" "spring"
   elif [[ "$SITE_TYPE" = "proxy" ]]; then
     mkdir -p "${WWW_ROOT}/${DOMAIN}/.well-known/acme-challenge"
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
     chmod a+rx "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
     apply_site_proxy_pass_cli "$DOMAIN"
     [[ -n "$(proxy_pass_for_site "$DOMAIN")" ]] || {
@@ -1413,14 +1413,14 @@ cmd_add() {
     _release_wh=1
     _fe_sub=""
     mkdir -p "${WWW_ROOT}/${DOMAIN}"
-    chown "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
+    chown "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
     chmod a+rx "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
     fix_site_readable_for_nginx "$DOMAIN" "frontend" ""
     info "Webhook Release：跳过 git clone"
     warn "请发布匹配的 Release 触发 webhook，或手动上传静态文件到 ${WWW_ROOT}/${DOMAIN}/"
   elif _adding_pm2_release_webhook; then
     mkdir -p "${WWW_ROOT}/${DOMAIN}/.well-known/acme-challenge" "${WWW_ROOT}/${DOMAIN}/logs" "${WWW_ROOT}/${DOMAIN}/data"
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${DOMAIN}" 2>/dev/null || true
     info "Webhook Gateway Release：跳过 git clone"
     warn "请先在 ${WWW_ROOT}/${DOMAIN}/ 配置 .env.production 与 .env.production.local，再推送 gateway tag 触发 CI"
   else
@@ -1442,7 +1442,7 @@ cmd_add() {
     write_site_type_file "$DOMAIN" "frontend"
   elif [[ "$SITE_TYPE" = "pm2" ]]; then
     mkdir -p "${WWW_ROOT}/${DOMAIN}/.well-known/acme-challenge"
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${DOMAIN}/.well-known" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${DOMAIN}/.well-known" 2>/dev/null || true
     apply_site_pm2_port_cli "$DOMAIN"
     apply_site_pm2_cmd_cli "$DOMAIN"
     local port
@@ -1459,7 +1459,7 @@ cmd_add() {
     ok "Caddy 反代已生成（→ $(_docker_host_gateway):$(pm2_port_for_site "$DOMAIN" || echo '?')）"
   elif [[ "$SITE_TYPE" = "spring" ]]; then
     mkdir -p "${WWW_ROOT}/${DOMAIN}/.well-known/acme-challenge"
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${DOMAIN}/.well-known" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${DOMAIN}/.well-known" 2>/dev/null || true
     setup_spring "$DOMAIN"
     gen_nginx_spring "$DOMAIN"
     _nginx_reload_or_die
@@ -1806,7 +1806,7 @@ cmd_update() {
       || die "composer install 失败（${DOMAIN}）"
     [[ -f "${site_dir}/vendor/autoload.php" ]] || die "composer install 后仍缺少 ${site_dir}/vendor/autoload.php"
 
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${site_dir}/storage" "${site_dir}/bootstrap/cache" 2>/dev/null || true
     find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
     find "${site_dir}/storage" "${site_dir}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
     if command -v setfacl &>/dev/null; then

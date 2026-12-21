@@ -164,16 +164,24 @@ _test_log_fallback_and_deleted_dir() {
       DATA_DIR="$tmpd"
       deploy_log_init "example.com"
       [[ "$LOG_FILE" == "/tmp/lnmp-deploy-logs-$(id -u)/example.com/"*.log ]]
+      deploy_log_session_start "deploy-site" "update" >/dev/null
+      local tmode
+      tmode="$(stat -c '%a' "$LOG_FILE" 2>/dev/null || stat -f '%Lp' "$LOG_FILE")"
+      [[ "${tmode#0}" = "600" ]]
       rm -rf "/tmp/lnmp-deploy-logs-$(id -u)"
     ) || rc=1
   fi
   chmod 700 "${tmpd}/logs" "${tmpd}/webhook/logs"
-  # Deleting active domain log dir must NOT abort subsequent ok/info calls under set -euo pipefail
+  # Deleting active domain log dir must NOT abort subsequent ok/info calls under set -euo pipefail,
+  # and shared DATA_DIR/logs file must keep group-writable 0660 mode for same-day root->devops handoff.
   (
     set -euo pipefail
     DATA_DIR="$tmpd"
     DEPLOY_LOG_TEE=1
     deploy_log_bind_domain "rm.example.com" >/dev/null
+    local smode
+    smode="$(stat -c '%a' "$LOG_FILE" 2>/dev/null || stat -f '%Lp' "$LOG_FILE")"
+    [[ "${smode#0}" = "660" ]]
     rm -rf "${tmpd}/logs/rm.example.com"
     ok "部署日志已删除" >/dev/null
     info "继续清理备份" >/dev/null

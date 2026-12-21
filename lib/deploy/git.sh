@@ -137,7 +137,7 @@ deploy_code() {
   chown root:"${_dg}" "${DATA_DIR}" 2>/dev/null || true
   chmod 771 "${DATA_DIR}"
   mkdir -p "${WWW_ROOT}"
-  chown "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}"
+  chown "${DEVOPS_USER}:${_dg}" "${WWW_ROOT}"
   chmod a+rx "${WWW_ROOT}" 2>/dev/null || true
 
   if [[ -z "$git_repo" ]]; then
@@ -147,7 +147,7 @@ deploy_code() {
     _git_pull_or_clone "${site_dir}" "${git_repo}" "${git_branch}"
   fi
 
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}"
+  chown -R "${DEVOPS_USER}:${_dg}" "${site_dir}"
   local _dc_st="${SITE_TYPE:-}"
   if [[ -z "$_dc_st" ]]; then
     _dc_st="$(_site_type_for_domain "$domain")"

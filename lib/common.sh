@@ -383,9 +383,14 @@ _lib_cleanup_run() {
   return "$rc"
 }
 
+_devops_primary_group() {
+  local u="${1:-${DEVOPS_USER:-devops}}"
+  id -gn "$u" 2>/dev/null || printf '%s' "$u"
+}
+
 # 日志：优先 ${DATA_DIR}/logs/<域名>/YYYY-MM-DD.log；非 root 无写权限时回退 ${DATA_DIR}/webhook/logs，再回退 /tmp
 deploy_log_init() {
-  local domain="${1:-}" slug sub day cand sub_dir candidate_file picked="" tmp_fallback
+  local domain="${1:-}" slug sub day cand sub_dir candidate_file picked="" tmp_fallback _dg=""
   local data_root="${DATA_DIR:-/data/docker-lnmp}"
   tmp_fallback="/tmp/lnmp-deploy-logs-$(id -u)"
   day="$(date '+%Y-%m-%d')"
@@ -397,6 +402,9 @@ deploy_log_init() {
     sub="_global"
     _deploy_log_bound_domain=""
   fi
+  if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER:-devops}" &>/dev/null; then
+    _dg="$(_devops_primary_group)"
+  fi
   for cand in "${data_root}/logs" "${data_root}/webhook/logs" "$tmp_fallback"; do
     sub_dir="${cand}/${sub}"
     candidate_file="${sub_dir}/${day}.log"
@@ -404,6 +412,15 @@ deploy_log_init() {
       ( umask 077; mkdir -p "$cand" ) 2>/dev/null || true
     fi
     if mkdir -p "$sub_dir" 2>/dev/null && { : >> "$candidate_file"; } 2>/dev/null; then
+      if [[ "$cand" != "$tmp_fallback" ]]; then
+        if [[ -n "$_dg" ]]; then
+          chgrp "$_dg" "$sub_dir" "$candidate_file" 2>/dev/null || true
+          chmod 2770 "$sub_dir" 2>/dev/null || chmod 0770 "$sub_dir" 2>/dev/null || true
+        fi
+        chmod 660 "$candidate_file" 2>/dev/null || true
+      else
+        chmod 600 "$candidate_file" 2>/dev/null || true
+      fi
       picked="$candidate_file"
       break
     fi
@@ -421,11 +438,22 @@ deploy_log_bind_domain() {
 }
 
 deploy_log_session_start() {
-  local cmd="${1:-deploy-site}" args="${2:-}"
+  local cmd="${1:-deploy-site}" args="${2:-}" data_root="${DATA_DIR:-/data/docker-lnmp}" _dg=""
   args="$(_redact_cli_args "$args")"
   info "===== $(date '+%Y-%m-%d %H:%M:%S') START ${cmd} ${args} pid=$$ log=${LOG_FILE:-} ====="
   if [[ -n "${LOG_FILE:-}" ]]; then
-    { chmod 600 "$LOG_FILE"; } 2>/dev/null || true
+    case "$LOG_FILE" in
+      "${data_root}/logs/"*|"${data_root}/webhook/logs/"*)
+        if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER:-devops}" &>/dev/null; then
+          _dg="$(_devops_primary_group)"
+          { chgrp "$_dg" "$LOG_FILE"; } 2>/dev/null || true
+        fi
+        { chmod 660 "$LOG_FILE"; } 2>/dev/null || true
+        ;;
+      *)
+        { chmod 600 "$LOG_FILE"; } 2>/dev/null || true
+        ;;
+    esac
   fi
 }
 

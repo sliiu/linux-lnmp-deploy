@@ -453,6 +453,14 @@ fi
   compose_cmd ps >/dev/null 2>&1
 ) || fail_msg "deploy compose_cmd must accept standalone docker-compose v2"
 
+# ─── 11. _run_errexit_tx isolates parent _LIB_EXIT_PREV trap ───
+tx_trap_marker="${TEST_BASE}/parent-trap-fired"
+(
+  _LIB_EXIT_PREV="trap -- 'echo fired > \"${tx_trap_marker}\"' EXIT"
+  _run_errexit_tx true
+)
+[[ ! -e "$tx_trap_marker" ]] || fail_msg "_run_errexit_tx subshell must not prematurely fire parent _LIB_EXIT_PREV trap"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

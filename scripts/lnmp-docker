@@ -2,8 +2,13 @@
 set -euo pipefail
 
 _check_only=0
+_print_argv=0
 if [[ "${1:-}" = "--check" ]]; then
   _check_only=1
+  shift
+elif [[ "${1:-}" = "--dry-run-argv" ]]; then
+  _check_only=1
+  _print_argv=1
   shift
 fi
 if [[ "$_check_only" -eq 0 ]]; then
@@ -221,6 +226,8 @@ _parse_short_cluster() {
   local i c rest
   _CLUSTER_USED_NEXT=0
   _CLUSTER_HAS_USER=0
+  _CLUSTER_HAS_ENV=0
+  _CLUSTER_HAS_WORKDIR=0
   for ((i = 0; i < ${#cluster}; i++)); do
     c="${cluster:$i:1}"
     case "$c" in
@@ -251,12 +258,14 @@ _parse_short_cluster() {
             ;;
           w)
             _allowed_workdir "$rest" || { echo "拒绝 docker 工作目录: ${rest}" >&2; exit 1; }
+            _CLUSTER_HAS_WORKDIR=1
             ;;
           m)
             _allowed_resource_limit "$rest" || { echo "拒绝 docker 内存参数: ${rest}" >&2; exit 1; }
             ;;
           e)
             [[ -n "$rest" ]] || { echo "拒绝空环境变量" >&2; exit 1; }
+            _CLUSTER_HAS_ENV=1
             ;;
         esac
         return 0
@@ -457,9 +466,47 @@ _validate_container_mgmt() {
   fi
 }
 
+_EXEC_HAS_USER=0
+_EXEC_HAS_ENV=0
+_EXEC_HAS_WORKDIR=0
+_EXEC_IS_CADDY_ADMIN=0
+
+_validate_acme_exec_cmd() {
+  local -a cargs=("$@")
+  local argc=${#cargs[@]} j=0 tok next
+  [[ "$argc" -ge 1 && "${cargs[0]}" = "acme.sh" ]] || {
+    echo "拒绝 lnmp-acme 执行非 acme.sh 命令: ${cargs[0]:-}" >&2
+    exit 1
+  }
+  j=1
+  while [[ "$j" -lt "$argc" ]]; do
+    tok="${cargs[$j]}"
+    case "$tok" in
+      --pre-hook|--pre-hook=*|--post-hook|--post-hook=*|--renew-hook|--renew-hook=*|--deploy-hook|--deploy-hook=*)
+        echo "拒绝 lnmp-acme 钩子参数: ${tok}" >&2
+        exit 1
+        ;;
+      --reloadcmd)
+        next="${cargs[$((j + 1))]:-}"
+        [[ "$next" = "true" ]] || { echo "拒绝 lnmp-acme 非法 --reloadcmd: ${next}" >&2; exit 1; }
+        j=$((j + 2))
+        continue
+        ;;
+      --reloadcmd=*)
+        [[ "${tok#--reloadcmd=}" = "true" ]] || { echo "拒绝 lnmp-acme 非法 --reloadcmd: ${tok}" >&2; exit 1; }
+        ;;
+    esac
+    j=$((j + 1))
+  done
+}
+
 _validate_exec() {
   local i=0 argc=$# a val has_next next
   local -a args=("$@")
+  _EXEC_HAS_USER=0
+  _EXEC_HAS_ENV=0
+  _EXEC_HAS_WORKDIR=0
+  _EXEC_IS_CADDY_ADMIN=0
   while [[ "$i" -lt "$argc" ]]; do
     a="${args[$i]}"
     case "$a" in
@@ -474,44 +521,52 @@ _validate_exec() {
         _require_next_val "$a" "$i" "$argc"
         val="${args[$((i + 1))]}"
         _allowed_user "$val" || { echo "拒绝 docker 用户: ${val}" >&2; exit 1; }
+        _EXEC_HAS_USER=1
         i=$((i + 2))
         ;;
       -u=*|--user=*)
         val="${a#*=}"
         _allowed_user "$val" || { echo "拒绝 docker 用户: ${val}" >&2; exit 1; }
+        _EXEC_HAS_USER=1
         i=$((i + 1))
         ;;
       -w|--workdir)
         _require_next_val "$a" "$i" "$argc"
         val="${args[$((i + 1))]}"
         _allowed_workdir "$val" || { echo "拒绝 docker 工作目录: ${val}" >&2; exit 1; }
+        _EXEC_HAS_WORKDIR=1
         i=$((i + 2))
         ;;
       -w=*|--workdir=*)
         val="${a#*=}"
         _allowed_workdir "$val" || { echo "拒绝 docker 工作目录: ${val}" >&2; exit 1; }
+        _EXEC_HAS_WORKDIR=1
         i=$((i + 1))
         ;;
       -e|--env)
         _require_next_val "$a" "$i" "$argc"
         val="${args[$((i + 1))]}"
         [[ -n "$val" ]] || { echo "拒绝空环境变量" >&2; exit 1; }
+        _EXEC_HAS_ENV=1
         i=$((i + 2))
         ;;
       -e=*|--env=*)
         val="${a#*=}"
         [[ -n "$val" ]] || { echo "拒绝空环境变量" >&2; exit 1; }
+        _EXEC_HAS_ENV=1
         i=$((i + 1))
         ;;
       --env-file)
         _require_next_val "$a" "$i" "$argc"
         val="${args[$((i + 1))]}"
         _allowed_env_file "$val" || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
+        _EXEC_HAS_ENV=1
         i=$((i + 2))
         ;;
       --env-file=*)
         val="${a#*=}"
         _allowed_env_file "$val" || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
+        _EXEC_HAS_ENV=1
         i=$((i + 1))
         ;;
       --*)
@@ -526,6 +581,9 @@ _validate_exec() {
           next="${args[$((i + 1))]}"
         fi
         _parse_short_cluster "exec" "${a#-}" "$next" "$has_next"
+        [[ "$_CLUSTER_HAS_USER" -eq 1 ]] && _EXEC_HAS_USER=1
+        [[ "$_CLUSTER_HAS_ENV" -eq 1 ]] && _EXEC_HAS_ENV=1
+        [[ "$_CLUSTER_HAS_WORKDIR" -eq 1 ]] && _EXEC_HAS_WORKDIR=1
         if [[ "$_CLUSTER_USED_NEXT" -eq 1 ]]; then
           i=$((i + 2))
         else
@@ -542,6 +600,23 @@ _validate_exec() {
   [[ "$cname" != -* ]] || { echo "拒绝非法容器名: ${cname}" >&2; exit 1; }
   _allowed_name "$cname" || { echo "拒绝容器: ${cname}" >&2; exit 1; }
   [[ $((i + 1)) -lt "$argc" ]] || { echo "docker exec 缺少要执行的命令" >&2; exit 1; }
+  if [[ "$cname" = "lnmp-acme" ]]; then
+    _validate_acme_exec_cmd "${args[@]:$((i + 1))}"
+  fi
+  local rem=$((argc - i - 1))
+  if [[ "$cname" = "lnmp-caddy" && "$_EXEC_HAS_USER" -eq 0 && "$_EXEC_HAS_ENV" -eq 0 && "$_EXEC_HAS_WORKDIR" -eq 0 && "$rem" -eq 4 ]]; then
+    case "${args[$((i + 1))]}" in
+      caddy|/usr/bin/caddy|/usr/local/bin/caddy|/usr/local/bin/frankenphp)
+        case "${args[$((i + 2))]}" in
+          validate|reload)
+            if [[ "${args[$((i + 3))]}" = "--config" && "${args[$((i + 4))]}" = "/etc/caddy/Caddyfile" ]]; then
+              _EXEC_IS_CADDY_ADMIN=1
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
 }
 
 _RUN_HAS_USER=0
@@ -750,19 +825,44 @@ case "$cmd" in
     ;;
   exec)
     _validate_exec "$@"
+    if [[ "$_EXEC_HAS_USER" -eq 0 && "$_EXEC_IS_CADDY_ADMIN" -eq 0 ]]; then
+      _fallback_uid="${_devops_uid:-33}"
+      _fallback_gid="${_devops_gid:-33}"
+      [[ "$_fallback_uid" = "0" ]] && _fallback_uid=33
+      [[ "$_fallback_gid" = "0" ]] && _fallback_gid=33
+      if [[ "$_print_argv" -eq 1 ]]; then
+        printf '%s\n' "exec" "--user" "${_fallback_uid}:${_fallback_gid}" "$@"
+        exit 0
+      fi
+      [[ "$_check_only" -eq 1 ]] && exit 0
+      exec "$_docker_bin" exec --user "${_fallback_uid}:${_fallback_gid}" "$@"
+    fi
+    if [[ "$_print_argv" -eq 1 ]]; then
+      printf '%s\n' "exec" "$@"
+      exit 0
+    fi
     [[ "$_check_only" -eq 1 ]] && exit 0
     exec "$_docker_bin" exec "$@"
     ;;
   run)
     _validate_run "$@"
-    [[ "$_check_only" -eq 1 ]] && exit 0
     if [[ "$_RUN_HAS_USER" -eq 0 ]]; then
       _fallback_uid="${_devops_uid:-33}"
       _fallback_gid="${_devops_gid:-33}"
       [[ "$_fallback_uid" = "0" ]] && _fallback_uid=33
       [[ "$_fallback_gid" = "0" ]] && _fallback_gid=33
+      if [[ "$_print_argv" -eq 1 ]]; then
+        printf '%s\n' "run" "--user" "${_fallback_uid}:${_fallback_gid}" "$@"
+        exit 0
+      fi
+      [[ "$_check_only" -eq 1 ]] && exit 0
       exec "$_docker_bin" run --user "${_fallback_uid}:${_fallback_gid}" "$@"
     fi
+    if [[ "$_print_argv" -eq 1 ]]; then
+      printf '%s\n' "run" "$@"
+      exit 0
+    fi
+    [[ "$_check_only" -eq 1 ]] && exit 0
     exec "$_docker_bin" run "$@"
     ;;
   *)

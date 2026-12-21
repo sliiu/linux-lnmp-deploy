@@ -328,7 +328,7 @@ _webhook_merge_gateway_env() {
   done
   if [[ -s "$tmp" ]]; then
     mv "$tmp" "${site_dir}/.env"
-    chown "${DEVOPS_USER}:${DEVOPS_USER}" "${site_dir}/.env" 2>/dev/null || true
+    chown "${DEVOPS_USER}:$(_devops_primary_group)" "${site_dir}/.env" 2>/dev/null || true
     chmod 640 "${site_dir}/.env" 2>/dev/null || true
     info "已合并 .env.production → .env"
   else
@@ -371,7 +371,7 @@ EOF
   [[ -n "${WEBHOOK_ASSET_MIRROR_URL:-}" ]] && printf 'asset_mirror_url=%s\n' "$(_webhook_quote_env_value "$WEBHOOK_ASSET_MIRROR_URL")" >> "$f"
   chmod 600 "$f"
   if id "${DEVOPS_USER}" &>/dev/null; then
-    chown "root:${DEVOPS_USER}" "$f" 2>/dev/null || true
+    chown "root:$(_devops_primary_group)" "$f" 2>/dev/null || true
     chmod 640 "$f"
   fi
   printf '%s' "$secret"
@@ -757,7 +757,7 @@ _webhook_restore_backup() {
       find "$site_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || die "清理 PM2 站点目录失败"
       cp -a "${backup_dir}/snapshot/." "${site_dir}/" || die "恢复 PM2 备份文件失败"
     fi
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
     _webhook_merge_gateway_env "$site_dir"
     # shellcheck disable=SC2034
     DOMAIN="$domain"
@@ -785,7 +785,7 @@ _webhook_restore_backup() {
       find "$site_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || die "清理前端站点目录失败"
       cp -a "${backup_dir}/snapshot/." "${site_dir}/" || die "恢复前端备份文件失败"
     fi
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
     _webhook_flatten_frontend_root "$site_dir"
     # shellcheck disable=SC2034
     DOMAIN="$domain"
@@ -1208,8 +1208,8 @@ _webhook_download_url_one() {
   t0=$(date +%s)
   : > "$dest"
   if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER}" &>/dev/null; then
-    chown "${DEVOPS_USER}:${DEVOPS_USER}" "$dest" 2>/dev/null || true
-    [[ -n "$hf" ]] && chown "${DEVOPS_USER}:${DEVOPS_USER}" "$hf" 2>/dev/null || true
+    chown "${DEVOPS_USER}:$(_devops_primary_group)" "$dest" 2>/dev/null || true
+    [[ -n "$hf" ]] && chown "${DEVOPS_USER}:$(_devops_primary_group)" "$hf" 2>/dev/null || true
   fi
   _webhook_download_progress_monitor "$dest" "$stop_file" &
   monitor_pid=$!
@@ -1271,7 +1271,7 @@ _webhook_download_url_one() {
       && wget_hdr+=(--header="Accept: application/octet-stream")
     [[ -n "${WEBHOOK_HTTP_PROXY:-}" ]] && wget_hdr+=(--execute="use_proxy=yes" --execute="https_proxy=${WEBHOOK_HTTP_PROXY}")
     if [[ -n "$wget_cfg" ]]; then
-      chown "${DEVOPS_USER}:${DEVOPS_USER}" "$wget_cfg" 2>/dev/null || true
+      chown "${DEVOPS_USER}:$(_devops_primary_group)" "$wget_cfg" 2>/dev/null || true
       _webhook_run_as_devops_cmd wget -q --timeout=30 --tries=5 --waitretry=5 --max-redirect=0 -c --config="$wget_cfg" ${wget_hdr[@]+"${wget_hdr[@]}"} -O "$dest" "$fetch_url" || rc=$?
       rm -f "$wget_cfg"
     else
@@ -1423,7 +1423,7 @@ _webhook_make_tmp() {
   local tmp
   tmp="$(mktemp -d)"
   if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER}" &>/dev/null; then
-    chown "${DEVOPS_USER}:${DEVOPS_USER}" "$tmp"
+    chown "${DEVOPS_USER}:$(_devops_primary_group)" "$tmp"
     chmod 700 "$tmp"
   fi
   printf '%s' "$tmp"
@@ -1443,7 +1443,7 @@ _webhook_should_preserve_single_top_dir() {
 _webhook_extract_archive() {
   local archive="$1" dest="$2" kind
   mkdir -p "$dest"
-  chown "${DEVOPS_USER}:${DEVOPS_USER}" "$dest" 2>/dev/null || true
+  chown "${DEVOPS_USER}:$(_devops_primary_group)" "$dest" 2>/dev/null || true
   kind="$(_webhook_archive_kind "$archive")" || die "无法识别压缩包类型"
   _webhook_archive_members_safe "$archive" || die "压缩包包含绝对路径、.. 或软硬链接/特殊文件成员，已拒绝解压"
   case "$kind" in
@@ -1634,7 +1634,7 @@ _webhook_deploy_release_tx() {
   fi
   rm -rf "$tmp"
   _webhook_flatten_frontend_root "$site_dir"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+  chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
   _webhook_apply_site_update "$domain"
   ok "站点 ${domain} 已更新到 release ${ver}"
 }
@@ -1924,7 +1924,7 @@ _webhook_deploy_gateway_release_tx() {
     _webhook_sync_extracted_dir "${tmp}/extract" "$site_dir" || { rm -rf "$tmp"; die "全量同步 gateway 产物失败"; }
   fi
   rm -rf "$tmp"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$site_dir" 2>/dev/null || true
+  chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
 
   _webhook_merge_gateway_env "$site_dir"
 
@@ -2361,7 +2361,7 @@ _webhook_write_listener_env() {
   } > "$WEBHOOK_LISTENER_ENV"
   chmod 600 "$WEBHOOK_LISTENER_ENV"
   if id "${DEVOPS_USER}" &>/dev/null; then
-    chown "root:${DEVOPS_USER}" "$WEBHOOK_LISTENER_ENV" 2>/dev/null || true
+    chown "root:$(_devops_primary_group)" "$WEBHOOK_LISTENER_ENV" 2>/dev/null || true
     chmod 640 "$WEBHOOK_LISTENER_ENV"
   fi
 }
@@ -2430,7 +2430,7 @@ _webhook_prepare_runtime_perms() {
   chown root:root "$WEBHOOK_DIR" 2>/dev/null || true
   chmod 755 "$WEBHOOK_DIR" 2>/dev/null || true
   if [[ -f "$CONF_FILE" ]] && id "${DEVOPS_USER}" &>/dev/null; then
-    chown "root:${DEVOPS_USER}" "$CONF_FILE" 2>/dev/null || true
+    chown "root:$(_devops_primary_group)" "$CONF_FILE" 2>/dev/null || true
     chmod 640 "$CONF_FILE" 2>/dev/null || true
   fi
   if id "${DEVOPS_USER}" &>/dev/null; then
@@ -2450,13 +2450,13 @@ _webhook_prepare_runtime_perms() {
         rm -f "$sudo_tmp"
       fi
     fi
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming" "$(_webhook_handle_tmp_dir)" "${WEBHOOK_DIR}/logs" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming" "$(_webhook_handle_tmp_dir)" "${WEBHOOK_DIR}/logs" 2>/dev/null || true
     chmod 700 "$(_webhook_delivery_dir)" "${WEBHOOK_DIR}/incoming" "$(_webhook_handle_tmp_dir)" "${WEBHOOK_DIR}/logs" 2>/dev/null || true
     mkdir -p "${DATA_DIR}/logs"
-    chown "root:${DEVOPS_USER}" "${DATA_DIR}/logs" 2>/dev/null || true
+    chown "root:$(_devops_primary_group)" "${DATA_DIR}/logs" 2>/dev/null || true
     chmod 2770 "${DATA_DIR}/logs" 2>/dev/null || true
     mkdir -p "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history"
-    chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history" 2>/dev/null || true
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history" 2>/dev/null || true
     chmod 700 "${DATA_DIR}/backups" "${DATA_DIR}/deploy-history" 2>/dev/null || true
     mkdir -p /usr/local/libexec
     if [[ -f "${SCRIPT_DIR}/scripts/lnmp-docker" ]]; then
@@ -2625,7 +2625,7 @@ _webhook_apply_nginx_proxy() {
   local conf
   conf="$(site_caddy_file "$domain")"
   mkdir -p "${WWW_ROOT}/${domain}"
-  chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${domain}" 2>/dev/null || true
+  chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${WWW_ROOT}/${domain}" 2>/dev/null || true
   _caddy_backup_begin "$domain"
   if [[ -f "$conf" ]] && ! _is_standalone_webhook_caddy "$domain"; then
     info "在已有 Caddy 配置 ${conf} 中注入 Webhook 反代"
@@ -2672,7 +2672,7 @@ _webhook_write_systemd_unit() {
   _webhook_prepare_runtime_perms
   if id "${DEVOPS_USER}" &>/dev/null; then
     run_user="${DEVOPS_USER}"
-    run_group="${DEVOPS_USER}"
+    run_group="$(_devops_primary_group)"
     script_path="$(_webhook_resolve_service_script_path "$script_path")"
   fi
   local rw_paths="" _rw
