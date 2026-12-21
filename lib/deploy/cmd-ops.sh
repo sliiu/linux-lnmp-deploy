@@ -424,6 +424,7 @@ _restart_site_tx() {
       [[ -n "$port" ]] || die "缺少 ${NGINX_CONF}/${domain}.pm2-port"
       app="$(pm2_app_name "$domain")"
       env_prefix="$(_pm2_env_prefix "$port")"
+      _pm2_drop_legacy_fallback "$domain" "$app"
       if _pm2_devops_bash_c "pm2 describe $(_shell_quote "$app") &>/dev/null"; then
         info "重载 PM2 进程 ${app}..."
         _pm2_devops_bash_c "cd $(_shell_quote "$site_dir") && ${env_prefix} pm2 reload $(_shell_quote "$app") --update-env" \
@@ -436,6 +437,7 @@ _restart_site_tx() {
           || die "PM2 启动失败: ${app}"
       fi
       _pm2_wait_app_online "$app" "${PM2_WAIT_MAX:-15}"
+      _pm2_devops_bash_c "pm2 save" || die "PM2 save 失败"
       ok "PM2 进程在线: ${app}"
       _restart_reload_caddy_strict "$domain"
       ;;

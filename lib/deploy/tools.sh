@@ -9,8 +9,14 @@ _install_lnmp_docker_helper() {
     elif [[ ! -x /usr/local/libexec/lnmp-docker ]]; then
       die "缺少 ${SCRIPT_DIR}/scripts/lnmp-docker"
     fi
-    sudo_tmp="$(mktemp)"
-    printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER}" > "$sudo_tmp"
+    if [[ -f "${SCRIPT_DIR}/scripts/lnmp-horizon" ]]; then
+      install -m 755 "${SCRIPT_DIR}/scripts/lnmp-horizon" /usr/local/libexec/lnmp-horizon
+    fi
+    sudo_tmp="$(umask 077; mktemp)"
+    {
+      printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER}"
+      printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "${DEVOPS_USER}"
+    } > "$sudo_tmp"
     chmod 440 "$sudo_tmp"
     command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; die "缺少 visudo，拒绝写入 docker 助手 sudoers"; }
     if ! visudo -cf "$sudo_tmp" >/dev/null 2>&1; then

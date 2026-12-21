@@ -167,8 +167,8 @@ printf 'ok\n' > "${WWW_ROOT}/spa.example.com/dist/index.html"
 printf 'file\n' > "${NGINX_CONF}/spa.example.com.tls-mode"
 ensure_placeholder_cert() {
   mkdir -p "${SSL_DIR}/$1"
-  : > "${SSL_DIR}/$1/fullchain.cer"
-  : > "${SSL_DIR}/$1/$1.key"
+  [[ -f "${SSL_DIR}/$1/fullchain.cer" ]] || : > "${SSL_DIR}/$1/fullchain.cer"
+  [[ -f "${SSL_DIR}/$1/$1.key" ]] || : > "${SSL_DIR}/$1/$1.key"
 }
 
 gen_caddy_frontend "spa.example.com" "dist"
@@ -1089,6 +1089,526 @@ if [[ "$(id -u)" -ne 0 ]]; then
   assert_fail "mutating deploy-site.sh add still rejects non-root" \
     "$BASH" "${ROOT}/deploy-site.sh" add --domain=cli.example.com --yes
 fi
+
+# ─── 19. Live-site migration & P0 residual fixes (#49 / #52) ───
+
+# 19a. [P0-2] Root frontend & Frontend Release Webhook issue_ssl / cmd_ssl must NOT fall back to /dist
+mkdir -p "${WWW_ROOT}/rootfe.example.com" "${WWW_ROOT}/relfe.example.com"
+printf '<h1>root-spa</h1>\n' > "${WWW_ROOT}/rootfe.example.com/index.html"
+write_site_type_file "rootfe.example.com" "frontend"
+gen_caddy_frontend "rootfe.example.com" ""
+_caddy_backup_commit
+
+write_site_type_file "relfe.example.com" "frontend"
+cat > "$(site_webhook_file "relfe.example.com")" <<'EOF'
+enabled=1
+mode=release
+git_repo='git@github.com:org/relfe.git'
+release_name='relfe'
+secret='relsecret'
+incremental=0
+EOF
+chmod 640 "$(site_webhook_file "relfe.example.com")"
+gen_caddy_frontend "relfe.example.com" ""
+_caddy_backup_commit
+
+(
+  _ssl_validate_dns_ready() { return 0; }
+  wait_container_running() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  issue_ssl "rootfe.example.com" "frontend" "webroot" "" "" >/dev/null
+  reset_menu_deploy_state
+  parse_args --domain=rootfe.example.com --dns=webroot --skip-dns-check --yes
+  cmd_ssl >/dev/null
+  issue_ssl "relfe.example.com" "frontend" "webroot" "" "" >/dev/null
+  reset_menu_deploy_state
+  parse_args --domain=relfe.example.com --dns=webroot --skip-dns-check --yes
+  cmd_ssl >/dev/null
+) || fail_msg "issue_ssl / cmd_ssl on root-level or release frontend failed"
+
+grep -Fq "root * ${CONTAINER_WWW}/rootfe.example.com" "$(site_caddy_file "rootfe.example.com")" \
+  || fail_msg "rootfe.example.com .caddy missing site root after issue_ssl"
+if grep -Fq "/rootfe.example.com/dist" "$(site_caddy_file "rootfe.example.com")"; then
+  fail_msg "issue_ssl wrongly rewrote root frontend rootfe.example.com to /dist"
+fi
+if grep -Fq "/relfe.example.com/dist" "$(site_caddy_file "relfe.example.com")"; then
+  fail_msg "issue_ssl wrongly rewrote release webhook frontend relfe.example.com to /dist"
+fi
+
+# 19b. [P1-8] Custom --frontend-root=apps/web/dist & --frontend-root=. persistence across update/ssl/doctor/remove
+mkdir -p "${WWW_ROOT}/monofe.example.com/apps/web/dist" "${WWW_ROOT}/dotfe.example.com/dist"
+printf '<h1>monorepo-web</h1>\n' > "${WWW_ROOT}/monofe.example.com/apps/web/dist/index.html"
+write_site_type_file "monofe.example.com" "frontend"
+gen_caddy_frontend "monofe.example.com" "apps/web/dist"
+_caddy_backup_commit
+
+(
+  reset_menu_deploy_state
+  wait_container_running() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  parse_args --domain=monofe.example.com --frontend-root=apps/web/dist --yes
+  cmd_update >/dev/null
+) || fail_msg "cmd_update --frontend-root=apps/web/dist failed"
+
+[[ -f "$(site_frontend_root_file "monofe.example.com")" ]] \
+  || fail_msg "cmd_update did not persist monofe.example.com.frontend-root"
+assert_eq "apps/web/dist" "$(tr -d '[:space:]' < "$(site_frontend_root_file "monofe.example.com")")" \
+  "persisted .frontend-root content"
+assert_eq "664" "$(_doctor_mode_octal "$(site_frontend_root_file "monofe.example.com")")" \
+  "persisted .frontend-root mode should be 0664"
+
+# Subsequent update and ssl WITHOUT --frontend-root must preserve apps/web/dist
+(
+  reset_menu_deploy_state
+  _ssl_validate_dns_ready() { return 0; }
+  wait_container_running() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  parse_args --domain=monofe.example.com --yes
+  cmd_update >/dev/null
+  reset_menu_deploy_state
+  parse_args --domain=monofe.example.com --dns=webroot --skip-dns-check --yes
+  cmd_ssl >/dev/null
+) || fail_msg "subsequent update/ssl without --frontend-root failed on monofe.example.com"
+
+assert_eq "apps/web/dist" "$(FRONTEND_ROOT="" FRONTEND_ROOT_CLI=0 effective_frontend_subdir "monofe.example.com")" \
+  "effective_frontend_subdir must read persisted .frontend-root"
+grep -Fq "root * ${CONTAINER_WWW}/monofe.example.com/apps/web/dist" "$(site_caddy_file "monofe.example.com")" \
+  || fail_msg "update/ssl without --frontend-root lost custom apps/web/dist root in .caddy"
+
+# Explicit --frontend-root=. overrides sibling dist/ directory
+printf '<h1>root-explicit</h1>\n' > "${WWW_ROOT}/dotfe.example.com/index.html"
+printf '<h1>decoy-dist</h1>\n' > "${WWW_ROOT}/dotfe.example.com/dist/index.html"
+write_site_type_file "dotfe.example.com" "frontend"
+(
+  reset_menu_deploy_state
+  wait_container_running() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  parse_args --domain=dotfe.example.com --frontend-root=. --yes
+  cmd_update >/dev/null
+) || fail_msg "cmd_update --frontend-root=. failed"
+assert_eq "." "$(tr -d '[:space:]' < "$(site_frontend_root_file "dotfe.example.com")")" \
+  "explicit --frontend-root=. stored as '.'"
+rm -f "${WWW_ROOT}/dotfe.example.com/index.html"
+assert_eq "" "$(FRONTEND_ROOT="" FRONTEND_ROOT_CLI=0 effective_frontend_subdir "dotfe.example.com")" \
+  "persisted '.' must keep site root even when dist/index.html exists"
+
+# cmd_remove cleans up .frontend-root
+(
+  reset_menu_deploy_state
+  _devops_crontab() { return 0; }
+  parse_args --domain=monofe.example.com --yes --purge-code
+  cmd_remove >/dev/null 2>&1
+) || fail_msg "cmd_remove monofe.example.com failed"
+[[ ! -e "$(site_frontend_root_file "monofe.example.com")" ]] \
+  || fail_msg "cmd_remove must delete .frontend-root metadata file"
+
+# 19c. [P0-3] Non-root readonly CLI (list / status / doctor --json) with existing chmod 000 lnmp-secrets.conf
+if [[ "$(id -u)" -ne 0 ]]; then
+  unreadable_secrets="${TEST_BASE}/real-000-lnmp-secrets.conf"
+  unreadable_env="${TEST_BASE}/real-000-lnmp-env.conf"
+  printf 'MYSQL_ROOT_PWD=topsecret\nREDIS_PASSWORD=topsecret\n' > "$unreadable_secrets"
+  printf 'LNMP_SERVICES="php,mysql,redis"\n' > "$unreadable_env"
+  chmod 000 "$unreadable_secrets" "$unreadable_env"
+
+  nr_list_out="$(
+    LNMP_FORCE_NO_TTY=1 \
+    LNMP_DATA_DIR="$cli_special_dir" \
+    LNMP_CONF_FILE="$unreadable_env" \
+    LNMP_SECRETS_FILE="$unreadable_secrets" \
+    "${ROOT}/deploy-site.sh" list --json </dev/null 2>"${TEST_BASE}/nr-list.err"
+  )" || fail_msg "non-root list --json crashed on chmod 000 lnmp-secrets.conf: $(cat "${TEST_BASE}/nr-list.err" 2>/dev/null || true)"
+  [[ ! -s "${TEST_BASE}/nr-list.err" ]] || fail_msg "non-root list --json emitted stderr: $(cat "${TEST_BASE}/nr-list.err")"
+  printf '%s\n' "$nr_list_out" | python3 -m json.tool >/dev/null || fail_msg "non-root list --json invalid JSON"
+
+  nr_status_out="$(
+    LNMP_FORCE_NO_TTY=1 \
+    LNMP_DATA_DIR="$cli_special_dir" \
+    LNMP_CONF_FILE="$unreadable_env" \
+    LNMP_SECRETS_FILE="$unreadable_secrets" \
+    "${ROOT}/deploy-site.sh" status --all --json </dev/null 2>"${TEST_BASE}/nr-status.err"
+  )" || true
+  [[ ! -s "${TEST_BASE}/nr-status.err" ]] || fail_msg "non-root status --json emitted stderr: $(cat "${TEST_BASE}/nr-status.err")"
+  printf '%s\n' "$nr_status_out" | python3 -m json.tool >/dev/null || fail_msg "non-root status --json invalid JSON"
+
+  # Remove intentional port conflict from section 18 so doctor --json exits 0 cleanly
+  rm -f "${cli_special_dir}/nginx/conf.d/p1.example.com.pm2-port" "${cli_special_dir}/nginx/conf.d/p2.example.com.spring-port"
+  nr_doc_out="$(
+    LNMP_FORCE_NO_TTY=1 \
+    LNMP_DATA_DIR="$cli_special_dir" \
+    LNMP_CONF_FILE="$unreadable_env" \
+    LNMP_SECRETS_FILE="$unreadable_secrets" \
+    "${ROOT}/deploy-site.sh" doctor --json </dev/null 2>"${TEST_BASE}/nr-doc.err"
+  )" || fail_msg "non-root doctor --json crashed on chmod 000 lnmp-secrets.conf: $(cat "${TEST_BASE}/nr-doc.err" 2>/dev/null || true)"
+  [[ ! -s "${TEST_BASE}/nr-doc.err" ]] || fail_msg "non-root doctor --json emitted stderr: $(cat "${TEST_BASE}/nr-doc.err")"
+  printf '%s\n' "$nr_doc_out" | python3 -m json.tool >/dev/null || fail_msg "non-root doctor --json invalid JSON"
+
+  chmod 600 "$unreadable_secrets" "$unreadable_env"
+fi
+
+# 19d. [P1-6] doctor --fix recursive logs/deploy-history/backups + ordinary meta + legacy .caddy + legacy crontab migration
+mig_dir="${TEST_BASE}/mig-sandbox"
+mkdir -p "${mig_dir}/www/oldfe.example.com/apps/portal/dist" \
+         "${mig_dir}/www/plainfe.example.com/dist" \
+         "${mig_dir}/www/lvold.example.com/public" \
+         "${mig_dir}/www/lvold.example.com/storage/logs" \
+         "${mig_dir}/www/lvold.example.com/bootstrap/cache" \
+         "${mig_dir}/nginx/conf.d" \
+         "${mig_dir}/caddy/sites" \
+         "${mig_dir}/ssl/oldfe.example.com" \
+         "${mig_dir}/logs/oldfe.example.com" \
+         "${mig_dir}/deploy-history/oldfe.example.com/20250101000000_v1" \
+         "${mig_dir}/backups/oldfe.example.com/update-20250101000000" \
+         "${mig_dir}/webhook"
+
+printf '<h1>portal</h1>\n' > "${mig_dir}/www/oldfe.example.com/apps/portal/dist/index.html"
+printf '<h1>plain</h1>\n' > "${mig_dir}/www/plainfe.example.com/dist/index.html"
+printf '<?php echo 1;\n' > "${mig_dir}/www/lvold.example.com/public/index.php"
+printf '<?php\n' > "${mig_dir}/www/lvold.example.com/artisan"
+printf 'APP_KEY=base64:dGVzdA==\n' > "${mig_dir}/www/lvold.example.com/.env"
+chmod 2775 "${mig_dir}/www/lvold.example.com/storage" "${mig_dir}/www/lvold.example.com/bootstrap/cache" 2>/dev/null \
+  || chmod 775 "${mig_dir}/www/lvold.example.com/storage" "${mig_dir}/www/lvold.example.com/bootstrap/cache"
+
+openssl req -x509 -nodes -days 60 -newkey rsa:2048 \
+  -keyout "${mig_dir}/ssl/oldfe.example.com/oldfe.example.com.key" \
+  -out "${mig_dir}/ssl/oldfe.example.com/fullchain.cer" \
+  -subj "/CN=oldfe.example.com" >/dev/null 2>&1
+chmod 640 "${mig_dir}/ssl/oldfe.example.com/oldfe.example.com.key"
+
+# Drifted historical logs subdir (0755) + .log (0644), deploy-history (0755/0644), backups (0755)
+printf 'old log line\n' > "${mig_dir}/logs/oldfe.example.com/2025-01-01.log"
+chmod 2770 "${mig_dir}/logs" 2>/dev/null || chmod 770 "${mig_dir}/logs"
+chmod 755 "${mig_dir}/logs/oldfe.example.com"
+chmod 644 "${mig_dir}/logs/oldfe.example.com/2025-01-01.log"
+
+printf '123\n' > "${mig_dir}/deploy-history/oldfe.example.com/.deploy.lock"
+: > "${mig_dir}/deploy-history/oldfe.example.com/.deploy.flock"
+printf '20250101000000|v1|release|%s/deploy-history/oldfe.example.com/20250101000000_v1\n' "$mig_dir" \
+  > "${mig_dir}/deploy-history/oldfe.example.com/history.tsv"
+chmod 700 "${mig_dir}/deploy-history" "${mig_dir}/backups"
+chmod 755 "${mig_dir}/deploy-history/oldfe.example.com" \
+          "${mig_dir}/deploy-history/oldfe.example.com/20250101000000_v1" \
+          "${mig_dir}/backups/oldfe.example.com" \
+          "${mig_dir}/backups/oldfe.example.com/update-20250101000000"
+chmod 644 "${mig_dir}/deploy-history/oldfe.example.com/.deploy.lock" \
+          "${mig_dir}/deploy-history/oldfe.example.com/.deploy.flock" \
+          "${mig_dir}/deploy-history/oldfe.example.com/history.tsv"
+
+# Ordinary metadata at 0644 WHILE .webhook is already 0640 and .caddy is already 0664 (previously skipped!)
+chmod 2775 "${mig_dir}/nginx/conf.d" "${mig_dir}/caddy/sites" 2>/dev/null \
+  || chmod 775 "${mig_dir}/nginx/conf.d" "${mig_dir}/caddy/sites"
+printf 'frontend\n' > "${mig_dir}/nginx/conf.d/oldfe.example.com.site-type"
+printf 'frontend\n' > "${mig_dir}/nginx/conf.d/plainfe.example.com.site-type"
+printf 'laravel\n' > "${mig_dir}/nginx/conf.d/lvold.example.com.site-type"
+printf 'enabled_at=2025-01-01\n' > "${mig_dir}/nginx/conf.d/oldfe.example.com.maintenance"
+chmod 644 "${mig_dir}/nginx/conf.d/oldfe.example.com.site-type" \
+          "${mig_dir}/nginx/conf.d/plainfe.example.com.site-type" \
+          "${mig_dir}/nginx/conf.d/lvold.example.com.site-type" \
+          "${mig_dir}/nginx/conf.d/oldfe.example.com.maintenance"
+printf 'enabled=1\nmode=tag\ngit_repo=git@github.com:org/lv.git\nsecret=s\n' > "${mig_dir}/nginx/conf.d/lvold.example.com.webhook"
+chmod 640 "${mig_dir}/nginx/conf.d/lvold.example.com.webhook"
+
+printf 'WEBHOOK_PORT=9080\nWEBHOOK_PATH=/hooks\nWEBHOOK_PUBLIC_MODE=local\n' > "${mig_dir}/webhook/listener.env"
+chmod 640 "${mig_dir}/webhook/listener.env"
+
+# 1) Legacy standalone webhook .caddy WITHOUT # lnmp-standalone-webhook-proxy header and WITHOUT www/oldhook.example.com
+cat > "${mig_dir}/caddy/sites/oldhook.example.com.caddy" <<'EOF'
+oldhook.example.com {
+	@deploy_site_webhook path /hooks /hooks/*
+	handle @deploy_site_webhook {
+		reverse_proxy 172.17.0.1:9080
+	}
+	respond 404
+}
+EOF
+chmod 664 "${mig_dir}/caddy/sites/oldhook.example.com.caddy"
+
+# 2) Legacy frontend .caddy WITH top-level try_files + @deploy_site_webhook + maintenance + local tls (no .tls-mode file!) + custom subdir
+cat > "${mig_dir}/caddy/sites/oldfe.example.com.caddy" <<EOF
+oldfe.example.com {
+	# deploy-site webhook-proxy BEGIN
+	@deploy_site_webhook path /hooks /hooks/*
+	handle @deploy_site_webhook {
+		reverse_proxy 172.17.0.1:9080
+	}
+	# deploy-site webhook-proxy END
+	# deploy-site maintenance BEGIN
+	@lnmp_maintenance {
+		not path /.well-known/acme-challenge/*
+		not path /hooks /hooks/*
+	}
+	handle @lnmp_maintenance {
+		respond "maint" 503
+	}
+	# deploy-site maintenance END
+	tls /ssl/oldfe.example.com/fullchain.cer /ssl/oldfe.example.com/oldfe.example.com.key
+	header X-Frame-Options SAMEORIGIN
+	root * ${mig_dir}/www/oldfe.example.com/apps/portal/dist
+	encode zstd gzip
+	try_files {path} {path}.html {path}/index.html /index.html
+	file_server
+}
+EOF
+chmod 664 "${mig_dir}/caddy/sites/oldfe.example.com.caddy"
+
+# 3) Legacy frontend .caddy WITH top-level try_files WITHOUT @deploy_site_webhook (should be warn, not fail)
+cat > "${mig_dir}/caddy/sites/plainfe.example.com.caddy" <<EOF
+plainfe.example.com {
+	header X-Frame-Options SAMEORIGIN
+	root * ${mig_dir}/www/plainfe.example.com/dist
+	try_files {path} /index.html
+	file_server
+}
+EOF
+chmod 664 "${mig_dir}/caddy/sites/plainfe.example.com.caddy"
+
+cat > "${mig_dir}/caddy/sites/lvold.example.com.caddy" <<EOF
+lvold.example.com {
+	handle {
+		root * ${mig_dir}/www/lvold.example.com/public
+		php_server
+	}
+}
+EOF
+chmod 664 "${mig_dir}/caddy/sites/lvold.example.com.caddy"
+
+mock_cron_file="${TEST_BASE}/mock-devops.crontab"
+cat > "$mock_cron_file" <<EOF
+* * * * * docker exec -u 1000:1000 lnmp-php php ${mig_dir}/www/lvold.example.com/artisan schedule:run >> ${mig_dir}/www/lvold.example.com/storage/logs/cron.log 2>&1
+EOF
+
+mig_detect_rc=0
+mig_detect_json="$(
+  DATA_DIR="$mig_dir"
+  CONTAINER_WWW="${mig_dir}/www"
+  WWW_ROOT="${mig_dir}/www"
+  NGINX_CONF="${mig_dir}/nginx/conf.d"
+  CADDY_SITES="${mig_dir}/caddy/sites"
+  SSL_DIR="${mig_dir}/ssl"
+  WEBHOOK_DIR="${mig_dir}/webhook"
+  WEBHOOK_HISTORY_DIR="${mig_dir}/deploy-history"
+  WEBHOOK_LISTENER_ENV="${mig_dir}/webhook/listener.env"
+  container_ok() { return 1; }
+  _devops_crontab() {
+    if [[ "${1:-}" = "-l" ]]; then cat "$mock_cron_file"; else cat > "$mock_cron_file"; fi
+  }
+  reset_menu_deploy_state
+  parse_args --json
+  cmd_doctor
+)" || mig_detect_rc=$?
+[[ "$mig_detect_rc" -ne 0 ]] || fail_msg "doctor must fail when legacy top-level try_files coexists with @deploy_site_webhook"
+
+python3 - "$mig_detect_json" <<'PY' || fail_msg "doctor migration detection assertions failed"
+import json, sys
+rep = json.loads(sys.argv[1])
+by_id = {c["id"]: c for c in rep["checks"]}
+assert by_id["perms_logs_tree"]["status"] == "warn", by_id.get("perms_logs_tree")
+assert by_id["perms_history_backups_tree"]["status"] == "warn", by_id.get("perms_history_backups_tree")
+assert by_id["perms_site_meta"]["status"] == "warn", by_id.get("perms_site_meta")
+assert by_id["legacy_webhook_caddy:oldhook.example.com"]["status"] == "warn", by_id.get("legacy_webhook_caddy:oldhook.example.com")
+assert "frontend_index:oldhook.example.com" not in by_id, by_id
+assert "orphan_caddy:oldhook.example.com" not in by_id, by_id
+assert by_id["caddy_legacy_try_files:oldfe.example.com"]["status"] == "fail", by_id.get("caddy_legacy_try_files:oldfe.example.com")
+assert by_id["caddy_legacy_try_files:plainfe.example.com"]["status"] == "warn", by_id.get("caddy_legacy_try_files:plainfe.example.com")
+assert by_id["laravel_legacy_crontab"]["status"] == "warn", by_id.get("laravel_legacy_crontab")
+PY
+
+# Verify rollback protection when caddy_validate fails during legacy frontend .caddy migration
+snap_oldfe_before="$(cat "${mig_dir}/caddy/sites/oldfe.example.com.caddy")"
+(
+  DATA_DIR="$mig_dir"
+  CONTAINER_WWW="${mig_dir}/www"
+  WWW_ROOT="${mig_dir}/www"
+  NGINX_CONF="${mig_dir}/nginx/conf.d"
+  CADDY_SITES="${mig_dir}/caddy/sites"
+  SSL_DIR="${mig_dir}/ssl"
+  WEBHOOK_DIR="${mig_dir}/webhook"
+  WEBHOOK_HISTORY_DIR="${mig_dir}/deploy-history"
+  WEBHOOK_LISTENER_ENV="${mig_dir}/webhook/listener.env"
+  container_ok() { return 0; }
+  caddy_validate() { return 1; }
+  _devops_crontab() {
+    if [[ "${1:-}" = "-l" ]]; then cat "$mock_cron_file"; else cat > "$mock_cron_file"; fi
+  }
+  reset_menu_deploy_state
+  parse_args --domain=oldfe.example.com --fix --json
+  cmd_doctor >/dev/null || true
+)
+assert_eq "$snap_oldfe_before" "$(cat "${mig_dir}/caddy/sites/oldfe.example.com.caddy")" \
+  "failed caddy_validate during doctor --fix must roll back oldfe.example.com.caddy"
+[[ ! -e "${mig_dir}/nginx/conf.d/oldfe.example.com.tls-mode" ]] \
+  || fail_msg "failed caddy_validate rollback must clean up newly created .tls-mode"
+
+# Re-seed permission drift after the single-domain rollback check so full doctor --fix exercises all 7 self-heals
+chmod 755 "${mig_dir}/logs/oldfe.example.com" \
+          "${mig_dir}/deploy-history/oldfe.example.com" \
+          "${mig_dir}/backups/oldfe.example.com"
+chmod 644 "${mig_dir}/logs/oldfe.example.com/2025-01-01.log" \
+          "${mig_dir}/deploy-history/oldfe.example.com/.deploy.flock" \
+          "${mig_dir}/deploy-history/oldfe.example.com/history.tsv" \
+          "${mig_dir}/nginx/conf.d/oldfe.example.com.site-type"
+
+# Now run full doctor --fix --json and verify complete migration + idempotency
+mig_fix_json="$(
+  DATA_DIR="$mig_dir"
+  CONTAINER_WWW="${mig_dir}/www"
+  WWW_ROOT="${mig_dir}/www"
+  NGINX_CONF="${mig_dir}/nginx/conf.d"
+  CADDY_SITES="${mig_dir}/caddy/sites"
+  SSL_DIR="${mig_dir}/ssl"
+  WEBHOOK_DIR="${mig_dir}/webhook"
+  WEBHOOK_HISTORY_DIR="${mig_dir}/deploy-history"
+  WEBHOOK_LISTENER_ENV="${mig_dir}/webhook/listener.env"
+  container_ok() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  _devops_crontab() {
+    if [[ "${1:-}" = "-l" ]]; then cat "$mock_cron_file"; else cat > "$mock_cron_file"; fi
+  }
+  reset_menu_deploy_state
+  parse_args --fix --json
+  cmd_doctor
+)" || fail_msg "doctor --fix --json on legacy migration sandbox failed"
+
+mig_recheck_json="$(
+  DATA_DIR="$mig_dir"
+  CONTAINER_WWW="${mig_dir}/www"
+  WWW_ROOT="${mig_dir}/www"
+  NGINX_CONF="${mig_dir}/nginx/conf.d"
+  CADDY_SITES="${mig_dir}/caddy/sites"
+  SSL_DIR="${mig_dir}/ssl"
+  WEBHOOK_DIR="${mig_dir}/webhook"
+  WEBHOOK_HISTORY_DIR="${mig_dir}/deploy-history"
+  WEBHOOK_LISTENER_ENV="${mig_dir}/webhook/listener.env"
+  container_ok() { return 0; }
+  caddy_validate() { return 0; }
+  _devops_crontab() {
+    if [[ "${1:-}" = "-l" ]]; then cat "$mock_cron_file"; else cat > "$mock_cron_file"; fi
+  }
+  reset_menu_deploy_state
+  parse_args --json
+  cmd_doctor
+)" || fail_msg "doctor --json recheck on legacy migration sandbox failed"
+
+python3 - "$mig_fix_json" "$mig_recheck_json" <<'PY' || fail_msg "doctor --fix migration & idempotency assertions failed"
+import json, sys
+fixed_rep = json.loads(sys.argv[1])
+recheck_rep = json.loads(sys.argv[2])
+assert fixed_rep["fail"] == 0 and fixed_rep["fixed"] >= 6, fixed_rep
+assert recheck_rep["fail"] == 0 and recheck_rep["fixed"] == 0 and recheck_rep["warn"] == 0, recheck_rep
+PY
+
+# Verify migrated artifacts in detail
+assert_eq "664" "$(_doctor_mode_octal "${mig_dir}/nginx/conf.d/oldfe.example.com.site-type")" "ordinary .site-type migrated to 0664"
+assert_eq "660" "$(_doctor_mode_octal "${mig_dir}/logs/oldfe.example.com/2025-01-01.log")" "historical .log migrated to 0660"
+assert_eq "700" "$(_doctor_mode_octal "${mig_dir}/deploy-history/oldfe.example.com")" "deploy-history/<dom> migrated to 0700"
+assert_eq "600" "$(_doctor_mode_octal "${mig_dir}/deploy-history/oldfe.example.com/.deploy.flock")" ".deploy.flock migrated to 0600"
+assert_eq "600" "$(_doctor_mode_octal "${mig_dir}/deploy-history/oldfe.example.com/history.tsv")" "history.tsv migrated to 0600"
+assert_eq "700" "$(_doctor_mode_octal "${mig_dir}/backups/oldfe.example.com/update-20250101000000")" "backups snapshot dir migrated to 0700"
+
+grep -q '^# lnmp-standalone-webhook-proxy$' "${mig_dir}/caddy/sites/oldhook.example.com.caddy" \
+  || fail_msg "oldhook.example.com.caddy missing # lnmp-standalone-webhook-proxy header after doctor --fix"
+
+migrated_oldfe_cf="${mig_dir}/caddy/sites/oldfe.example.com.caddy"
+! _doctor_caddy_has_toplevel_try_files "$migrated_oldfe_cf" \
+  || fail_msg "migrated oldfe.example.com.caddy still has top-level try_files"
+grep -Eq '^[[:space:]]*tls[[:space:]]+/ssl/oldfe\.example\.com/fullchain\.cer[[:space:]]+' "$migrated_oldfe_cf" \
+  || fail_msg "migrated oldfe.example.com.caddy lost local tls /ssl/ directive"
+grep -Fq "root * ${mig_dir}/www/oldfe.example.com/apps/portal/dist" "$migrated_oldfe_cf" \
+  || fail_msg "migrated oldfe.example.com.caddy lost custom apps/portal/dist root"
+assert_eq "apps/portal/dist" "$(tr -d '[:space:]' < "${mig_dir}/nginx/conf.d/oldfe.example.com.frontend-root")" \
+  "migrated oldfe.example.com persisted custom .frontend-root"
+grep -Fq "# deploy-site webhook-proxy BEGIN" "$migrated_oldfe_cf" \
+  || fail_msg "migrated oldfe.example.com.caddy lost webhook-proxy block"
+grep -Fq "# deploy-site maintenance BEGIN" "$migrated_oldfe_cf" \
+  || fail_msg "migrated oldfe.example.com.caddy lost maintenance block"
+
+migrated_cron="$(cat "$mock_cron_file")"
+[[ "$migrated_cron" == *"sudo -n /usr/local/libexec/lnmp-docker exec"* ]] \
+  || fail_msg "migrated Laravel crontab missing sudo -n /usr/local/libexec/lnmp-docker exec"
+[[ "$migrated_cron" == *"umask 0002; php artisan schedule:run"* ]] \
+  || fail_msg "migrated Laravel crontab missing umask 0002"
+[[ "$migrated_cron" == *">> \"${mig_dir}/www/lvold.example.com/storage/logs/cron.log\" 2>&1 # lnmp-site:lvold.example.com"* ]] \
+  || fail_msg "migrated Laravel crontab missing quoted log path or # lnmp-site marker: ${migrated_cron}"
+
+# 19e. [P1-7] Legacy PM2 process name (lnmp-oldpm2-example-com) smooth transition on cmd_restart without EADDRINUSE
+mkdir -p "${WWW_ROOT}/oldpm2.example.com"
+printf '{"name":"oldpm2","scripts":{"start":"node server.js"}}\n' > "${WWW_ROOT}/oldpm2.example.com/package.json"
+write_site_type_file "oldpm2.example.com" "pm2"
+printf '3095\n' > "$(site_pm2_port_file "oldpm2.example.com")"
+gen_caddy_pm2 "oldpm2.example.com" "3095"
+_caddy_backup_commit
+
+pm2_order_log="${TEST_BASE}/pm2-restart-order.log"
+: > "$pm2_order_log"
+(
+  reset_menu_deploy_state
+  container_ok() { return 0; }
+  caddy_validate() { return 0; }
+  caddy_reload() { return 0; }
+  _pm2_wait_app_online() { return 0; }
+  _pm2_devops_bash_c() {
+    local c="$1"
+    if [[ "$c" == *"pm2 jlist"* ]]; then
+      printf '[{"name":"lnmp-oldpm2-example-com","pm2_env":{"status":"online","pm_cwd":"%s"}}]\n' "${WWW_ROOT}/oldpm2.example.com"
+      return 0
+    fi
+    if [[ "$c" == *"pm2 describe"* && "$c" == *"lnmp-oldpm2-example-com"* ]]; then
+      return 0
+    fi
+    if [[ "$c" == *"pm2 describe"* && "$c" == *"lnmp-oldpm2_dot_example_dot_com"* ]]; then
+      return 1
+    fi
+    if [[ "$c" == *"pm2 delete"* && "$c" == *"lnmp-oldpm2-example-com"* ]]; then
+      echo "DELETE_LEGACY" >> "$pm2_order_log"
+      return 0
+    fi
+    if [[ "$c" == *"pm2 start npm --name lnmp-oldpm2_dot_example_dot_com"* ]]; then
+      echo "START_NEW" >> "$pm2_order_log"
+      return 0
+    fi
+    if [[ "$c" == "pm2 save" ]]; then
+      echo "SAVE" >> "$pm2_order_log"
+      return 0
+    fi
+    return 0
+  }
+  parse_args --domain=oldpm2.example.com
+  cmd_restart >/dev/null
+) || fail_msg "cmd_restart on legacy-named PM2 site failed"
+
+assert_eq $'DELETE_LEGACY\nSTART_NEW\nSAVE' "$(cat "$pm2_order_log")" \
+  "cmd_restart must delete legacy PM2 process BEFORE starting new process name, then pm2 save"
+
+# 19f. [P2] Horizon supervisor direct-write config alignment (stopasgroup/killasgroup) & two-line sudoers
+grep -Fq "/usr/local/libexec/lnmp-docker *" "${ROOT}/lib/deploy/tools.sh" \
+  && grep -Fq "/usr/local/libexec/lnmp-horizon *" "${ROOT}/lib/deploy/tools.sh" \
+  || fail_msg "_install_lnmp_docker_helper must write both lnmp-docker and lnmp-horizon sudoers lines"
+
+hz_check_conf="${TEST_BASE}/horizon-env.conf"
+printf 'LNMP_DATA_DIR=%s\nCONTAINER_WWW=%s\nDEVOPS_USER=%s\n' "$DATA_DIR" "$CONTAINER_WWW" "$DEVOPS_USER" > "$hz_check_conf"
+hz_written="${TEST_BASE}/lv.example.com-horizon.conf"
+(
+  horizon_supervisor_conf_path() { return 1; }
+  horizon_supervisor_conf_write_path() { printf '%s' "$hz_written"; }
+  supervisord_ready() { return 1; }
+  if [[ "$(id -u)" -ne 0 ]]; then
+    sudo() {
+      # Capture stdin sent to lnmp-horizon write and also validate via lnmp-horizon --check
+      cat > "$hz_written"
+    }
+  fi
+  setup_horizon "lv.example.com" >/dev/null 2>&1
+) || fail_msg "setup_horizon test invocation failed"
+
+grep -Fq "stopasgroup=true" "$hz_written" || fail_msg "setup_horizon body missing stopasgroup=true"
+grep -Fq "killasgroup=true" "$hz_written" || fail_msg "setup_horizon body missing killasgroup=true"
+LNMP_CONF_FILE="$hz_check_conf" LNMP_HORIZON_TEST_UID="$(id -u "$DEVOPS_USER")" LNMP_HORIZON_TEST_GID="$(id -g "$DEVOPS_USER")" \
+  "$BASH" "${ROOT}/scripts/lnmp-horizon" --check write "lv.example.com" < "$hz_written" \
+  || fail_msg "setup_horizon generated config rejected by scripts/lnmp-horizon --check"
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

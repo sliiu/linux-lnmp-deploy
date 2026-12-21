@@ -110,16 +110,18 @@ _pm2_devops_bash_c() {
 }
 
 _pm2_drop_legacy_fallback() {
-  local domain="$1" app="$2" legacy cwd site_dir
+  local domain="$1" app="$2" legacy cwd site_dir real_cwd="" real_site=""
   legacy="$(_pm2_legacy_fallback_app_name "$domain")"
   [[ "$legacy" != "$app" ]] || return 0
   site_dir="${WWW_ROOT}/${domain}"
-  _pm2_devops_bash_c "pm2 describe '${legacy}' &>/dev/null" || return 0
+  _pm2_devops_bash_c "pm2 describe $(_shell_quote "$legacy") &>/dev/null" || return 0
   cwd="$(_pm2_process_cwd "$legacy" 2>/dev/null || true)"
   cwd="${cwd%/}"
-  if [[ "$cwd" = "$site_dir" ]]; then
+  [[ -n "$cwd" && -d "$cwd" ]] && real_cwd="$(cd -P "$cwd" 2>/dev/null && pwd || true)"
+  [[ -d "$site_dir" ]] && real_site="$(cd -P "$site_dir" 2>/dev/null && pwd || true)"
+  if [[ "$cwd" = "${site_dir%/}" || ( -n "$real_cwd" && -n "$real_site" && "$real_cwd" = "$real_site" ) ]]; then
     info "删除旧 PM2 回退进程名 ${legacy}"
-    _pm2_devops_bash_c "pm2 delete '${legacy}'" 2>/dev/null || true
+    _pm2_devops_bash_c "pm2 delete $(_shell_quote "$legacy")" 2>/dev/null || true
   fi
 }
 
@@ -597,8 +599,9 @@ stop_pm2_site() {
   local domain="$1" app
   [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || return 0
   app="$(pm2_app_name "$domain")"
-  if _pm2_devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
-    _pm2_devops_bash_c "pm2 delete '${app}'" 2>/dev/null || true
+  _pm2_drop_legacy_fallback "$domain" "$app"
+  if _pm2_devops_bash_c "pm2 describe $(_shell_quote "$app") &>/dev/null"; then
+    _pm2_devops_bash_c "pm2 delete $(_shell_quote "$app")" 2>/dev/null || true
     _pm2_devops_bash_c "pm2 save" 2>/dev/null || true
     ok "PM2 进程已删除: ${app}"
   fi

@@ -201,6 +201,8 @@ stdout_logfile_maxbytes=10MB
 stdout_logfile_backups=3
 stopwaitsecs=60
 stopsignal=TERM
+stopasgroup=true
+killasgroup=true
 HORIZON
 )"
   if [[ "$had_existing" -eq 1 ]]; then
@@ -248,7 +250,7 @@ REDIS_PASSWORD_FROM_CLI=0
 NEED_DB="" DB_CONNECTION="" DB_HOST="" DB_NAME="" DB_PWD="" DB_USERNAME="" DB_PORT=""
 DB_PWD_FROM_CLI=0
 CREATE_DB="" RUN_MIGRATE="" RUN_SEED="" ADD_CRONTAB="" NEED_HORIZON=""
-FRONTEND_ROOT=""
+FRONTEND_ROOT="" FRONTEND_ROOT_CLI=0
 SITE_PM2_PORT="" SITE_PM2_PORT_CLI=0 SITE_PM2_CMD="" SITE_PM2_CMD_CLI=0 PM2_BUILD=""
 SITE_SPRING_PORT="" SITE_SPRING_PORT_CLI=0 SITE_SPRING_JAR="" SITE_SPRING_JAR_CLI=0
 SPRING_BUILD="" SITE_SPRING_PROFILES="" SITE_SPRING_PROFILES_CLI=0
@@ -320,6 +322,7 @@ reset_menu_deploy_state() {
   ADD_CRONTAB=""
   NEED_HORIZON=""
   FRONTEND_ROOT=""
+  FRONTEND_ROOT_CLI=0
   SITE_PM2_PORT="" SITE_PM2_PORT_CLI=0 SITE_PM2_CMD="" SITE_PM2_CMD_CLI=0 PM2_BUILD=""
   SITE_SPRING_PORT="" SITE_SPRING_PORT_CLI=0 SITE_SPRING_JAR="" SITE_SPRING_JAR_CLI=0
   SPRING_BUILD="" SITE_SPRING_PROFILES="" SITE_SPRING_PROFILES_CLI=0
@@ -408,7 +411,7 @@ _parse_flag_needs_value() {
   case "$1" in
     --*=*) return 1 ;;
     -f|--follow|--json|--fix|--yes|--all|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--webhook-no-incremental|--webhook-only) return 1 ;;
-    --sse-prefixes|--php-version|--redis-password|--db-password|--pm2-port|--pm2-cmd|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts) return 1 ;;
+    --sse-prefixes|--php-version|--redis-password|--db-password|--frontend-root|--pm2-port|--pm2-cmd|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts) return 1 ;;
     --*) return 0 ;;
     *) return 1 ;;
   esac
@@ -509,8 +512,23 @@ parse_args() {
       --add-crontab)     shift; ADD_CRONTAB="$1" ;;
       --need-horizon=*)  NEED_HORIZON="${1#*=}" ;;
       --need-horizon)    shift; NEED_HORIZON="$1" ;;
-      --frontend-root=*) FRONTEND_ROOT="${1#*=}"; [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效 --frontend-root: ${FRONTEND_ROOT}" ;;
-      --frontend-root)   shift; FRONTEND_ROOT="$1"; [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效 --frontend-root: ${FRONTEND_ROOT}" ;;
+      --frontend-root=*)
+        FRONTEND_ROOT="${1#*=}"
+        FRONTEND_ROOT_CLI=1
+        [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." || "$FRONTEND_ROOT" = "-" ]] \
+          || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效 --frontend-root: ${FRONTEND_ROOT}"
+        ;;
+      --frontend-root)
+        FRONTEND_ROOT_CLI=1
+        if [[ $# -ge 2 && "$2" != --* ]]; then
+          shift
+          FRONTEND_ROOT="$1"
+        else
+          FRONTEND_ROOT=""
+        fi
+        [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." || "$FRONTEND_ROOT" = "-" ]] \
+          || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效 --frontend-root: ${FRONTEND_ROOT}"
+        ;;
       --pm2-port=*)      SITE_PM2_PORT="${1#*=}"; SITE_PM2_PORT_CLI=1 ;;
       --pm2-port)
         SITE_PM2_PORT_CLI=1
@@ -982,6 +1000,7 @@ _cmd_add_webhook_release_site() {
       warn "可先配置 ${WWW_ROOT}/${domain}/.env.production 与 .env.production.local"
     fi
   else
+    rm -f "$(site_frontend_root_file "$domain")" 2>/dev/null || true
     fix_site_readable_for_nginx "$domain" "frontend" ""
   fi
 
@@ -1101,7 +1120,7 @@ collect_non_interactive_defaults() {
     [[ -n "$SITE_SPRING_PORT" ]] && SITE_SPRING_PORT_CLI=1
     [[ -n "$SITE_SPRING_JAR" ]] && SITE_SPRING_JAR_CLI=1
   elif [[ "$SITE_TYPE" = "frontend" && "${WEBHOOK_MODE:-}" != "release" ]]; then
-    [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效前端子目录: ${FRONTEND_ROOT}"
+    [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." || "$FRONTEND_ROOT" = "-" ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效前端子目录: ${FRONTEND_ROOT}"
   fi
 
   SSL_DNS="${SSL_DNS:-${ACME_SSL_DNS_DEFAULT:-webroot}}"
@@ -1287,10 +1306,11 @@ collect_interactive() {
         SITE_SPRING_PROFILES=$PROMPT_RESULT
         SITE_SPRING_PROFILES_CLI=1
       fi
-    elif [[ "$SITE_TYPE" = "frontend" && "${WEBHOOK_MODE:-}" != "release" && -z "$FRONTEND_ROOT" ]]; then
+    elif [[ "$SITE_TYPE" = "frontend" && "${WEBHOOK_MODE:-}" != "release" && "${FRONTEND_ROOT_CLI:-0}" -ne 1 && -z "$FRONTEND_ROOT" ]]; then
       prompt "前端子目录（回车=自动 dist 优先）" ""
       FRONTEND_ROOT=$PROMPT_RESULT
-      [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效前端子目录: ${FRONTEND_ROOT}"
+      [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." || "$FRONTEND_ROOT" = "-" ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效前端子目录: ${FRONTEND_ROOT}"
+      [[ -n "$FRONTEND_ROOT" ]] && FRONTEND_ROOT_CLI=1
     fi
   fi
 
@@ -1497,7 +1517,10 @@ cmd_add() {
   if _adding_webhook_release_site; then
     _cmd_add_webhook_release_site
   elif [[ "$SITE_TYPE" = "frontend" ]]; then
-    [[ "$_release_wh" -eq 0 ]] && _fe_sub=$(effective_frontend_subdir "$DOMAIN")
+    if [[ "$_release_wh" -eq 0 ]]; then
+      apply_site_frontend_root_cli "$DOMAIN"
+      _fe_sub=$(effective_frontend_subdir "$DOMAIN")
+    fi
     gen_nginx_frontend "$DOMAIN" "$_fe_sub"
     _nginx_reload_or_die
     ok "Caddy 配置已生成"
@@ -1961,11 +1984,13 @@ cmd_update() {
     _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已 reload（→ $(proxy_pass_for_site "$DOMAIN")）"
   else
     if frontend_release_webhook_site "$DOMAIN" 2>/dev/null; then
+      rm -f "$(site_frontend_root_file "$DOMAIN")" 2>/dev/null || true
       warn "Webhook Release 站点：请通过 Release 推送更新（update 不拉代码）"
       gen_nginx_frontend "$DOMAIN" ""
       fix_site_readable_for_nginx "$DOMAIN" "frontend" ""
     else
       local _feu _dist_u="${WWW_ROOT}/${DOMAIN}"
+      apply_site_frontend_root_cli "$DOMAIN"
       _feu=$(effective_frontend_subdir "$DOMAIN")
       [[ -n "$_feu" ]] && _dist_u="${_dist_u}/${_feu}"
       if [[ -d "$_dist_u" ]] && [[ -n "$(ls -A "$_dist_u" 2>/dev/null)" ]]; then

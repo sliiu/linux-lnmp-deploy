@@ -129,11 +129,12 @@ _doctor_check_shared_dir() {
 _doctor_check_dirs_and_conf_perms() {
   local filter_dom="${1:-}"
   local caddy_dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
-  local is_root=0 has_devops=0 dg=""
+  local is_root=0 has_devops=0 dg="" du=""
   [[ "$(id -u)" -eq 0 ]] && is_root=1
   if _doctor_devops_exists; then
     has_devops=1
     dg="$(_doctor_devops_gid)"
+    du="$(_doctor_devops_uid)"
   fi
 
   _doctor_check_shared_dir "dir_caddy_sites" "$caddy_dir" "Caddy 站点配置目录权限" "2775" "775" 1
@@ -146,7 +147,202 @@ _doctor_check_dirs_and_conf_perms() {
   _doctor_check_shared_dir "dir_deploy_history" "${DATA_DIR}/deploy-history" "部署历史目录权限" "700" "700" 0
   _doctor_check_shared_dir "dir_backups" "${DATA_DIR}/backups" "站点备份目录权限" "700" "700" 0
 
-  local -a bad_caddy=() bad_secret=()
+  # 递归巡检 ${DATA_DIR}/logs 下全部历史子目录 (2770) 与 .log 文件 (0660, 属组 devops)
+  local -a bad_logs_tree=() log_roots=() log_scan_targets=()
+  local lr lsub lf lmode lgid log_slug="" top_logs_mode=""
+  if [[ -d "${DATA_DIR}/logs" ]]; then
+    top_logs_mode="$(_doctor_mode_octal "${DATA_DIR}/logs")"
+    if [[ -n "$filter_dom" ]]; then
+      [[ -d "${DATA_DIR}/logs/${filter_dom}" ]] && log_roots+=("${DATA_DIR}/logs/${filter_dom}")
+      log_slug="$(_deploy_log_safe_slug "$filter_dom")"
+      if [[ "$log_slug" != "$filter_dom" && -d "${DATA_DIR}/logs/${log_slug}" ]]; then
+        log_roots+=("${DATA_DIR}/logs/${log_slug}")
+      fi
+      log_scan_targets=("${log_roots[@]+"${log_roots[@]}"}")
+    else
+      shopt -s nullglob
+      for lr in "${DATA_DIR}/logs"/*/; do
+        [[ -d "$lr" ]] && log_roots+=("${lr%/}")
+      done
+      shopt -u nullglob
+      log_scan_targets=("${DATA_DIR}/logs")
+    fi
+    for lr in "${log_roots[@]+"${log_roots[@]}"}"; do
+      while IFS= read -r -d '' lsub; do
+        lmode="$(_doctor_mode_octal "$lsub")"
+        lgid="$(_doctor_gid "$lsub")"
+        if [[ "$has_devops" -eq 1 ]]; then
+          if [[ "$is_root" -eq 1 ]]; then
+            if [[ ( "$lmode" != "2770" && ! ( "$top_logs_mode" = "770" && "$lmode" = "770" ) ) || "$lgid" != "$dg" ]]; then
+              bad_logs_tree+=("${lsub#"${DATA_DIR}/logs/"}(${lmode})")
+            fi
+          else
+            if [[ ( "$lmode" != "2770" && "$lmode" != "770" ) || ! -w "$lsub" ]]; then
+              bad_logs_tree+=("${lsub#"${DATA_DIR}/logs/"}(${lmode})")
+            fi
+          fi
+        else
+          if [[ "$lmode" != "700" && "$lmode" != "2770" && "$lmode" != "770" ]]; then
+            bad_logs_tree+=("${lsub#"${DATA_DIR}/logs/"}(${lmode})")
+          fi
+        fi
+      done < <(find "$lr" -type d -print0 2>/dev/null || true)
+    done
+    for lr in "${log_scan_targets[@]+"${log_scan_targets[@]}"}"; do
+      while IFS= read -r -d '' lf; do
+        lmode="$(_doctor_mode_octal "$lf")"
+        lgid="$(_doctor_gid "$lf")"
+        if [[ "$has_devops" -eq 1 ]]; then
+          if [[ "$lmode" != "660" ]] || { [[ "$is_root" -eq 1 ]] && [[ "$lgid" != "$dg" ]]; }; then
+            bad_logs_tree+=("${lf#"${DATA_DIR}/logs/"}(${lmode})")
+          fi
+        else
+          if [[ "$lmode" != "600" && "$lmode" != "660" ]]; then
+            bad_logs_tree+=("${lf#"${DATA_DIR}/logs/"}(${lmode})")
+          fi
+        fi
+      done < <(find "$lr" -type f -name '*.log' -print0 2>/dev/null || true)
+    done
+  fi
+
+  if [[ "${DOCTOR_FIX:-0}" = "1" && ${#bad_logs_tree[@]} -gt 0 ]]; then
+    local _dg_name=""
+    [[ "$has_devops" -eq 1 ]] && _dg_name="$(_devops_primary_group)"
+    for lr in "${log_scan_targets[@]+"${log_scan_targets[@]}"}"; do
+      [[ -d "$lr" ]] || continue
+      if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 && -n "$_dg_name" ]]; then
+        chgrp -Rh "$_dg_name" "$lr" 2>/dev/null || chgrp -R "$_dg_name" "$lr" 2>/dev/null || true
+      fi
+      while IFS= read -r -d '' lsub; do
+        if [[ "$has_devops" -eq 1 ]]; then
+          chmod 2770 "$lsub" 2>/dev/null || true
+          [[ "$(_doctor_mode_octal "$lsub")" = "2770" ]] || chmod 770 "$lsub" 2>/dev/null || true
+        else
+          chmod 700 "$lsub" 2>/dev/null || true
+        fi
+      done < <(find "$lr" -type d -print0 2>/dev/null || true)
+      if [[ "$has_devops" -eq 1 ]]; then
+        find "$lr" -type f -name '*.log' -exec chmod 660 {} + 2>/dev/null || true
+      else
+        find "$lr" -type f -name '*.log' -exec chmod 600 {} + 2>/dev/null || true
+      fi
+    done
+  fi
+
+  if [[ ${#bad_logs_tree[@]} -eq 0 ]]; then
+    doctor_record ok "perms_logs_tree" "历史日志子目录与文件权限 (2770 / 0660)" "全部符合预期"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    doctor_record fixed "perms_logs_tree" "历史日志子目录与文件权限 (2770 / 0660)" "已递归修复: ${bad_logs_tree[*]}"
+  else
+    doctor_record warn "perms_logs_tree" "历史日志子目录或文件权限漂移" "期望目录 2770 / 日志 0660，异常: ${bad_logs_tree[*]}" "deploy-site.sh doctor --fix"
+  fi
+
+  # 递归巡检 ${DATA_DIR}/deploy-history 与 ${DATA_DIR}/backups 下历史快照及锁文件属主/权限
+  local -a bad_hist_bak=()
+  local hb_base hb_dom_dir hb_sub hb_f hb_mode hb_ug foreign_hit=""
+  for hb_base in "${DATA_DIR}/deploy-history" "${DATA_DIR}/backups"; do
+    [[ -d "$hb_base" ]] || continue
+    local -a hb_targets=()
+    if [[ -n "$filter_dom" ]]; then
+      [[ -d "${hb_base}/${filter_dom}" ]] && hb_targets+=("${hb_base}/${filter_dom}")
+    else
+      shopt -s nullglob
+      for hb_dom_dir in "${hb_base}"/*/; do
+        [[ -d "$hb_dom_dir" ]] && hb_targets+=("${hb_dom_dir%/}")
+      done
+      shopt -u nullglob
+    fi
+    for hb_dom_dir in "${hb_targets[@]+"${hb_targets[@]}"}"; do
+      hb_mode="$(_doctor_mode_octal "$hb_dom_dir")"
+      hb_ug="$(_doctor_uid_gid "$hb_dom_dir")"
+      if [[ "$hb_mode" != "700" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && [[ "$hb_ug" != "${du}:${dg}" ]]; }; then
+        bad_hist_bak+=("${hb_dom_dir#"${DATA_DIR}/"}(${hb_mode})")
+      fi
+      if [[ "$hb_base" = "${DATA_DIR}/deploy-history" ]]; then
+        for hb_f in "${hb_dom_dir}/.deploy.flock" "${hb_dom_dir}/.deploy.lock" "${hb_dom_dir}/history.tsv"; do
+          [[ -f "$hb_f" ]] || continue
+          hb_mode="$(_doctor_mode_octal "$hb_f")"
+          hb_ug="$(_doctor_uid_gid "$hb_f")"
+          if [[ "$hb_mode" != "600" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && [[ "$hb_ug" != "${du}:${dg}" ]]; }; then
+            bad_hist_bak+=("${hb_f#"${DATA_DIR}/"}(${hb_mode})")
+          fi
+        done
+      fi
+      shopt -s nullglob
+      for hb_sub in "${hb_dom_dir}"/*/; do
+        [[ -d "$hb_sub" ]] || continue
+        hb_sub="${hb_sub%/}"
+        hb_mode="$(_doctor_mode_octal "$hb_sub")"
+        hb_ug="$(_doctor_uid_gid "$hb_sub")"
+        if [[ "$hb_mode" != "700" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && [[ "$hb_ug" != "${du}:${dg}" ]]; }; then
+          bad_hist_bak+=("${hb_sub#"${DATA_DIR}/"}(${hb_mode})")
+        fi
+      done
+      shopt -u nullglob
+      if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]]; then
+        foreign_hit="$(find "$hb_dom_dir" ! -type l \( ! -user "$du" -o ! -group "$dg" \) -print -quit 2>/dev/null || true)"
+        if [[ -n "$foreign_hit" ]]; then
+          bad_hist_bak+=("${foreign_hit#"${DATA_DIR}/"}(owner)")
+        fi
+      fi
+    done
+    if [[ -z "$filter_dom" && "$is_root" -eq 1 && "$has_devops" -eq 1 ]]; then
+      foreign_hit="$(find "$hb_base" -maxdepth 1 ! -type l \( ! -user "$du" -o ! -group "$dg" \) -print -quit 2>/dev/null || true)"
+      if [[ -n "$foreign_hit" ]]; then
+        bad_hist_bak+=("${foreign_hit#"${DATA_DIR}/"}(owner)")
+      fi
+    fi
+  done
+
+  if [[ "${DOCTOR_FIX:-0}" = "1" && ${#bad_hist_bak[@]} -gt 0 ]]; then
+    local _du_grp=""
+    [[ "$has_devops" -eq 1 ]] && _du_grp="${DEVOPS_USER:-devops}:$(_devops_primary_group)"
+    for hb_base in "${DATA_DIR}/deploy-history" "${DATA_DIR}/backups"; do
+      [[ -d "$hb_base" ]] || continue
+      local -a hb_fix_targets=()
+      if [[ -n "$filter_dom" ]]; then
+        if [[ -d "${hb_base}/${filter_dom}" ]]; then
+          hb_fix_targets+=("${hb_base}/${filter_dom}")
+          if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]]; then
+            chown -Rh "$_du_grp" "${hb_base}/${filter_dom}" 2>/dev/null || chown -R "$_du_grp" "${hb_base}/${filter_dom}" 2>/dev/null || true
+          fi
+        fi
+      else
+        if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]]; then
+          chown -Rh "$_du_grp" "$hb_base" 2>/dev/null || chown -R "$_du_grp" "$hb_base" 2>/dev/null || true
+        fi
+        chmod 700 "$hb_base" 2>/dev/null || true
+        shopt -s nullglob
+        for hb_dom_dir in "${hb_base}"/*/; do
+          [[ -d "$hb_dom_dir" ]] && hb_fix_targets+=("${hb_dom_dir%/}")
+        done
+        shopt -u nullglob
+      fi
+      for hb_dom_dir in "${hb_fix_targets[@]+"${hb_fix_targets[@]}"}"; do
+        chmod 700 "$hb_dom_dir" 2>/dev/null || true
+        if [[ "$hb_base" = "${DATA_DIR}/deploy-history" ]]; then
+          for hb_f in "${hb_dom_dir}/.deploy.flock" "${hb_dom_dir}/.deploy.lock" "${hb_dom_dir}/history.tsv"; do
+            [[ -f "$hb_f" ]] && chmod 600 "$hb_f" 2>/dev/null || true
+          done
+        fi
+        shopt -s nullglob
+        for hb_sub in "${hb_dom_dir}"/*/; do
+          [[ -d "$hb_sub" ]] && chmod 700 "${hb_sub%/}" 2>/dev/null || true
+        done
+        shopt -u nullglob
+      done
+    done
+  fi
+
+  if [[ ${#bad_hist_bak[@]} -eq 0 ]]; then
+    doctor_record ok "perms_history_backups_tree" "历史部署记录与快照备份权限" "全部符合预期"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    doctor_record fixed "perms_history_backups_tree" "历史部署记录与快照备份权限" "已递归修复: ${bad_hist_bak[*]}"
+  else
+    doctor_record warn "perms_history_backups_tree" "历史部署记录或快照备份权限漂移" "异常: ${bad_hist_bak[*]}" "deploy-site.sh doctor --fix"
+  fi
+
+  local -a bad_caddy=() bad_meta=() bad_secret=()
   local f bn dom mode ug
   shopt -s nullglob
   for f in "$caddy_dir"/*.caddy "$caddy_dir"/*.security; do
@@ -162,27 +358,40 @@ _doctor_check_dirs_and_conf_perms() {
     fi
   done
 
-  for f in "${NGINX_CONF}"/*.spring-env "${NGINX_CONF}"/*.webhook; do
+  for f in "${NGINX_CONF}"/*; do
     [[ -f "$f" ]] || continue
     bn="$(basename "$f")"
-    dom="${bn%.spring-env}"
-    dom="${dom%.webhook}"
-    [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
-    mode="$(_doctor_mode_octal "$f")"
-    ug="$(_doctor_uid_gid "$f")"
-    if [[ "$has_devops" -eq 1 ]]; then
-      if [[ "$mode" != "640" ]] || { [[ "$is_root" -eq 1 ]] && [[ "$ug" != "0:${dg}" ]]; }; then
-        bad_secret+=("${bn}(${mode})")
-      fi
-    else
-      if [[ "$mode" != "640" && "$mode" != "600" ]]; then
-        bad_secret+=("${bn}(${mode})")
-      fi
-    fi
+    case "$bn" in
+      *.spring-env|*.webhook)
+        dom="${bn%.spring-env}"
+        dom="${dom%.webhook}"
+        [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
+        mode="$(_doctor_mode_octal "$f")"
+        ug="$(_doctor_uid_gid "$f")"
+        if [[ "$has_devops" -eq 1 ]]; then
+          if [[ "$mode" != "640" ]] || { [[ "$is_root" -eq 1 ]] && [[ "$ug" != "0:${dg}" ]]; }; then
+            bad_secret+=("${bn}(${mode})")
+          fi
+        else
+          if [[ "$mode" != "640" && "$mode" != "600" ]]; then
+            bad_secret+=("${bn}(${mode})")
+          fi
+        fi
+        ;;
+      *)
+        dom="${bn%.*}"
+        [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
+        mode="$(_doctor_mode_octal "$f")"
+        ug="$(_doctor_uid_gid "$f")"
+        if [[ "$mode" != "664" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && [[ "$ug" != "0:${dg}" ]]; }; then
+          bad_meta+=("${bn}(${mode})")
+        fi
+        ;;
+    esac
   done
   shopt -u nullglob
 
-  if [[ "${DOCTOR_FIX:-0}" = "1" && ( ${#bad_caddy[@]} -gt 0 || ${#bad_secret[@]} -gt 0 ) ]]; then
+  if [[ "${DOCTOR_FIX:-0}" = "1" && ( ${#bad_caddy[@]} -gt 0 || ${#bad_meta[@]} -gt 0 || ${#bad_secret[@]} -gt 0 ) ]]; then
     _doctor_run_quiet normalize_nginx_conf_d
   fi
 
@@ -194,6 +403,14 @@ _doctor_check_dirs_and_conf_perms() {
     doctor_record warn "perms_caddy_files" "Caddy 站点配置文件权限漂移" "期望 0664，异常: ${bad_caddy[*]}" "deploy-site.sh doctor --fix"
   fi
 
+  if [[ ${#bad_meta[@]} -eq 0 ]]; then
+    doctor_record ok "perms_site_meta" "普通站点元数据文件权限 (0664)" "全部符合预期"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    doctor_record fixed "perms_site_meta" "普通站点元数据文件权限 (0664)" "已修复为 0664: ${bad_meta[*]}"
+  else
+    doctor_record warn "perms_site_meta" "普通站点元数据文件权限漂移" "期望 0664，异常: ${bad_meta[*]}" "deploy-site.sh doctor --fix"
+  fi
+
   if [[ ${#bad_secret[@]} -eq 0 ]]; then
     doctor_record ok "perms_secret_meta" "敏感站点元数据权限 (.spring-env / .webhook 0640)" "全部符合预期"
   elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
@@ -201,6 +418,338 @@ _doctor_check_dirs_and_conf_perms() {
   else
     doctor_record fail "perms_secret_meta" "敏感站点元数据权限漂移" "期望 0640，异常: ${bad_secret[*]}" "deploy-site.sh doctor --fix"
   fi
+}
+
+_doctor_webhook_listen_port() {
+  local envf="${WEBHOOK_LISTENER_ENV:-${DATA_DIR}/webhook/listener.env}" p=""
+  if [[ -f "$envf" ]] && declare -F _webhook_read_kv >/dev/null 2>&1; then
+    p="$(_webhook_read_kv "$envf" WEBHOOK_PORT 2>/dev/null || true)"
+  fi
+  [[ -n "$p" ]] || p="${WEBHOOK_PORT:-9080}"
+  [[ "$p" =~ ^[0-9]+$ ]] || p="9080"
+  printf '%s' "$p"
+}
+
+_doctor_is_legacy_standalone_webhook_caddy() {
+  local dom="$1" cf wh_port sdir
+  [[ ! -f "$(site_type_file "$dom")" ]] || return 1
+  cf="$(site_caddy_file "$dom" 2>/dev/null || true)"
+  [[ -n "$cf" && -f "$cf" ]] || return 1
+  grep -q '^# lnmp-standalone-webhook-proxy$' "$cf" 2>/dev/null && return 1
+  grep -Eq '^[[:space:]]*(file_server|php_server)([[:space:]]|\{|$)' "$cf" 2>/dev/null && return 1
+  sdir="${WWW_ROOT}/${dom}"
+  if [[ -d "$sdir" ]]; then
+    if [[ -f "${sdir}/index.html" || -f "${sdir}/artisan" || -f "${sdir}/package.json" || -d "${sdir}/.git" || -f "${sdir}/.env" ]]; then
+      return 1
+    fi
+  fi
+  wh_port="$(_doctor_webhook_listen_port)"
+  grep -Eq "^[[:space:]]*reverse_proxy[[:space:]]+[^[:space:]#]*:${wh_port}([[:space:]]|\{|$)" "$cf" 2>/dev/null
+}
+
+_doctor_caddy_has_toplevel_try_files() {
+  local cf="$1"
+  [[ -f "$cf" ]] || return 1
+  awk '
+    {
+      line = $0
+      sub(/^[[:space:]]*#.*/, "", line)
+      if (line ~ /^[[:space:]]*$/) next
+      if (depth == 1 && line ~ /^[[:space:]]*try_files([[:space:]]|$)/) {
+        found = 1
+      }
+      tmp_open = line
+      tmp_close = line
+      n_open = gsub(/\{/, "{", tmp_open)
+      n_close = gsub(/\}/, "}", tmp_close)
+      depth += (n_open - n_close)
+      if (depth < 0) depth = 0
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$cf" 2>/dev/null
+}
+
+_doctor_extract_caddy_webhook_path_port() {
+  local cf="$1"
+  awk '
+    /^[[:space:]]*@deploy_site_webhook[[:space:]]+path[[:space:]]+/ && wh_path == "" {
+      p = $3
+      sub(/\/$/, "", p)
+      if (p != "") wh_path = p
+    }
+    /^[[:space:]]*handle[[:space:]]+@deploy_site_webhook([[:space:]]|\{)/ {
+      in_wh = 1
+    }
+    in_wh && /^[[:space:]]*reverse_proxy[[:space:]]+/ {
+      up = $2
+      if (match(up, /:[0-9]+$/)) {
+        wh_port = substr(up, RSTART + 1, RLENGTH - 1)
+      }
+      in_wh = 0
+    }
+    in_wh && /\}/ { in_wh = 0 }
+    END {
+      if (wh_path != "") {
+        printf "%s|%s", wh_path, wh_port
+      }
+    }
+  ' "$cf" 2>/dev/null || true
+}
+
+_doctor_migrate_legacy_frontend_caddy() {
+  local dom="$1" cf="$2" has_wh=0
+  if grep -Eq '^[[:space:]]*@deploy_site_webhook[[:space:]]' "$cf" 2>/dev/null; then
+    has_wh=1
+  fi
+  if [[ "${DOCTOR_FIX:-0}" != "1" ]]; then
+    if [[ "$has_wh" -eq 1 ]]; then
+      doctor_record fail "caddy_legacy_try_files:${dom}" "旧版前端顶层 try_files 劫持 Webhook (${dom})" \
+        "${cf} 存在 handle { 之外的顶层 try_files 且包含 @deploy_site_webhook，将劫持 Webhook 回调路径" \
+        "deploy-site.sh doctor --domain=${dom} --fix"
+    else
+      doctor_record warn "caddy_legacy_try_files:${dom}" "旧版前端 Caddy 顶层 try_files 模板 (${dom})" \
+        "${cf} 存在位于 handle { 之外的旧版顶层 try_files，建议迁移进 handle 块" \
+        "deploy-site.sh doctor --domain=${dom} --fix"
+    fi
+    return 0
+  fi
+
+  local modef="${NGINX_CONF}/${dom}.tls-mode" fef had_modef=0 had_fef=0 had_maint=0 had_staging=0
+  local wh_spec="" wh_p="" wh_port="" csub="" fe_sub="" web_c=""
+  fef="$(site_frontend_root_file "$dom")"
+  [[ -f "$modef" ]] && had_modef=1
+  [[ -f "$fef" ]] && had_fef=1
+  grep -Fq "# deploy-site maintenance BEGIN" "$cf" 2>/dev/null && had_maint=1
+  grep -Fq "acme-staging-v02.api.letsencrypt.org" "$cf" 2>/dev/null && had_staging=1
+  wh_spec="$(_doctor_extract_caddy_webhook_path_port "$cf")"
+
+  if [[ "$had_modef" -eq 0 ]] && grep -Eq '^[[:space:]]*tls[[:space:]]+/ssl/' "$cf" 2>/dev/null; then
+    _doctor_run_quiet _write_site_meta_atomic "$modef" "file" 664
+  fi
+
+  if [[ "$had_fef" -eq 1 ]]; then
+    fe_sub="$(FRONTEND_ROOT="" FRONTEND_ROOT_CLI=0 effective_frontend_subdir "$dom")"
+  else
+    csub="$(_extract_frontend_subdir_from_caddy "$dom" 2>/dev/null || true)"
+    if [[ "$csub" = "." ]]; then
+      fe_sub=""
+      if [[ -d "${WWW_ROOT}/${dom}/dist" && ! -f "${WWW_ROOT}/${dom}/index.html" ]]; then
+        _doctor_run_quiet _write_site_meta_atomic "$fef" "." 664
+      fi
+    elif [[ -n "$csub" ]]; then
+      fe_sub="$csub"
+      case "$csub" in
+        dist|out|.output/public|build|output)
+          if [[ ! -f "${WWW_ROOT}/${dom}/${csub}/index.html" || -f "${WWW_ROOT}/${dom}/index.html" ]]; then
+            _doctor_run_quiet _write_site_meta_atomic "$fef" "$csub" 664
+          fi
+          ;;
+        *)
+          _doctor_run_quiet _write_site_meta_atomic "$fef" "$csub" 664
+          ;;
+      esac
+    else
+      fe_sub="$(FRONTEND_ROOT="" FRONTEND_ROOT_CLI=0 effective_frontend_subdir "$dom")"
+    fi
+  fi
+
+  _caddy_backup_commit
+  _caddy_backup_begin "$dom"
+  if [[ "$had_staging" -eq 1 && "$had_modef" -eq 0 ]]; then
+    SSL_STAGING=1 _doctor_run_quiet gen_caddy_frontend "$dom" "$fe_sub"
+  else
+    _doctor_run_quiet gen_caddy_frontend "$dom" "$fe_sub"
+  fi
+
+  if [[ -n "$wh_spec" ]] && ! grep -Eq '^[[:space:]]*@deploy_site_webhook[[:space:]]' "$cf" 2>/dev/null; then
+    wh_p="${wh_spec%%|*}"
+    wh_port="${wh_spec#*|}"
+    [[ -n "$wh_port" ]] || wh_port="$(_doctor_webhook_listen_port)"
+    _doctor_run_quiet _caddy_merge_webhook_proxy "$cf" "${wh_p:-/hooks}" "${wh_port:-9080}"
+  fi
+  if [[ "$had_maint" -eq 1 ]] && ! grep -Fq "# deploy-site maintenance BEGIN" "$cf" 2>/dev/null; then
+    _doctor_run_quiet _caddy_merge_maintenance "$cf"
+  fi
+
+  web_c="$(_web_container)"
+  if container_ok "$web_c"; then
+    if ! caddy_validate "$web_c" >/dev/null 2>&1; then
+      _doctor_run_quiet _caddy_backup_rollback "$dom"
+      [[ "$had_modef" -eq 0 ]] && rm -f "$modef" 2>/dev/null || true
+      [[ "$had_fef" -eq 0 ]] && rm -f "$fef" 2>/dev/null || true
+      doctor_record fail "caddy_legacy_try_files:${dom}" "前端 Caddy 模板自动迁移校验失败 (${dom})" \
+        "重生成后 caddy_validate 未通过，已自动回滚原 ${cf}" \
+        "检查 ${cf} 配置后执行 deploy-site.sh update --domain=${dom}"
+      return 0
+    fi
+    caddy_reload "$web_c" >/dev/null 2>&1 || true
+  fi
+  _caddy_backup_commit
+  doctor_record fixed "caddy_legacy_try_files:${dom}" "前端 Caddy 顶层 try_files 自动迁移 (${dom})" \
+    "已安全迁移至 handle { ... } 并保留原有 TLS / 子目录 / Webhook / 维护模式块"
+}
+
+_doctor_extract_cron_domain() {
+  local line="$1" pfx rest cand d
+  if [[ "$line" =~ \#[[:space:]]*lnmp-site:([A-Za-z0-9.-]+)[[:space:]]*$ ]]; then
+    cand="${BASH_REMATCH[1]}"
+    _validate_domain "$cand" && { printf '%s' "$cand"; return 0; }
+  fi
+  for pfx in "${WWW_ROOT}/" "${CONTAINER_WWW}/"; do
+    [[ -n "$pfx" && "$line" == *"$pfx"* ]] || continue
+    rest="${line#*"$pfx"}"
+    cand="${rest%%[/\"\'[:space:]]*}"
+    if _validate_domain "$cand"; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    if _cron_line_matches_site "$line" "$d" "${WWW_ROOT}/${d}/storage/logs/cron.log" "${CONTAINER_WWW}/${d}/artisan"; then
+      printf '%s' "$d"
+      return 0
+    fi
+  done < <(_list_deployed_domains)
+  return 1
+}
+
+_doctor_check_legacy_laravel_crontab() {
+  local filter_dom="${1:-}" existing="" line dom="" is_legacy=0 seen_sched=0 line_no=0
+  local sched="" uid="" gid="" cname="" cron_log="" repl="" new_cron="" migrated_doms=" "
+  local -a bad_cron=()
+  local _bare_docker_re='(^|[[:space:]])(/[^[:space:]]*/)?docker[[:space:]]+exec([[:space:]]|$)'
+  local _quoted_redir_re='>>[[:space:]]*"[^"]+"'
+  local _unquoted_redir_re='^(.*>>[[:space:]]*)([^"[:space:]]+)([[:space:]].*|$)'
+
+  existing="$(_devops_crontab -l 2>/dev/null || true)"
+  [[ -n "$existing" ]] || return 0
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line_no=$((line_no + 1))
+    if [[ -z "$line" || "$line" =~ ^[[:space:]]*# || "$line" != *"schedule:run"* ]]; then
+      new_cron+="${line}"$'\n'
+      continue
+    fi
+    dom="$(_doctor_extract_cron_domain "$line" || true)"
+    if [[ -n "$filter_dom" && "$dom" != "$filter_dom" ]]; then
+      new_cron+="${line}"$'\n'
+      continue
+    fi
+    seen_sched=$((seen_sched + 1))
+    is_legacy=0
+    if [[ "$line" != *"lnmp-docker"* && "$line" =~ $_bare_docker_re ]]; then
+      is_legacy=1
+    fi
+    if [[ "$line" == *">>"* && ! "$line" =~ $_quoted_redir_re ]]; then
+      is_legacy=1
+    fi
+    if [[ -n "$dom" && ( "$line" != *"umask 0002"* || "$line" != *"# lnmp-site:${dom}"* ) ]]; then
+      is_legacy=1
+    fi
+
+    if [[ "$is_legacy" -eq 0 ]]; then
+      new_cron+="${line}"$'\n'
+      continue
+    fi
+
+    bad_cron+=("${dom:-line#${line_no}}")
+    if [[ -n "$dom" ]]; then
+      case "$migrated_doms" in
+        *" ${dom} "*) continue ;;
+      esac
+      migrated_doms+=" ${dom} "
+    fi
+
+    if [[ "$line" =~ ^[[:space:]]*(@[A-Za-z]+)[[:space:]]+ ]]; then
+      sched="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^[[:space:]]*([^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+)[[:space:]]+ ]]; then
+      sched="${BASH_REMATCH[1]}"
+    else
+      sched="* * * * *"
+    fi
+
+    if [[ -n "$dom" ]] && _doctor_devops_exists; then
+      uid="$(id -u "${DEVOPS_USER:-devops}")"
+      gid="$(id -g "${DEVOPS_USER:-devops}")"
+      cname="$(_php_container_for_site "$dom")"
+      cron_log="${WWW_ROOT}/${dom}/storage/logs/cron.log"
+      repl="${sched} sudo -n /usr/local/libexec/lnmp-docker exec -u ${uid}:${gid} -w \"${CONTAINER_WWW}/${dom}\" ${cname} /bin/sh -c 'umask 0002; php artisan schedule:run' >> \"${cron_log}\" 2>&1 # lnmp-site:${dom}"
+    else
+      repl="$(_rewrite_devops_schedule_cron_text "$line")"
+      repl="${repl%$'\n'}"
+      if [[ "$repl" =~ $_unquoted_redir_re ]]; then
+        repl="${BASH_REMATCH[1]}\"${BASH_REMATCH[2]}\"${BASH_REMATCH[3]}"
+      fi
+    fi
+    new_cron+="${repl}"$'\n'
+  done <<< "$existing"
+
+  [[ "$seen_sched" -gt 0 ]] || return 0
+
+  if [[ ${#bad_cron[@]} -eq 0 ]]; then
+    doctor_record ok "laravel_legacy_crontab" "Laravel 定时任务 crontab 规范" "已采用 lnmp-docker 受限包装与引号日志重定向"
+  elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    if [[ "$(id -u)" -eq 0 ]]; then
+      _doctor_run_quiet _install_lnmp_docker_helper || true
+    fi
+    if { printf '%s' "$new_cron" | grep -v '^$' || true; } | _devops_crontab - >/dev/null 2>&1; then
+      doctor_record fixed "laravel_legacy_crontab" "Laravel 定时任务旧 crontab 自动迁移" \
+        "已迁移重写: ${bad_cron[*]}"
+    else
+      doctor_record fail "laravel_legacy_crontab" "Laravel 定时任务旧 crontab 迁移失败" \
+        "更新 ${DEVOPS_USER:-devops} crontab 失败 (${bad_cron[*]})" "以 root 执行 deploy-site.sh doctor --fix"
+    fi
+  else
+    doctor_record warn "laravel_legacy_crontab" "Laravel 定时任务存在旧版 crontab 写法" \
+      "检测到裸 docker exec 或未加引号日志重定向: ${bad_cron[*]}" "deploy-site.sh doctor --fix"
+  fi
+}
+
+_doctor_check_legacy_migrations() {
+  local filter_dom="${1:-}"
+  local caddy_dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
+  local f dom st dir tmp
+
+  shopt -s nullglob
+  for f in "$caddy_dir"/*.caddy; do
+    [[ -f "$f" ]] || continue
+    dom="$(basename "$f" .caddy)"
+    [[ "$dom" = "default" || "$dom" = "000-placeholder" ]] && continue
+    _validate_domain "$dom" || continue
+    [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
+
+    if _doctor_is_legacy_standalone_webhook_caddy "$dom"; then
+      if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+        dir="$(dirname "$f")"
+        _doctor_run_quiet _ensure_shared_conf_dir "$dir"
+        tmp="$(mktemp "${dir}/.${dom}.whhdr.XXXXXX")"
+        {
+          printf '# lnmp-standalone-webhook-proxy\n'
+          cat "$f"
+        } > "$tmp"
+        _doctor_run_quiet fix_nginx_conf_d_file "$tmp"
+        mv "$tmp" "$f"
+        _doctor_run_quiet fix_nginx_conf_d_file "$f"
+        doctor_record fixed "legacy_webhook_caddy:${dom}" "旧版独立 Webhook 反代标记头 (${dom})" \
+          "已自动补齐 # lnmp-standalone-webhook-proxy 标记头: ${f}"
+      else
+        doctor_record warn "legacy_webhook_caddy:${dom}" "旧版独立 Webhook 反代缺少标记头 (${dom})" \
+          "${f} 无 .site-type 且反代 Webhook 端口，缺少 # lnmp-standalone-webhook-proxy 标记头" \
+          "deploy-site.sh doctor --domain=${dom} --fix"
+      fi
+      continue
+    fi
+
+    _is_standalone_webhook_caddy "$dom" && continue
+    st="$(_site_type_for_domain "$dom")"
+    if [[ "$st" = "frontend" ]] && _doctor_caddy_has_toplevel_try_files "$f"; then
+      _doctor_migrate_legacy_frontend_caddy "$dom" "$f"
+    fi
+  done
+  shopt -u nullglob
+
+  _doctor_check_legacy_laravel_crontab "$filter_dom"
 }
 
 _doctor_check_ports_and_orphans() {
@@ -273,6 +822,7 @@ _doctor_check_ports_and_orphans() {
     _validate_domain "$dom" || continue
     [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
     _is_standalone_webhook_caddy "$dom" && continue
+    _doctor_is_legacy_standalone_webhook_caddy "$dom" && continue
     st="$(_site_type_for_domain "$dom")"
     [[ "$st" = "proxy" || "$st" = "webhook" ]] && continue
     if [[ ! -d "${WWW_ROOT}/${dom}" ]]; then
@@ -516,6 +1066,7 @@ _doctor_check_site_runtime() {
       fi
       ;;
     frontend)
+      _doctor_is_legacy_standalone_webhook_caddy "$dom" && return 0
       if [[ -d "$site_dir" ]]; then
         local fe_sub docroot
         fe_sub="$(effective_frontend_subdir "$dom")"
@@ -615,6 +1166,7 @@ cmd_doctor() {
   fi
 
   _doctor_check_dirs_and_conf_perms "$filter_dom"
+  _doctor_check_legacy_migrations "$filter_dom"
   _doctor_check_ports_and_orphans "$filter_dom"
   _doctor_check_caddy_and_ssl "$filter_dom"
 
