@@ -354,7 +354,11 @@ _acme_issue_with_dns_env() {
 }
 
 issue_ssl() {
-  local domain="$1" site_type="$2" ssl_dns="$3" force="${4:-}" frontend_root="${5:-dist}"
+  local domain="$1" site_type="$2" ssl_dns="$3" force="${4:-}" frontend_root="${5-}"
+  local resolved_type="${site_type:-$(_site_type_for_domain "$domain")}"
+  if [[ $# -lt 5 && "$resolved_type" = "frontend" ]]; then
+    frontend_root="$(effective_frontend_subdir "$domain")"
+  fi
 
   mkdir -p "${SSL_DIR}/${domain}"
 
@@ -429,12 +433,12 @@ issue_ssl() {
     fi
     _write_site_meta_atomic "$modef" "auto" 664
   fi
-  case "${site_type:-$(_site_type_for_domain "$domain")}" in
+  case "$resolved_type" in
     laravel) gen_caddy_laravel "$domain" ;;
     pm2) gen_caddy_pm2 "$domain" ;;
     spring) gen_caddy_spring "$domain" ;;
     proxy) gen_caddy_proxy "$domain" ;;
-    *) gen_caddy_frontend "$domain" "${frontend_root:-}" ;;
+    *) gen_caddy_frontend "$domain" "$frontend_root" ;;
   esac
 
   wait_container_running "$(_web_container)" 30

@@ -781,15 +781,100 @@ CADDY
 
 gen_nginx_frontend() { gen_caddy_frontend "$@"; }
 
+site_frontend_root_file() {
+  printf '%s/%s.frontend-root' "$NGINX_CONF" "$1"
+}
+
+_extract_frontend_subdir_from_caddy() {
+  local domain="$1" cf root_val="" pfx cand=""
+  cf="$(site_caddy_file "$domain" 2>/dev/null || true)"
+  [[ -n "$cf" && -f "$cf" ]] || return 1
+  root_val="$(awk '
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*root[[:space:]]+\*[[:space:]]+/ {
+      sub(/^[[:space:]]*root[[:space:]]+\*[[:space:]]+/, "", $0)
+      sub(/[[:space:]]*#.*/, "", $0)
+      sub(/[[:space:]]+$/, "", $0)
+      print $0
+      exit
+    }
+  ' "$cf" 2>/dev/null || true)"
+  root_val="${root_val#\"}"
+  root_val="${root_val%\"}"
+  root_val="${root_val%/}"
+  [[ -n "$root_val" ]] || return 1
+  for pfx in "${CONTAINER_WWW}/${domain}" "${WWW_ROOT}/${domain}"; do
+    pfx="${pfx%/}"
+    if [[ "$root_val" = "$pfx" ]]; then
+      printf '.'
+      return 0
+    elif [[ "$root_val" == "${pfx}/"* ]]; then
+      cand="${root_val#"${pfx}/"}"
+      cand="${cand%/}"
+      if [[ -n "$cand" ]] && _validate_rel_subdir "$cand"; then
+        printf '%s' "$cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+apply_site_frontend_root_cli() {
+  local domain="$1" f fe="${FRONTEND_ROOT:-}"
+  f="$(site_frontend_root_file "$domain")"
+  if [[ "${FRONTEND_ROOT_CLI:-0}" -ne 1 && -z "$fe" ]]; then
+    return 0
+  fi
+  if [[ -z "$fe" || "$fe" = "-" ]]; then
+    rm -f "$f" 2>/dev/null || true
+    return 0
+  fi
+  if [[ "$fe" = "." ]]; then
+    _write_site_meta_atomic "$f" "." 664
+    return 0
+  fi
+  fe="${fe%/}"
+  _validate_rel_subdir "$fe" || die "无效前端子目录: ${fe}"
+  _write_site_meta_atomic "$f" "$fe" 664
+}
+
 effective_frontend_subdir() {
   local domain="$1"
   local site="${WWW_ROOT}/${domain}"
-  local fe="${FRONTEND_ROOT:-}"
-  [[ "$fe" = "." ]] && fe=""
-  if [[ -n "$fe" ]]; then
+  local fe="${FRONTEND_ROOT:-}" f saved="" csub=""
+  if [[ "${FRONTEND_ROOT_CLI:-0}" -eq 1 ]]; then
+    if [[ "$fe" = "." ]]; then
+      printf '%s\n' ""
+      return
+    elif [[ -n "$fe" && "$fe" != "-" ]]; then
+      fe="${fe%/}"
+      _validate_rel_subdir "$fe" || die "无效前端子目录: ${fe}"
+      printf '%s\n' "$fe"
+      return
+    fi
+  elif [[ -n "$fe" ]]; then
+    if [[ "$fe" = "." ]]; then
+      printf '%s\n' ""
+      return
+    fi
+    fe="${fe%/}"
     _validate_rel_subdir "$fe" || die "无效前端子目录: ${fe}"
     printf '%s\n' "$fe"
     return
+  fi
+  if [[ "${FRONTEND_ROOT_CLI:-0}" -ne 1 ]]; then
+    f="$(site_frontend_root_file "$domain")"
+    if [[ -f "$f" ]]; then
+      saved="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+      if [[ "$saved" = "." ]]; then
+        printf '%s\n' ""
+        return
+      elif [[ -n "$saved" ]] && _validate_rel_subdir "$saved"; then
+        printf '%s\n' "${saved%/}"
+        return
+      fi
+    fi
   fi
   [[ -f "${site}/index.html" ]] && { printf '%s\n' ""; return; }
   local d
@@ -798,6 +883,11 @@ effective_frontend_subdir() {
     printf '%s\n' "$d"
     return
   done
+  csub="$(_extract_frontend_subdir_from_caddy "$domain" 2>/dev/null || true)"
+  if [[ -n "$csub" && "$csub" != "." && -d "${site}/${csub}" ]]; then
+    printf '%s\n' "$csub"
+    return
+  fi
   if [[ -d "${site}/dist" ]]; then
     printf '%s\n' "dist"
     return

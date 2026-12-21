@@ -70,7 +70,7 @@ if [[ "$DEPLOY_HELP_ONLY" -ne 1 ]]; then
     if [[ -r "$CONF_FILE" ]]; then
       # shellcheck disable=SC1090
       source "$CONF_FILE" || { echo "✗ 无法加载 ${CONF_FILE}" >&2; exit 1; }
-    elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 ]]; then
+    elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 && "$DEPLOY_NONROOT_READONLY" -ne 1 ]]; then
       echo "✗ 无法加载 ${CONF_FILE}" >&2
       exit 1
     fi
@@ -79,7 +79,7 @@ if [[ "$DEPLOY_HELP_ONLY" -ne 1 ]]; then
     if [[ -r "$SECRETS_FILE" ]]; then
       # shellcheck disable=SC1090
       source "$SECRETS_FILE" || { echo "✗ 无法加载 ${SECRETS_FILE}" >&2; exit 1; }
-    elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 ]]; then
+    elif [[ "$DEPLOY_WEBHOOK_SERVE" -ne 1 && "$DEPLOY_WEBHOOK_HANDLE" -ne 1 && "$DEPLOY_NONROOT_READONLY" -ne 1 ]]; then
       echo "✗ 无法加载 ${SECRETS_FILE}" >&2
       exit 1
     fi
@@ -156,6 +156,10 @@ fi
 if [[ "$DEPLOY_WEBHOOK_HANDLE" -eq 1 && "$(id -u)" -ne 0 ]]; then
   [[ "$(id -un)" = "${DEVOPS_USER:-devops}" ]] || { echo "✗ webhook handle 只能由 root 或 ${DEVOPS_USER:-devops} 执行" >&2; exit 1; }
   docker() { sudo -n /usr/local/libexec/lnmp-docker "$@"; }
+elif [[ "$DEPLOY_NONROOT_READONLY" -eq 1 && "$(id -u)" -ne 0 ]]; then
+  if [[ "$(id -un)" = "${DEVOPS_USER:-devops}" && -x /usr/local/libexec/lnmp-docker ]]; then
+    docker() { sudo -n /usr/local/libexec/lnmp-docker "$@"; }
+  fi
 fi
 
 if [[ "$(id -u)" -eq 0 ]]; then
