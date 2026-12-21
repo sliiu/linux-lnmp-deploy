@@ -807,13 +807,15 @@ ecs-user:!\$6\$lockedhash:19500:0:99999:7:::
 EOF
     chmod 0600 "${MBOX}/etc/shadow"
 
-    # 模拟 zz-cloud-nopasswd 含锁定账号 (!*) 与受管角色账号 wheeladmin
+    # 模拟 zz-cloud-nopasswd 含锁定账号 (!*) 与受管角色账号 wheeladmin，以及旧版 %devops 免密 sudoers
     cat > "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" <<EOF
 ubuntu ALL=(ALL) NOPASSWD:ALL
 ecs-user ALL=(ALL) NOPASSWD:ALL
 wheeladmin ALL=(ALL) NOPASSWD:ALL
 EOF
     chmod 0440 "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd"
+    printf "%%devops ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh\n" > "${MBOX}/etc/sudoers.d/devops-deploy"
+    chmod 0440 "${MBOX}/etc/sudoers.d/devops-deploy"
 
     # 模拟老机器 sshd_config 残留未注释 Port 22 / AllowUsers legacyold + drop-in Port 22022
     cat > "${MBOX}/etc/ssh/sshd_config" <<EOF
@@ -956,6 +958,7 @@ EOF
     grep -qxF "ubuntu ALL=(ALL) NOPASSWD:ALL" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 41
     ! grep -q "ecs-user" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 42
     ! grep -q "wheeladmin" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 43
+    grep -qxF "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh" "${MBOX}/etc/sudoers.d/devops-deploy" || exit 52
     ! grep -qE "^[[:space:]]*Port[[:space:]]+22" "${MBOX}/etc/ssh/sshd_config" || exit 44
     ! grep -qE "^[[:space:]]*AllowUsers[[:space:]]+" "${MBOX}/etc/ssh/sshd_config" || exit 45
     [[ -f "${MBOX}/etc/ssh/sshd_config.d/00-lnmp-hardening.conf" && ! -f "${MBOX}/etc/ssh/sshd_config.d/99-lnmp-hardening.conf" ]] || exit 46

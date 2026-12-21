@@ -579,13 +579,15 @@ _doctor_strip_saferm_rc_blocks() {
 }
 
 _doctor_check_legacy_migration() {
-  local etc_dir="$1" bin_dir="$2"
+  local etc_dir="$1" bin_dir="$2" is_sandbox="${3:-0}"
   local repo_real bin_real
   repo_real="$(cd -P "$SCRIPT_DIR" && pwd)"
   bin_real="$(cd -P "$bin_dir" 2>/dev/null && pwd || printf '%s' "$bin_dir")"
+  local devops_sudoers="${etc_dir}/sudoers.d/devops-deploy"
+  local du="${DEVOPS_USER:-devops}"
 
   local -a legacy_issues=()
-  local had_lnmp_zsh=0 had_saferm_rm=0 had_bin_lib=0 had_bin_scripts=0 had_zshenv_gap=0
+  local had_lnmp_zsh=0 had_saferm_rm=0 had_bin_lib=0 had_bin_scripts=0 had_zshenv_gap=0 had_legacy_devops_sudoers=0
 
   if [[ -e "${etc_dir}/profile.d/lnmp-zsh.sh" || -L "${etc_dir}/profile.d/lnmp-zsh.sh" ]]; then
     had_lnmp_zsh=1
@@ -612,9 +614,16 @@ _doctor_check_legacy_migration() {
       legacy_issues+=("存在 ${etc_dir}/zsh 且 ${etc_dir}/zshenv 含 fnm 初始化，但 ${etc_dir}/zsh/zshenv 缺失或未同步")
     fi
   fi
+  if [[ -f "$devops_sudoers" && -r "$devops_sudoers" ]]; then
+    if grep -vE '^[[:space:]]*(#|$)' "$devops_sudoers" 2>/dev/null \
+      | grep -qvFx '%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh'; then
+      had_legacy_devops_sudoers=1
+      legacy_issues+=("${devops_sudoers} 仍保留旧版 %devops/${du} 免密提权规则（应收敛为 %lnmp-deploy）")
+    fi
+  fi
 
   if [[ "${#legacy_issues[@]}" -eq 0 ]]; then
-    doctor_record ok "legacy_migration" "历史遗留环境迁移" "无旧版 profile.d 残留、过时目录副本或 zshenv 断层"
+    doctor_record ok "legacy_migration" "历史遗留环境迁移" "无旧版 profile.d/sudoers 残留、过时目录副本或 zshenv 断层"
     return 0
   fi
 
@@ -648,6 +657,28 @@ _doctor_check_legacy_migration() {
       fi
       chmod 0644 "${etc_dir}/zsh/zshenv" 2>/dev/null || true
     fi
+    if [[ "$had_legacy_devops_sudoers" -eq 1 ]]; then
+      local tmp_ds ds_ok=1
+      tmp_ds="$(umask 077 && mktemp)"
+      printf '%%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh\n' > "$tmp_ds"
+      chmod 0440 "$tmp_ds"
+      if [[ "$is_sandbox" -eq 0 || "$(type -t visudo 2>/dev/null || true)" = "function" ]]; then
+        if ! command -v visudo >/dev/null 2>&1 || ! visudo -cf "$tmp_ds" >/dev/null 2>&1; then
+          ds_ok=0
+        fi
+      fi
+      if [[ "$ds_ok" -eq 1 ]]; then
+        if [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]]; then
+          getent group lnmp-deploy >/dev/null 2>&1 || groupadd lnmp-deploy >/dev/null 2>&1 || true
+          gpasswd -d "$du" devops >/dev/null 2>&1 || true
+          gpasswd -d "$du" lnmp-deploy >/dev/null 2>&1 || true
+        fi
+        mv -f "$tmp_ds" "$devops_sudoers"
+        chmod 0440 "$devops_sudoers" 2>/dev/null || true
+      else
+        rm -f "$tmp_ds"
+      fi
+    fi
 
     local -a remain_legacy=()
     [[ -e "${etc_dir}/profile.d/lnmp-zsh.sh" || -L "${etc_dir}/profile.d/lnmp-zsh.sh" ]] && remain_legacy+=("${etc_dir}/profile.d/lnmp-zsh.sh 未清理")
@@ -665,6 +696,11 @@ _doctor_check_legacy_migration() {
       if [[ ! -f "${etc_dir}/zsh/zshenv" ]] || ! grep -q 'fnm' "${etc_dir}/zsh/zshenv" 2>/dev/null; then
         remain_legacy+=("${etc_dir}/zsh/zshenv 仍未同步 fnm")
       fi
+    fi
+    if [[ -f "$devops_sudoers" && -r "$devops_sudoers" ]] \
+      && grep -vE '^[[:space:]]*(#|$)' "$devops_sudoers" 2>/dev/null \
+      | grep -qvFx '%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh'; then
+      remain_legacy+=("${devops_sudoers} 仍未收敛为 %lnmp-deploy")
     fi
 
     if [[ "${#remain_legacy[@]}" -eq 0 ]]; then
@@ -1588,7 +1624,7 @@ run_init_doctor() {
   _doctor_check_disk_and_dirs "$doc_root" "$doc_data" "$is_sandbox"
   _doctor_check_configs "$doc_conf" "$doc_secrets" "$is_sandbox"
   _doctor_check_accounts_and_wrappers "$doc_libexec" "$doc_bin" "$is_sandbox" "$doc_etc"
-  _doctor_check_legacy_migration "$doc_etc" "$doc_bin"
+  _doctor_check_legacy_migration "$doc_etc" "$doc_bin" "$is_sandbox"
   _doctor_check_ssh_and_firewall "$is_sandbox" "$doc_etc"
   _doctor_check_docker_and_lnmp "$doc_daemon_json" "$doc_data" "$doc_acme_bin" "$is_sandbox" "$doc_conf"
   _doctor_check_node_and_pm2 "$doc_fnm" "$doc_node_marker" "$doc_pm2_marker" "$doc_systemd" "$is_sandbox"

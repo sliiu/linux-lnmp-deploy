@@ -1610,6 +1610,24 @@ LNMP_CONF_FILE="$hz_check_conf" LNMP_HORIZON_TEST_UID="$(id -u "$DEVOPS_USER")" 
   "$BASH" "${ROOT}/scripts/lnmp-horizon" --check write "lv.example.com" < "$hz_written" \
   || fail_msg "setup_horizon generated config rejected by scripts/lnmp-horizon --check"
 
+# 19g. Webhook systemd unit User=root legacy detection vs User=${DEVOPS_USER}
+wh_legacy_unit="${TEST_BASE}/lnmp-deploy-webhook-legacy.service"
+cat > "$wh_legacy_unit" <<EOF
+[Service]
+User=root
+ExecStart=${ROOT}/deploy-site.sh webhook serve
+EOF
+wh_unit_doc_legacy="$(
+  LNMP_WEBHOOK_SYSTEMD_UNIT="$wh_legacy_unit" OUTPUT_JSON=1 DOCTOR_JSON=1 DOCTOR_FIX=0 \
+    cmd_doctor --json 2>/dev/null || true
+)"
+python3 - "$wh_unit_doc_legacy" <<'PY' || fail_msg "doctor must warn when legacy webhook systemd unit still uses User=root"
+import json, sys
+d = json.loads(sys.argv[1])
+by_id = {c["id"]: c["status"] for c in d["checks"]}
+assert by_id.get("webhook_systemd_user") == "warn", by_id
+PY
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

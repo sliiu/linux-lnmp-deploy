@@ -88,10 +88,11 @@ sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
 # 第一阶段：主机环境自愈与 LNMP 容器栈平滑升级
 sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
 sudo /opt/alibaba-cloud-ecs-deployment/init.sh link
-# 自动清理旧版 profile.d 与 /usr/local/bin 过时目录副本、解除 root/wheel/devops 90 天口令过期、
-# 注释 sshd_config 冲突的旧 Port/AllowUsers、清理 zz-cloud-nopasswd 锁定账号、同步特权包装器/fnm/PM2 单元及 ACME 每日续期
+# 自动清理旧版 profile.d 与 /usr/local/bin 过时目录副本、将 devops 移出 docker 组并收敛 devops-deploy sudoers、
+# 解除 root/wheel/devops 90 天口令过期、注释 sshd_config 冲突的旧 Port/AllowUsers、清理 zz-cloud-nopasswd 锁定账号、
+# 同步特权包装器/fnm/corepack/PM2 单元及 ACME 自包含每日续期任务
 sudo lnmp-init doctor --fix
-# 重生成编排并挂载 php-confd 持久化卷，自动恢复全部 PHP_EXTENSIONS 与 Composer、修正全部 PHP 容器卷属主
+# 重生成编排（自动拆分落盘 0600 lnmp-secrets.conf）并挂载 php-confd 持久化卷，恢复全部 PHP_EXTENSIONS 与 Composer、修正全部 PHP 容器卷属主并刷新 ACME cron
 sudo lnmp-init update lnmp
 sudo lnmp-init doctor && sudo lnmp-init status
 

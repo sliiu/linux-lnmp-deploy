@@ -1125,6 +1125,18 @@ _doctor_check_webhook_runtime() {
   fi
 
   if [[ -f "$unitf" ]]; then
+    if [[ "$has_devops" -eq 1 ]]; then
+      local unit_user=""
+      unit_user="$(awk -F= '/^[[:space:]]*User=/ { sub(/^[[:space:]]*User=/, "", $0); gsub(/[[:space:]]/, "", $0); print $0; exit }' "$unitf" 2>/dev/null || true)"
+      if [[ "$unit_user" = "${DEVOPS_USER:-devops}" ]]; then
+        doctor_record ok "webhook_systemd_user" "Webhook systemd 运行用户" \
+          "${unitf} 已配置非特权 User=${unit_user}"
+      else
+        doctor_record warn "webhook_systemd_user" "Webhook systemd 仍以特权/旧版用户运行" \
+          "${unitf} 当前 User=${unit_user:-root(未声明)}（期望 User=${DEVOPS_USER:-devops}）" \
+          "deploy-site.sh webhook setup --yes"
+      fi
+    fi
     local exec_line exec_script
     exec_line="$(awk -F= '/^[[:space:]]*ExecStart=/ { sub(/^[[:space:]]*ExecStart=/, "", $0); print $0; exit }' "$unitf" 2>/dev/null || true)"
     exec_line="${exec_line#"${exec_line%%[![:space:]]*}"}"
