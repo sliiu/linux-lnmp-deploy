@@ -451,6 +451,10 @@ _lnmp_restore_special_perms() {
     find "${DATA_DIR}/deploy-history" -type d -exec chmod 0700 {} + 2>/dev/null || true
   fi
 
+  if [[ -d "${DATA_DIR}/cache" && "$_has_du" -eq 1 ]]; then
+    chown -R "${_du}:${_dg}" "${DATA_DIR}/cache" 2>/dev/null || true
+  fi
+
   local _caddy_store
   for _caddy_store in "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config" "${DATA_DIR}/php/caddy-data" "${DATA_DIR}/php/caddy-config" "${DATA_DIR}"/php-*/caddy-data "${DATA_DIR}"/php-*/caddy-config; do
     [[ -d "$_caddy_store" ]] || continue
@@ -1040,7 +1044,7 @@ install_lnmp() {
   shopt -s nullglob
   for _top in "${DATA_DIR}"/*; do
     case "$(basename "$_top")" in
-      www|mysql|postgres|redis|backups|deploy-history|nginx|caddy|php|php-*|ssl|logs|webhook) continue ;;
+      www|mysql|mysql-docker|postgres|redis|redis-docker|backups|deploy-history|cache|nginx|caddy|php|php-*|ssl|logs|webhook) continue ;;
     esac
     chmod -R 0755 "$_top" 2>/dev/null || true
   done

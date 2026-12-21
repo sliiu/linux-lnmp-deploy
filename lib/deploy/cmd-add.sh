@@ -1701,6 +1701,7 @@ cmd_update() {
     local _upd_bak
     _upd_bak="${DATA_DIR}/backups/${DOMAIN}/update-$(date +%Y%m%d%H%M%S)"
     mkdir -p "$_upd_bak"
+    chmod 700 "${DATA_DIR}/backups" "${DATA_DIR}/backups/${DOMAIN}" "$_upd_bak" 2>/dev/null || true
     if command -v rsync >/dev/null 2>&1; then
       rsync -a --delete "${site_dir}/" "${_upd_bak}/site/" || die "更新前备份失败"
     else
@@ -1709,6 +1710,10 @@ cmd_update() {
     fi
     if [[ "$site_type" = "laravel" ]] && declare -F dump_site_database >/dev/null 2>&1; then
       dump_site_database "$DOMAIN" "${_upd_bak}/db.sql"
+    fi
+    if declare -F _webhook_chown_devops >/dev/null 2>&1; then
+      _webhook_chown_devops "${DATA_DIR}/backups" "${DATA_DIR}/backups/${DOMAIN}"
+      _webhook_chown_devops -R "$_upd_bak"
     fi
     info "已备份当前站点到 ${_upd_bak}"
     _CMD_UPDATE_BAK="$_upd_bak"

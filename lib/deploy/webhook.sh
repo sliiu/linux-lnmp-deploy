@@ -489,6 +489,22 @@ _webhook_nginx_bind_addr() {
 
 _WEBHOOK_MKDIR_LOCK=""
 
+_webhook_chown_devops() {
+  local rec=0 _du="${DEVOPS_USER:-devops}" _dg
+  if [[ "${1:-}" = "-R" ]]; then
+    rec=1
+    shift
+  fi
+  [[ "$(id -u)" -eq 0 ]] || return 0
+  id "$_du" &>/dev/null || return 0
+  _dg="$(id -gn "$_du" 2>/dev/null || printf '%s' "$_du")"
+  if [[ "$rec" -eq 1 ]]; then
+    chown -R "${_du}:${_dg}" "$@" 2>/dev/null || true
+  else
+    chown "${_du}:${_dg}" "$@" 2>/dev/null || true
+  fi
+}
+
 _webhook_mkdir_lock_acquire() {
   local lockdir="$1" max_wait="${2:-1800}" waited=0 holder=""
   while ! mkdir "$lockdir" 2>/dev/null; do
@@ -509,10 +525,13 @@ _webhook_mkdir_lock_acquire() {
 
 _webhook_acquire_lock() {
   local domain="$1"
-  local lf ff holder
+  local lf ff holder ldir
   lf="$(_webhook_lock_file "$domain")"
   ff="$(_webhook_flock_file "$domain")"
-  mkdir -p "$(dirname "$lf")"
+  ldir="$(dirname "$lf")"
+  mkdir -p "$ldir"
+  chmod 700 "${WEBHOOK_HISTORY_DIR}" "$ldir" 2>/dev/null || true
+  _webhook_chown_devops "${WEBHOOK_HISTORY_DIR}" "$ldir"
   if [[ "${_WEBHOOK_PARENT_LOCK_DOMAIN:-}" = "$domain" ]]; then
     return 0
   fi
@@ -521,6 +540,8 @@ _webhook_acquire_lock() {
   fi
   if command -v flock >/dev/null 2>&1; then
     exec {_WEBHOOK_LOCK_FD}>>"$ff" || { warn "无法打开站点 ${domain} 部署锁"; return 1; }
+    chmod 600 "$ff" 2>/dev/null || true
+    _webhook_chown_devops "$ff"
     info "等待站点 ${domain} 部署锁..."
     if ! flock -w "${WEBHOOK_LOCK_WAIT:-1800}" "$_WEBHOOK_LOCK_FD"; then
       eval "exec ${_WEBHOOK_LOCK_FD}>&-"
@@ -534,6 +555,7 @@ _webhook_acquire_lock() {
       warn "等待站点 ${domain} 部署锁超时"
       return 1
     fi
+    _webhook_chown_devops -R "${ff}.lk"
     _WEBHOOK_MKDIR_LOCK="${ff}.lk"
   fi
   holder="$(tr -d '[:space:]' < "$lf" 2>/dev/null || true)"
@@ -541,6 +563,8 @@ _webhook_acquire_lock() {
     warn "站点 ${domain} 部署锁前序持有者 pid ${holder}"
   fi
   printf '%s\n' "$$" > "$lf"
+  chmod 600 "$lf" 2>/dev/null || true
+  _webhook_chown_devops "$lf"
   _WEBHOOK_LOCK_DOMAIN="$domain"
   return 0
 }
@@ -574,6 +598,8 @@ _webhook_trim_history() {
   dir="$(dirname "$hf")"
   [[ -f "$hf" ]] || return 0
   tail -n 20 "$hf" > "${hf}.tmp" 2>/dev/null && mv "${hf}.tmp" "$hf" || return 1
+  chmod 600 "$hf" 2>/dev/null || true
+  _webhook_chown_devops "$hf"
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     bid="${line##*|}"
@@ -601,6 +627,8 @@ _webhook_backup_site() {
   bid="${WEBHOOK_HISTORY_DIR}/${domain}/${ts}_${version//\//_}"
   hf="$(_webhook_history_file "$domain")"
   mkdir -p "$bid" "$(dirname "$hf")" || { warn "无法创建备份目录 ${bid}"; return 1; }
+  chmod 700 "${WEBHOOK_HISTORY_DIR}" "$(dirname "$hf")" "$bid" 2>/dev/null || true
+  _webhook_chown_devops "${WEBHOOK_HISTORY_DIR}" "$(dirname "$hf")"
 
   st_now="$(_site_type_for_domain "$domain")"
   meta="${bid}/meta.conf"
@@ -646,6 +674,9 @@ EOF
   [[ -f "$meta" ]] || { warn "写入备份 meta 失败"; rm -rf "$bid"; return 1; }
 
   printf '%s|%s|%s|%s\n' "$ts" "$version" "$mode" "$bid" >> "$hf" || { warn "写入部署历史失败"; rm -rf "$bid"; return 1; }
+  chmod 600 "$hf" 2>/dev/null || true
+  _webhook_chown_devops "$hf"
+  _webhook_chown_devops -R "$bid"
   _webhook_trim_history "$domain" || warn "清理过期备份目录失败"
   printf '%s' "$bid"
 }

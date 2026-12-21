@@ -438,7 +438,9 @@ _spring_write_env_file() {
   rm -f "$extras_file"
   if [[ "$(id -u)" -eq 0 ]]; then
     if id "${DEVOPS_USER:-devops}" &>/dev/null; then
-      chown "root:${DEVOPS_USER:-devops}" "$tmp" 2>/dev/null || true
+      local _dg
+      _dg="$(id -gn "${DEVOPS_USER:-devops}" 2>/dev/null || printf '%s' "${DEVOPS_USER:-devops}")"
+      chown "root:${_dg}" "$tmp" 2>/dev/null || true
       chmod 640 "$tmp"
     else
       chown root:root "$tmp" 2>/dev/null || chown root "$tmp" 2>/dev/null || true
@@ -512,7 +514,9 @@ allprojects { project ->
     }
 }
 EOF
-  chown -R "${uid}:${gid}" "$root"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown -R "${uid}:${gid}" "$root"
+  fi
   chmod 644 "${root}/maven/settings.xml" "${root}/gradle/aliyun-init.gradle"
   printf '%s' "$root"
 }
@@ -582,7 +586,9 @@ _spring_prepare_data_dirs() {
   gid="$(id -g "${DEVOPS_USER}")"
   base="${WWW_ROOT}/${domain}/.lnmp-spring-data"
   mkdir -p "${base}/logs" "${base}/storage" "${base}/uploads" "${base}/data"
-  chown -R "${uid}:${gid}" "$base"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown -R "${uid}:${gid}" "$base"
+  fi
   printf '%s' "$base"
 }
 
@@ -702,6 +708,9 @@ setup_spring() {
   ensure_java_runtime
   id "${DEVOPS_USER}" &>/dev/null || die "用户 ${DEVOPS_USER} 不存在；请先执行 init.sh install devops"
   mkdir -p "${NGINX_CONF}"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    _spring_cache_prepare >/dev/null
+  fi
   _spring_remove_legacy_unit "$domain"
 
   apply_spring_port_cli "$domain"

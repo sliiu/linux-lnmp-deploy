@@ -67,11 +67,12 @@ _run_errexit_tx() {
 }
 
 _ensure_shared_conf_dir() {
-  local d="$1"
+  local d="$1" _dg
   mkdir -p "$d"
   if [[ "$(id -u)" -eq 0 ]]; then
     if id "${DEVOPS_USER:-devops}" &>/dev/null; then
-      chown "root:${DEVOPS_USER:-devops}" "$d" 2>/dev/null || true
+      _dg="$(id -gn "${DEVOPS_USER:-devops}" 2>/dev/null || printf '%s' "${DEVOPS_USER:-devops}")"
+      chown "root:${_dg}" "$d" 2>/dev/null || true
       chmod 2775 "$d" 2>/dev/null || true
     else
       chmod 755 "$d" 2>/dev/null || true
@@ -80,10 +81,11 @@ _ensure_shared_conf_dir() {
 }
 
 _apply_shared_conf_file_perms() {
-  local f="$1" mode="${2:-664}"
+  local f="$1" mode="${2:-664}" _dg
   [[ -f "$f" ]] || return 0
   if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER:-devops}" &>/dev/null; then
-    chown "root:${DEVOPS_USER:-devops}" "$f" 2>/dev/null || true
+    _dg="$(id -gn "${DEVOPS_USER:-devops}" 2>/dev/null || printf '%s' "${DEVOPS_USER:-devops}")"
+    chown "root:${_dg}" "$f" 2>/dev/null || true
   fi
   chmod "$mode" "$f" 2>/dev/null || true
 }
@@ -527,13 +529,20 @@ wait_container_running() {
   die "容器 ${name} 未就绪（最后状态: ${st}）。请检查: docker logs --tail 80 ${name}"
 }
 
+_deploy_docker_compose_v2_standalone_ok() {
+  command -v docker-compose &>/dev/null || return 1
+  local ver
+  ver="$(docker-compose version --short 2>/dev/null || docker-compose version 2>/dev/null || true)"
+  [[ "$ver" =~ (^|[[:space:]])v?2\. ]]
+}
+
 compose_cmd() {
   if docker compose version &>/dev/null; then
     docker compose "$@"
-  elif command -v docker-compose &>/dev/null; then
+  elif _deploy_docker_compose_v2_standalone_ok; then
     docker-compose "$@"
   else
-    die "Docker Compose 未安装"
+    die "Docker Compose v2 未安装（不支持旧版 docker-compose v1）"
   fi
 }
 

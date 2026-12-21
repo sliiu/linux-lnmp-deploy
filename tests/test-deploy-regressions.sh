@@ -426,6 +426,33 @@ if ( SITE_PM2_PORT_CLI=1; SITE_PM2_PORT="3005"; apply_site_pm2_port_cli "pm2a.ex
   fail_msg "apply_site_pm2_port_cli must reject conflicting PM2 port"
 fi
 
+# ─── 10. compose_cmd rejects docker-compose v1 and accepts v2 (P1-3) ───
+if (
+  docker() { return 1; }
+  docker-compose() {
+    if [[ "${1:-}" = "version" ]]; then
+      echo "1.29.2"
+      return 0
+    fi
+    return 0
+  }
+  compose_cmd ps >/dev/null 2>&1
+); then
+  fail_msg "deploy compose_cmd must reject docker-compose v1"
+fi
+
+(
+  docker() { return 1; }
+  docker-compose() {
+    if [[ "${1:-}" = "version" ]]; then
+      echo "2.24.6"
+      return 0
+    fi
+    [[ "${1:-}" = "ps" ]]
+  }
+  compose_cmd ps >/dev/null 2>&1
+) || fail_msg "deploy compose_cmd must accept standalone docker-compose v2"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
