@@ -261,6 +261,37 @@ account_groups_list_display() {
   echo ""
 }
 
+_account_build_allowusers_from_conf() {
+  local -a raw=() out=()
+  local x y seen _op
+  [[ "${ROOT_LOGIN:-prohibit-password}" != "no" ]] && raw+=(root)
+  [[ -n "${WHEEL_USER:-}" ]] && raw+=("$WHEEL_USER")
+  [[ -n "${DEVOPS_USER:-}" ]] && raw+=("$DEVOPS_USER")
+  [[ -n "${CYBER_ORDINARY:-}" ]] && raw+=("$CYBER_ORDINARY")
+  [[ -n "${CYBER_AUDIT:-}" ]] && raw+=("$CYBER_AUDIT")
+  [[ -n "${CYBER_SAFE:-}" ]] && raw+=("$CYBER_SAFE")
+  [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && raw+=("$SUDO_USER")
+  if declare -F _ssh_current_operator >/dev/null 2>&1; then
+    _op="$(_ssh_current_operator)"
+    if [[ "$_op" != "root" || "${ROOT_LOGIN:-prohibit-password}" != "no" ]]; then
+      raw+=("$_op")
+    fi
+  fi
+  for x in ${raw[@]+"${raw[@]}"}; do
+    [[ -n "$x" ]] || continue
+    id "$x" &>/dev/null || continue
+    if declare -F _ssh_user_has_key >/dev/null 2>&1; then
+      _ssh_user_has_key "$x" || continue
+    fi
+    seen=0
+    for y in ${out[@]+"${out[@]}"}; do
+      [[ "$y" = "$x" ]] && { seen=1; break; }
+    done
+    [[ "$seen" -eq 0 ]] && out+=("$x")
+  done
+  printf '%s' "${out[*]+"${out[*]}"}"
+}
+
 account_allowusers_display() {
   hr; info "sshd AllowUsers"; echo ""
   local cur
@@ -271,7 +302,7 @@ account_allowusers_display() {
     printf "  %s\n" "$cur" | tr ' ' '\n' | sed 's/^/  /'
   fi
   echo ""
-  info "按 lnmp-env 重建时将使用: $(_ssh_build_allowusers_list)"
+  info "按 lnmp-env 重建时将使用: $(_account_build_allowusers_from_conf)"
   echo ""
 }
 
@@ -285,7 +316,7 @@ account_allowusers_resync_from_conf() {
     fi
   fi
   local allow op admin_u=""
-  allow="$(_ssh_build_allowusers_list)"
+  allow="$(_account_build_allowusers_from_conf)"
   [[ -n "$allow" ]] || { warn "没有已存在且配置了公钥的 AllowUsers 账户，拒绝重建以免锁死 SSH"; return 1; }
 
   op="$(_ssh_current_operator)"

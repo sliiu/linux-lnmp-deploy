@@ -110,6 +110,17 @@ _chown_caddy_volumes() {
   mkdir -p "${DATA_DIR}/caddy/sites" "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config"
   if has_service "php"; then
     chown -R 33:33 "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config" 2>/dev/null || true
+    local _ev _esub _d
+    while IFS= read -r _ev; do
+      [[ -z "$_ev" ]] && continue
+      _esub="$(_php_data_subdir "$_ev")"
+      mkdir -p "${DATA_DIR}/${_esub}/caddy-data" "${DATA_DIR}/${_esub}/caddy-config"
+    done < <(_php_extra_list)
+    shopt -s nullglob
+    for _d in "${DATA_DIR}/php/caddy-data" "${DATA_DIR}/php/caddy-config" "${DATA_DIR}"/php-*/caddy-data "${DATA_DIR}"/php-*/caddy-config; do
+      [[ -d "$_d" ]] && { chown -R 33:33 "$_d" 2>/dev/null || true; }
+    done
+    shopt -u nullglob
     return 0
   fi
   has_service "caddy" || return 0
@@ -1196,6 +1207,48 @@ _compose_lnmp_up_recreate() {
   fi
 }
 
+_ensure_php_container_composer() {
+  local cname="${1:-lnmp-php}"
+  _docker_name_running "$cname" || return 0
+  if docker exec "$cname" sh -c 'test -x /usr/local/bin/composer || command -v composer >/dev/null 2>&1' >/dev/null 2>&1; then
+    return 0
+  fi
+  info "检测到 ${cname} 缺少 /usr/local/bin/composer，自动恢复安装 Composer 2.x ..."
+  if docker exec -u root "$cname" sh -c '
+    set -e
+    inst=/tmp/composer-setup.php
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --connect-timeout 10 --max-time 60 https://getcomposer.org/installer -o "$inst"
+      actual="$(curl -fsSL --connect-timeout 10 --max-time 15 https://getcomposer.org/installer.sig)"
+    elif command -v wget >/dev/null 2>&1; then
+      wget -q -T 30 -O "$inst" https://getcomposer.org/installer
+      actual="$(wget -q -T 15 -O- https://getcomposer.org/installer.sig)"
+    else
+      echo "容器内缺少 curl/wget" >&2
+      exit 1
+    fi
+    expected="$(php -r '\''echo hash_file("sha384", $argv[1]);'\'' -- "$inst")"
+    [ -n "$actual" ] && [ "$expected" = "$actual" ] || { rm -f "$inst"; echo "Composer 安装器签名校验失败" >&2; exit 1; }
+    php "$inst" --install-dir=/usr/local/bin --filename=composer --2
+    rm -f "$inst"
+    chmod 0755 /usr/local/bin/composer
+  '; then
+    ok "Composer 已恢复就绪（${cname}）"
+  else
+    warn "${cname} 自动恢复 Composer 未完成（可稍后以 root 执行 deploy-site update 重试）"
+  fi
+}
+
+_ensure_all_php_composers() {
+  has_service "php" || return 0
+  _ensure_php_container_composer "lnmp-php"
+  local _ev
+  while IFS= read -r _ev; do
+    [[ -z "$_ev" ]] && continue
+    _ensure_php_container_composer "$(_php_container_name "$_ev")"
+  done < <(_php_extra_list)
+}
+
 update_lnmp() {
   local one="${1:-}"
   hr
@@ -1218,14 +1271,17 @@ update_lnmp() {
         local _ev="${one#php-}" _extras_txt
         _extras_txt="$(_php_extra_list)"
         grep -qx "$_ev" <<< "$_extras_txt" || die "未知 LNMP 组件: $one（请确认 EXTRA_PHP_VERSIONS 含此版本）"
-        local _esvc
+        local _esvc _ecname
         _esvc="$(_php_service_name "$_ev")"
+        _ecname="$(_php_container_name "$_ev")"
         _lnmp_pull_images force "$one"
         _seed_php_ext_volume "$_ev"
+        _chown_caddy_volumes
         _ensure_php_ext_swap
         _compose_lnmp_up_recreate "$_esvc"
-        _wait_container "$(_php_container_name "$_ev")" 45
-        _install_php_extensions_one "$(_php_container_name "$_ev")"
+        _wait_container "$_ecname" 45
+        _install_php_extensions_one "$_ecname"
+        _ensure_php_container_composer "$_ecname"
         conf_save
         ok "LNMP 已更新"
         return 0
@@ -1243,8 +1299,11 @@ update_lnmp() {
     if [[ "$one" = "php" ]]; then
       _wait_container "php" 45
       _install_php_extensions_one "lnmp-php"
+      _ensure_php_container_composer "lnmp-php"
     elif [[ "$one" = "caddy" ]]; then
       _wait_container "caddy" 45
+    elif [[ "$one" = "acme" ]]; then
+      _setup_acme_cron
     fi
   else
     _lnmp_pull_images force
@@ -1255,8 +1314,12 @@ update_lnmp() {
     if has_service "php"; then
       _wait_container "php" 45
       _install_php_extensions
+      _ensure_all_php_composers
     elif has_service "caddy"; then
       _wait_container "caddy" 45
+    fi
+    if has_service "acme" || [[ -f "${LNMP_ACME_RENEW_BIN:-/usr/local/bin/acme-renew.sh}" ]]; then
+      _setup_acme_cron
     fi
   fi
   conf_save
@@ -1381,10 +1444,12 @@ _install_php_extensions() {
 }
 
 _setup_acme_cron() {
+  local acme_bin="${LNMP_ACME_RENEW_BIN:-/usr/local/bin/acme-renew.sh}"
   local data_q conf_q
   data_q="$(printf '%q' "${DATA_DIR}")"
   conf_q="$(printf '%q' "${CONF_FILE:-/etc/lnmp-env.conf}")"
-  cat > /usr/local/bin/acme-renew.sh <<SH
+  mkdir -p "$(dirname "$acme_bin")"
+  cat > "$acme_bin" <<SH
 #!/bin/bash
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}"
@@ -1475,13 +1540,16 @@ if ! _reload_caddy; then
 fi
 _log "ACME 续期检查完成 (exit=\${rc})"
 SH
-  chmod 0755 /usr/local/bin/acme-renew.sh
+  chmod 0755 "$acme_bin"
+  if [[ "${LNMP_ACME_SKIP_CRONTAB:-0}" = "1" ]]; then
+    return 0
+  fi
   if ! ensure_crontab; then
     warn "未安装 crontab，已跳过 ACME 续期 cron。可稍后: dnf install -y cronie && systemctl enable --now crond"
     warn "然后执行: echo '15 3 * * * /usr/local/bin/acme-renew.sh >> /var/log/acme-renew.log 2>&1' | crontab -"
     return 0
   fi
-  local cron_line="15 3 * * * /usr/local/bin/acme-renew.sh >> /var/log/acme-renew.log 2>&1"
+  local cron_line="15 3 * * * ${acme_bin} >> /var/log/acme-renew.log 2>&1"
   local existing
   existing=$(crontab -l 2>/dev/null || true)
   existing=$(printf '%s\n' "$existing" | { grep -v "acme-renew" || true; } | { grep -v "^$" || true; })

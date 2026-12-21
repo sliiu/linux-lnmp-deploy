@@ -78,6 +78,39 @@ sudo bash /opt/alibaba-cloud-ecs-deployment/bootstrap.sh init.sh
 sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
 ```
 
+#### 存量环境与已部署站点平滑升级
+
+已运行旧版脚本与线上站点的服务器拉取新版仓库后，按以下两阶段以 `root`（或 `sudo`）平滑迁移，无需停机重装：
+
+> **升级前确认**：① 确保仓库位于 `/opt/alibaba-cloud-ecs-deployment`（勿放在 `/root` 下，以便 `devops` 运行的 Webhook 服务读取）；② 保留当前 SSH 会话不断开；③ 若曾手工在 `lnmp-php` 内装过额外 PHP 扩展，先确认已写入 `/etc/lnmp-env.conf` 的 `PHP_EXTENSIONS`。
+
+```bash
+# 第一阶段：主机环境自愈与 LNMP 容器栈平滑升级
+sudo git -C /opt/alibaba-cloud-ecs-deployment pull --ff-only
+sudo /opt/alibaba-cloud-ecs-deployment/init.sh link
+# 自动清理旧版 profile.d 与 /usr/local/bin 过时目录副本、解除 root/wheel/devops 90 天口令过期、
+# 注释 sshd_config 冲突的旧 Port/AllowUsers、清理 zz-cloud-nopasswd 锁定账号、同步特权包装器/fnm/PM2 单元及 ACME 每日续期
+sudo lnmp-init doctor --fix
+# 重生成编排并挂载 php-confd 持久化卷，自动恢复全部 PHP_EXTENSIONS 与 Composer、修正全部 PHP 容器卷属主
+sudo lnmp-init update lnmp
+sudo lnmp-init doctor && sudo lnmp-init status
+
+# 第二阶段：存量站点权限、Webhook 服务与运行时配置平滑刷新
+# 1)（可选）为核心站点创建升级前快照（支持 deploy-site rollback 一键回退）
+sudo deploy-site backup --domain=<域名> --note=pre-upgrade --yes
+# 2) 递归迁移存量 logs / deploy-history / backups / 元数据权限，自动升级旧版前端/独立 Webhook Caddy 配置与 crontab
+sudo deploy-site doctor --fix
+#    若已启用 Webhook 自动部署，同步刷新非 root (User=devops) systemd 单元与受限 sudoers：
+#    sudo deploy-site webhook setup --yes
+# 3) 按站点类型刷新运行时与 Caddy 站点配置（自动保留本地证书、端口、前端子目录、Webhook 反代块与维护模式）
+sudo deploy-site update --domain=<前端或反代域名> --yes
+sudo deploy-site update --domain=<Laravel域名> --run-migrate=n --yes
+sudo deploy-site update --domain=<PM2域名> --pm2-build=n --yes
+sudo deploy-site update --domain=<Spring域名> --spring-build=n --yes
+# 4) 终验全部站点健康状态
+sudo deploy-site doctor && sudo deploy-site status --all
+```
+
 ## 脚本一览
 
 - `**bootstrap.sh**`：在仓库内运行时快进更新当前仓库；从仓库外运行时按 `**REPO_COMMIT**` 克隆/更新 `**INSTALL_DIR**`。在 `root` 下完成后（除非 `BOOTSTRAP_NO_LINK=1`）自动在 `/usr/local/bin` 创建/刷新 `**lnmp-init**`、`**deploy-site**`、`**deploy-site.sh**` 软链接，随后 `**exec**` 运行 `**init.sh**` 或 `**deploy-site.sh**`（参数透传）。拒绝 `curl | bash`，也不做 `reset --hard`。

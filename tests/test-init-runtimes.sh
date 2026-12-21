@@ -211,6 +211,30 @@ caddy_admin_argv="$(run_lnmp_docker_argv exec lnmp-caddy /usr/bin/caddy reload -
 assert_eq "exact lnmp-caddy reload --config /etc/caddy/Caddyfile preserves container user" \
   "$caddy_admin_argv" "exec lnmp-caddy /usr/bin/caddy reload --config /etc/caddy/Caddyfile "
 
+php_validate_argv="$(run_lnmp_docker_argv exec lnmp-php /usr/local/bin/frankenphp validate --config /etc/caddy/Caddyfile)"
+assert_eq "exact lnmp-php frankenphp validate --config /etc/caddy/Caddyfile preserves 33:33 container user" \
+  "$php_validate_argv" "exec lnmp-php /usr/local/bin/frankenphp validate --config /etc/caddy/Caddyfile "
+
+php_reload_argv="$(run_lnmp_docker_argv exec lnmp-php /usr/local/bin/frankenphp reload --config /etc/caddy/Caddyfile)"
+assert_eq "exact lnmp-php frankenphp reload --config /etc/caddy/Caddyfile preserves 33:33 container user" \
+  "$php_reload_argv" "exec lnmp-php /usr/local/bin/frankenphp reload --config /etc/caddy/Caddyfile "
+
+php82_reload_argv="$(run_lnmp_docker_argv exec lnmp-php82 /usr/local/bin/frankenphp reload --config /etc/caddy/Caddyfile)"
+assert_eq "exact lnmp-php82 frankenphp reload --config /etc/caddy/Caddyfile preserves 33:33 container user" \
+  "$php82_reload_argv" "exec lnmp-php82 /usr/local/bin/frankenphp reload --config /etc/caddy/Caddyfile "
+
+php_cli_argv="$(run_lnmp_docker_argv exec lnmp-php php -v)"
+assert_eq "lnmp-php php -v still forces non-root --user 1001:1001" \
+  "$php_cli_argv" "exec --user 1001:1001 lnmp-php php -v "
+
+php_env_reload_argv="$(run_lnmp_docker_argv exec -e LD_PRELOAD=/evil.so lnmp-php /usr/local/bin/frankenphp reload --config /etc/caddy/Caddyfile)"
+assert_eq "exec with -e on lnmp-php reload still forces non-root --user 1001:1001" \
+  "$php_env_reload_argv" "exec --user 1001:1001 -e LD_PRELOAD=/evil.so lnmp-php /usr/local/bin/frankenphp reload --config /etc/caddy/Caddyfile "
+
+php82_workdir_validate_argv="$(run_lnmp_docker_argv exec -w /tmp lnmp-php82 /usr/local/bin/frankenphp validate --config /etc/caddy/Caddyfile)"
+assert_eq "exec with -w on lnmp-php82 validate still forces non-root --user 1001:1001" \
+  "$php82_workdir_validate_argv" "exec --user 1001:1001 -w /tmp lnmp-php82 /usr/local/bin/frankenphp validate --config /etc/caddy/Caddyfile "
+
 # ═══════════════════════════════════════════════
 # 2. scripts/lnmp-horizon 提权拦截与配置归一化测试
 # ═══════════════════════════════════════════════
@@ -402,16 +426,55 @@ assert_eq "parse Node 22.15 minor from single-line minified index.json" \
 PM2_UNIT_TMP="${TMP_ROOT}/pm2-devops.service"
 cat > "$PM2_UNIT_TMP" <<'EOF'
 [Service]
-Environment=PATH=/run/user/0/fnm_multishells/1234_999/bin:/home/devops/.local/state/fnm_multishells/5678_111/bin:/home/devops/.local/share/fnm/node-versions/v22.16.0/installation/bin:/usr/bin:/bin
-ExecStart=/home/devops/.local/share/fnm/node-versions/v22.16.0/installation/lib/node_modules/pm2/bin/pm2 resurrect
+Environment=PATH=/run/user/0/fnm_multishells/1234_999/bin:/tmp/fnm_multishells/222_333/bin:/var/run/user/1001/fnm_multishells/444_555/bin:/home/devops/.local/state/fnm_multishells/5678_111/bin:/root/.local/state/fnm_multishells/777_888/bin:/home/devops/.local/share/fnm/node-versions/v22.16.0/installation/bin:/usr/bin:/bin
+ExecStart=/run/user/0/fnm_multishells/1234_999/lib/node_modules/pm2/bin/pm2 resurrect
+ExecReload=/tmp/fnm_multishells/222_333/lib/node_modules/pm2/bin/pm2 reload all
+ExecStop=/home/devops/.local/share/fnm/node-versions/v22.16.0/installation/lib/node_modules/pm2/bin/pm2 dump
 EOF
 _pm2_sanitize_unit_file "$PM2_UNIT_TMP" "/home/devops"
-assert_fail "pm2 unit no longer references fnm_multishells" \
+assert_fail "pm2 unit no longer references fnm_multishells anywhere" \
   grep -q 'fnm_multishells' "$PM2_UNIT_TMP"
 assert_fail "pm2 unit no longer pins node-versions/vX.Y.Z" \
   grep -q 'node-versions/v22.16.0' "$PM2_UNIT_TMP"
-assert_ok "pm2 unit uses stable aliases/default path" \
-  grep -q '/home/devops/.local/share/fnm/aliases/default/lib/node_modules/pm2/bin/pm2' "$PM2_UNIT_TMP"
+assert_ok "pm2 unit ExecStart rewritten from /run/.../fnm_multishells/.../lib/... to stable aliases/default" \
+  grep -qxF 'ExecStart=/home/devops/.local/share/fnm/aliases/default/lib/node_modules/pm2/bin/pm2 resurrect' "$PM2_UNIT_TMP"
+assert_ok "pm2 unit ExecReload rewritten from /tmp/fnm_multishells/.../lib/... to stable aliases/default" \
+  grep -qxF 'ExecReload=/home/devops/.local/share/fnm/aliases/default/lib/node_modules/pm2/bin/pm2 reload all' "$PM2_UNIT_TMP"
+
+# 验证 _node_write_devops_shell 重跑完全幂等且不向 zshenv 注入交互 fnm env 块
+_test_node_zshenv_idempotent() {
+  local nbox="${TMP_ROOT}/node-shell-box"
+  mkdir -p "${nbox}/home" "${nbox}/etc/zsh"
+  printf 'zsh-newuser-install() { return 0 }\n' > "${nbox}/etc/zshenv"
+  (
+    set -euo pipefail
+    DEVOPS_USER="$(id -un)"
+    LNMP_ETC_DIR="${nbox}/etc"
+    _lookup_user_home() { printf '%s' "${nbox}/home"; }
+    _node_write_devops_shell >/dev/null
+    cp "${nbox}/home/.bashrc" "${nbox}/bashrc.1"
+    cp "${nbox}/home/.zshrc" "${nbox}/zshrc.1"
+    cp "${nbox}/home/.zshenv" "${nbox}/zshenv.1"
+    cp "${nbox}/etc/zshenv" "${nbox}/etc_zshenv.1"
+    cp "${nbox}/etc/zsh/zshenv" "${nbox}/etc_zsh_zshenv.1"
+
+    # 第二次重跑
+    _node_write_devops_shell >/dev/null
+    cmp -s "${nbox}/bashrc.1" "${nbox}/home/.bashrc"
+    cmp -s "${nbox}/zshrc.1" "${nbox}/home/.zshrc"
+    cmp -s "${nbox}/zshenv.1" "${nbox}/home/.zshenv"
+    cmp -s "${nbox}/etc_zshenv.1" "${nbox}/etc/zshenv"
+    cmp -s "${nbox}/etc_zsh_zshenv.1" "${nbox}/etc/zsh/zshenv"
+
+    # zshenv 绝不含交互 fnm env，仅含单份静态 node-path 块
+    ! grep -q 'fnm env' "${nbox}/home/.zshenv"
+    ! grep -q 'fnm env' "${nbox}/etc/zshenv"
+    ! grep -q 'fnm env' "${nbox}/etc/zsh/zshenv"
+    [[ "$(grep -c '^# >>> node-path init\.sh >>>$' "${nbox}/etc/zshenv")" -eq 1 ]]
+    [[ "$(grep -c '^# >>> node-path init\.sh >>>$' "${nbox}/etc/zsh/zshenv")" -eq 1 ]]
+  )
+}
+assert_ok "_node_write_devops_shell is idempotent and keeps zshenv static-only" _test_node_zshenv_idempotent
 
 # ═══════════════════════════════════════════════
 # 6. lnmp.sh 目录组写权限（2775/2770）、非空 Postgres 保护与 acme-renew.sh 自包含测试
@@ -442,6 +505,87 @@ assert_ok "lnmp.sh schedules daily 15 3 * * * acme cron" \
   grep -q '15 3 \* \* \* /usr/local/bin/acme-renew.sh' "${ROOT}/lib/init/lnmp.sh"
 assert_fail "acme-renew.sh template no longer depends on external lib/common.sh" \
   grep -q 'common_q' "${ROOT}/lib/init/lnmp.sh"
+
+# 验证 _chown_caddy_volumes 覆盖额外 PHP 卷、update_lnmp 自动恢复 composer 并升级旧版 acme-renew.sh
+_test_update_lnmp_extra_chown_composer_acme() {
+  local ubox="${TMP_ROOT}/update-lnmp-box"
+  mkdir -p "${ubox}/data/php-82/caddy-data" "${ubox}/data/php-82/caddy-config" "${ubox}/bin"
+  cat > "${ubox}/data/docker-compose.yml" <<'EOF'
+services: {}
+EOF
+  # 模拟旧版依赖 lib/common.sh 的 acme-renew.sh 与每月一次 0 3 1 * * cron
+  cat > "${ubox}/bin/acme-renew.sh" <<'EOF'
+#!/bin/bash
+source /opt/alibaba-cloud-ecs-deployment/lib/common.sh
+EOF
+  chmod 0755 "${ubox}/bin/acme-renew.sh"
+
+  (
+    set -euo pipefail
+    DATA_DIR="${ubox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    CONF_FILE="${ubox}/lnmp-env.conf"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    LNMP_ACME_RENEW_BIN="${ubox}/bin/acme-renew.sh"
+    LNMP_SERVICES="php"
+    PHP_VERSION="8.3"
+    EXTRA_PHP_VERSIONS="8.2"
+    PHP_EXTENSIONS=""
+    DEVOPS_USER="$(id -un)"
+    CHOWN_LOG="${ubox}/chown.log"
+    COMPOSER_INSTALLS="${ubox}/composer.log"
+    CRON_FILE="${ubox}/mock_root.cron"
+    printf "0 3 1 * * %s/bin/acme-renew.sh >> /var/log/acme-renew.log 2>&1\n" "$ubox" > "$CRON_FILE"
+
+    chown() { printf '%s\n' "$*" >> "$CHOWN_LOG"; }
+    is_docker_ok() { return 0; }
+    _is_docker_compose_v2() { return 0; }
+    _drop_devops_docker_group() { return 0; }
+    _lnmp_pull_images() { return 0; }
+    _seed_all_php_ext_volumes() { return 0; }
+    _seed_php_ext_volume() { return 0; }
+    _ensure_php_ext_swap() { return 0; }
+    _compose_lnmp_up_recreate() { return 0; }
+    _wait_container() { return 0; }
+    _install_php_extensions() { return 0; }
+    conf_save() { return 0; }
+    ensure_crontab() { return 0; }
+    crontab() {
+      if [[ "${1:-}" = "-l" ]]; then
+        cat "$CRON_FILE" 2>/dev/null || true
+      elif [[ "${1:-}" = "-" ]]; then
+        cat > "$CRON_FILE"
+      fi
+    }
+    _docker_name_running() {
+      [[ "$1" = "lnmp-php" || "$1" = "lnmp-php82" ]]
+    }
+    docker() {
+      if [[ "${1:-}" = "exec" ]]; then
+        if [[ "${2:-}" = "-u" && "${3:-}" = "root" ]]; then
+          printf 'composer:%s\n' "${4:-}" >> "$COMPOSER_INSTALLS"
+          return 0
+        fi
+        # 模拟容器重建后缺少 /usr/local/bin/composer
+        if [[ "$*" == *"composer"* ]]; then
+          return 1
+        fi
+      fi
+      return 0
+    }
+
+    update_lnmp >/dev/null
+    grep -q "33:33 .*php-82/caddy-data" "$CHOWN_LOG"
+    grep -q "33:33 .*php-82/caddy-config" "$CHOWN_LOG"
+    grep -qxF "composer:lnmp-php" "$COMPOSER_INSTALLS"
+    grep -qxF "composer:lnmp-php82" "$COMPOSER_INSTALLS"
+    ! grep -q 'lib/common\.sh' "${ubox}/bin/acme-renew.sh"
+    grep -q "15 3 \* \* \* ${ubox}/bin/acme-renew.sh" "$CRON_FILE"
+    ! grep -q "0 3 1 \* \*" "$CRON_FILE"
+  )
+}
+assert_ok "update_lnmp chowns php-*/caddy-{data,config}, restores composer, and upgrades legacy acme-renew.sh" \
+  _test_update_lnmp_extra_chown_composer_acme
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

@@ -97,12 +97,40 @@ esac
 EOF
 }
 
+_node_static_zshenv_block() {
+  local fnm_dir="${FNM_BIN_DIR:-/usr/local/fnm}"
+  cat <<EOF
+# >>> node-path init.sh >>>
+if [[ -d "\${HOME}/.local/share/fnm" ]]; then
+  export FNM_DIR="\${HOME}/.local/share/fnm"
+  export PATH="${fnm_dir}:\${HOME}/.local/share/fnm/aliases/default/bin:\${PATH}"
+fi
+# <<< node-path init.sh <<<
+EOF
+}
+
 _node_strip_shell_block() {
-  local f
+  local f tmp
   for f in "$@"; do
     [[ -f "$f" ]] || continue
-    sed -i '/# >>> node init.sh >>>/,/# <<< node init.sh <<</d' "$f" 2>/dev/null || true
-    sed -i '/# >>> pm2 init.sh >>>/,/# <<< pm2 init.sh <<</d' "$f" 2>/dev/null || true
+    tmp="$(mktemp)"
+    awk '
+      /^# >>> node init\.sh >>>$/ { skip = 1; next }
+      /^# <<< node init\.sh <<<$/ { skip = 0; next }
+      /^# >>> node-path init\.sh >>>$/ { skip = 1; next }
+      /^# <<< node-path init\.sh <<<$/ { skip = 0; next }
+      /^# >>> pm2 init\.sh >>>$/ { skip = 1; next }
+      /^# <<< pm2 init\.sh <<<$/ { skip = 0; next }
+      !skip { lines[++n] = $0 }
+      END {
+        start = 1
+        while (start <= n && lines[start] == "") start++
+        while (n >= start && lines[n] == "") n--
+        for (i = start; i <= n; i++) print lines[i]
+      }
+    ' "$f" > "$tmp"
+    cat "$tmp" > "$f"
+    rm -f "$tmp"
   done
 }
 
@@ -190,8 +218,8 @@ _node_install_fnm_binary() {
 }
 
 _node_write_devops_shell() {
-  local home grp rc profile zshrc zshenv tmp_rc
-  home="$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
+  local home grp rc profile zshrc zshenv tmp_rc etc_dir="${LNMP_ETC_DIR:-/etc}"
+  home="$(_lookup_user_home "${DEVOPS_USER}" 2>/dev/null || getent passwd "${DEVOPS_USER}" 2>/dev/null | cut -d: -f6 || true)"
   [[ -n "$home" && -d "$home" ]] || die "devops 家目录不存在: ${DEVOPS_USER}"
   grp="$(id -gn "${DEVOPS_USER}" 2>/dev/null || printf '%s' "${DEVOPS_USER}")"
   rc="${home}/.bashrc"
@@ -205,19 +233,22 @@ _node_write_devops_shell() {
   tmp_rc="$(mktemp)"
   {
     _node_shell_block bash
-    printf '\n'
-    cat "$rc"
+    if [[ -s "$rc" ]]; then
+      printf '\n'
+      cat "$rc"
+    fi
   } > "$tmp_rc"
   mv "$tmp_rc" "$rc"
 
   {
-    printf '\n'
+    [[ -s "$zshrc" ]] && printf '\n'
     _node_shell_block zsh
   } >> "$zshrc"
 
+  # zshenv（用户与全局）统一仅注入静态 PATH 块，幂等替换且绝不追加交互 fnm env 块
   {
-    printf '\n'
-    _node_shell_block zsh
+    [[ -s "$zshenv" ]] && printf '\n'
+    _node_static_zshenv_block
   } >> "$zshenv"
 
   if ! grep -q 'source ~/.bashrc' "$profile" 2>/dev/null \
@@ -229,24 +260,24 @@ EOF
   fi
 
   chmod 0644 "$rc" "$profile" "$zshrc" "$zshenv" 2>/dev/null || true
-  chown "${DEVOPS_USER}:${grp}" "$rc" "$profile" "$zshrc" "$zshenv"
+  chown "${DEVOPS_USER}:${grp}" "$rc" "$profile" "$zshrc" "$zshenv" 2>/dev/null || true
 
-  if [[ -f /etc/zshenv ]]; then
-    _node_strip_shell_block /etc/zshenv
+  if [[ -f "${etc_dir}/zshenv" ]]; then
+    _node_strip_shell_block "${etc_dir}/zshenv"
     {
-      printf '\n'
-      _node_shell_block zsh
-    } >> /etc/zshenv
-    chmod 0644 /etc/zshenv 2>/dev/null || true
+      [[ -s "${etc_dir}/zshenv" ]] && printf '\n'
+      _node_static_zshenv_block
+    } >> "${etc_dir}/zshenv"
+    chmod 0644 "${etc_dir}/zshenv" 2>/dev/null || true
   fi
-  if [[ -d /etc/zsh ]]; then
-    touch /etc/zsh/zshenv
-    _node_strip_shell_block /etc/zsh/zshenv
+  if [[ -d "${etc_dir}/zsh" ]]; then
+    touch "${etc_dir}/zsh/zshenv"
+    _node_strip_shell_block "${etc_dir}/zsh/zshenv"
     {
-      printf '\n'
-      _node_shell_block zsh
-    } >> /etc/zsh/zshenv
-    chmod 0644 /etc/zsh/zshenv 2>/dev/null || true
+      [[ -s "${etc_dir}/zsh/zshenv" ]] && printf '\n'
+      _node_static_zshenv_block
+    } >> "${etc_dir}/zsh/zshenv"
+    chmod 0644 "${etc_dir}/zsh/zshenv" 2>/dev/null || true
   fi
   ok "已写入 ${DEVOPS_USER} shell 配置（fnm PATH / ~/.zshenv）"
 }

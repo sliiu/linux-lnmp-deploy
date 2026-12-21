@@ -1045,22 +1045,32 @@ _lv_ge() {
 }
 
 _ensure_lnmp_docker_helper_root() {
-  local sudo_tmp src
-  [[ "$(id -u)" -eq 0 ]] || return 1
-  mkdir -p /usr/local/libexec
+  local sudo_tmp src horizon_src
+  local libexec_dir="${LNMP_LIBEXEC_DIR:-/usr/local/libexec}"
+  local sudoers_dest="${LNMP_SUDOERS_DOCKER_FILE:-/etc/sudoers.d/lnmp-docker}"
+  [[ "$(id -u)" -eq 0 || "${LNMP_TEST_ALLOW_NONROOT_HELPER_INSTALL:-0}" = "1" ]] || return 1
+  mkdir -p "$libexec_dir"
   src="${SCRIPT_DIR:-}/scripts/lnmp-docker"
   if [[ -f "$src" ]]; then
-    install -m 755 "$src" /usr/local/libexec/lnmp-docker || return 1
-  elif [[ ! -x /usr/local/libexec/lnmp-docker ]]; then
+    install -m 755 "$src" "${libexec_dir}/lnmp-docker" || return 1
+  elif [[ ! -x "${libexec_dir}/lnmp-docker" ]]; then
     return 1
   fi
+  horizon_src="${SCRIPT_DIR:-}/scripts/lnmp-horizon"
+  if [[ -f "$horizon_src" ]]; then
+    install -m 755 "$horizon_src" "${libexec_dir}/lnmp-horizon" || true
+  fi
   sudo_tmp="$( ( umask 077; mktemp ) )" || return 1
-  printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER:-devops}" > "$sudo_tmp"
+  {
+    printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER:-devops}"
+    printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "${DEVOPS_USER:-devops}"
+  } > "$sudo_tmp"
   chmod 440 "$sudo_tmp"
   command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
   visudo -cf "$sudo_tmp" >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
-  mv "$sudo_tmp" /etc/sudoers.d/lnmp-docker
-  chmod 440 /etc/sudoers.d/lnmp-docker
+  mkdir -p "$(dirname "$sudoers_dest")"
+  mv "$sudo_tmp" "$sudoers_dest"
+  chmod 440 "$sudoers_dest"
 }
 
 _rewrite_devops_schedule_cron_text() {

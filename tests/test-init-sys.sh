@@ -481,11 +481,12 @@ chmod 0644 "${DOC_BOX}/data/docker-lnmp/nginx/conf.d/api.example.com.spring-env"
 : > "${DOC_BOX}/etc/node-init.done"
 printf '#!/bin/sh\nexit 0\n' > "${DOC_BOX}/usr/local/fnm/fnm"
 chmod 0700 "${DOC_BOX}/usr/local/fnm" "${DOC_BOX}/usr/local/fnm/fnm"
-# 4) PM2 缺少 After=docker.service override 且单元含 fnm_multishells 临时路径
+# 4) PM2 缺少 After=docker.service override 且单元 ExecStart 含 /run/.../fnm_multishells/.../lib/node_modules/pm2/bin/pm2
 : > "${DOC_BOX}/etc/pm2-init.done"
 cat > "${DOC_BOX}/etc/systemd/system/pm2-${CUR_USER}.service" <<EOF
 [Service]
-ExecStart=/run/user/0/fnm_multishells/123_456/bin/pm2 resurrect
+Environment=PATH=/tmp/fnm_multishells/888_999/bin:/usr/bin:/bin
+ExecStart=/run/user/0/fnm_multishells/123_456/lib/node_modules/pm2/bin/pm2 resurrect
 EOF
 # 5) daemon.json 含非法 "-" 镜像源（同时含合法源与自定义 data-root）
 cat > "${DOC_BOX}/etc/docker/daemon.json" <<'EOF'
@@ -555,6 +556,8 @@ assert_ok "doctor --fix synced lnmp-docker wrapper" cmp -s "${ROOT}/scripts/lnmp
 assert_ok "doctor --fix synced lnmp-horizon wrapper" cmp -s "${ROOT}/scripts/lnmp-horizon" "${DOC_BOX}/usr/local/libexec/lnmp-horizon"
 assert_ok "doctor --fix wrote PM2 After=docker.service override" \
   grep -q 'After=network-online.target docker.service' "${DOC_BOX}/etc/systemd/system/pm2-${CUR_USER}.service.d/override.conf"
+assert_fail "doctor --fix purged fnm_multishells from PM2 ExecStart & Environment" \
+  grep -q 'fnm_multishells' "${DOC_BOX}/etc/systemd/system/pm2-${CUR_USER}.service"
 assert_ok "doctor --fix preserved custom data-root in daemon.json" \
   grep -q '/data/docker-custom' "${DOC_BOX}/etc/docker/daemon.json"
 
@@ -757,6 +760,277 @@ PY
   ' _ "$ROOT" "$TMP_ROOT"
 )"
 assert_eq "doctor daemon checks (sshd/firewall/containers/php-confd/acme) detect and self-heal" "$daemon_doc_probe" "DAEMON_DOCTOR_OK"
+
+# ── 11. 存量老机器综合迁移回归测试（chage 全覆盖、历史遗留清理、sshd 双端口防重开 22 与回滚、zz-cloud-nopasswd !*、旧 acme、PM2 真实复检、corepack、resync-allow）──
+legacy_mig_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2"
+    SCRIPT_DIR="$ROOT"
+    CUR_U="$(id -un)"
+    MBOX="${TMP}/legacy_mig_box"
+    mkdir -p \
+      "${MBOX}/etc/profile.d" \
+      "${MBOX}/etc/zsh" \
+      "${MBOX}/etc/ssh/sshd_config.d" \
+      "${MBOX}/etc/sudoers.d" \
+      "${MBOX}/etc/systemd/system" \
+      "${MBOX}/data/docker-lnmp/logs" \
+      "${MBOX}/data/docker-lnmp/caddy/sites" \
+      "${MBOX}/data/docker-lnmp/nginx/conf.d" \
+      "${MBOX}/usr/local/bin/lib" \
+      "${MBOX}/usr/local/bin/scripts" \
+      "${MBOX}/usr/local/libexec"
+
+    cp "${ROOT}/scripts/lnmp-docker" "${MBOX}/usr/local/libexec/lnmp-docker"
+    cp "${ROOT}/scripts/lnmp-horizon" "${MBOX}/usr/local/libexec/lnmp-horizon"
+    chmod 0755 "${MBOX}/usr/local/libexec/lnmp-docker" "${MBOX}/usr/local/libexec/lnmp-horizon"
+
+    # 模拟旧版 cp -r deploy-site.sh lib scripts /usr/local/bin 残留（普通文件 + lib/scripts 副本）
+    printf "#!/bin/sh\necho old-copy\n" > "${MBOX}/usr/local/bin/deploy-site.sh"
+    printf "# old common\n" > "${MBOX}/usr/local/bin/lib/common.sh"
+    printf "#!/bin/sh\n" > "${MBOX}/usr/local/bin/scripts/check-shell.sh"
+
+    # 模拟旧版 profile.d 劫持脚本与 Ubuntu /etc/zshenv -> /etc/zsh/zshenv 断层
+    printf "exec zsh -l\n" > "${MBOX}/etc/profile.d/lnmp-zsh.sh"
+    printf "alias rm=/usr/local/bin/saferm\n" > "${MBOX}/etc/profile.d/saferm-rm.sh"
+    printf "export PATH=\"/usr/local/fnm:\$PATH\"\n" > "${MBOX}/etc/zshenv"
+
+    # 模拟 root / devops / wheel 均被旧版设了 90 天过期（而 cyber_audit 保持 90 天不被误改）
+    cat > "${MBOX}/etc/shadow" <<EOF
+root:\$6\$rootpwd:19500:0:90:7:::
+${CUR_U}:\$6\$devpwd:19500:0:90:7:::
+wheeladmin:\$6\$wheelpwd:19500:0:90:7:::
+cyber_audit:\$6\$cyberpwd:19500:0:90:7:::
+ubuntu:!:19500:0:99999:7:::
+ecs-user:!\$6\$lockedhash:19500:0:99999:7:::
+EOF
+    chmod 0600 "${MBOX}/etc/shadow"
+
+    # 模拟 zz-cloud-nopasswd 含锁定账号 (!*) 与受管角色账号 wheeladmin
+    cat > "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" <<EOF
+ubuntu ALL=(ALL) NOPASSWD:ALL
+ecs-user ALL=(ALL) NOPASSWD:ALL
+wheeladmin ALL=(ALL) NOPASSWD:ALL
+EOF
+    chmod 0440 "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd"
+
+    # 模拟老机器 sshd_config 残留未注释 Port 22 / AllowUsers legacyold + drop-in Port 22022
+    cat > "${MBOX}/etc/ssh/sshd_config" <<EOF
+Include /etc/ssh/sshd_config.d/*.conf
+Port 22
+AllowUsers legacyold
+UsePAM yes
+EOF
+    cat > "${MBOX}/etc/ssh/sshd_config.d/99-lnmp-hardening.conf" <<EOF
+Port 22022
+AllowUsers root ${CUR_U} wheeladmin
+EOF
+
+    # 模拟旧版依赖外部 lib/common.sh 的 acme-renew.sh 与每月一次 0 3 1 * * cron
+    cat > "${MBOX}/usr/local/bin/acme-renew.sh" <<EOF
+#!/bin/bash
+. /opt/alibaba-cloud-ecs-deployment/lib/common.sh
+EOF
+    chmod 0755 "${MBOX}/usr/local/bin/acme-renew.sh"
+
+    cat > "${MBOX}/etc/lnmp-env.conf" <<EOF
+DEVOPS_USER=${CUR_U}
+WHEEL_USER=wheeladmin
+CYBER_AUDIT=cyber_audit
+LNMP_DATA_DIR=${MBOX}/data/docker-lnmp
+LNMP_SERVICES=acme
+SSH_PORT=22022
+EOF
+    chmod 0640 "${MBOX}/etc/lnmp-env.conf"
+
+    . "${ROOT}/lib/common.sh"
+    . "${ROOT}/lib/init/config.sh"
+    . "${ROOT}/lib/init/detect.sh"
+    . "${ROOT}/lib/init/docker.sh"
+    . "${ROOT}/lib/init/ssh.sh"
+    . "${ROOT}/lib/init/accounts.sh"
+    . "${ROOT}/lib/init/firewall.sh"
+    . "${ROOT}/lib/init/lnmp.sh"
+    . "${ROOT}/lib/init/node.sh"
+    . "${ROOT}/lib/init/pm2.sh"
+    . "${ROOT}/lib/init/doctor.sh"
+
+    FW_OPEN=" 22022/tcp 80/tcp 443/tcp "
+    FW_ADDED=""
+    CRON_FILE="${MBOX}/mock_root.cron"
+    printf "0 3 1 * * %s/usr/local/bin/acme-renew.sh >> /var/log/acme-renew.log 2>&1\n" "$MBOX" > "$CRON_FILE"
+    COREPACK_FILE="${MBOX}/corepack.ready"
+    SSHD_RELOADED=0
+
+    sshd() {
+      if [[ "${1:-}" = "-t" ]]; then return 0; fi
+      if [[ "${1:-}" = "-T" ]]; then
+        if grep -qE "^[[:space:]]*Port[[:space:]]+22" "${MBOX}/etc/ssh/sshd_config" 2>/dev/null; then
+          printf "port 22022\nport 22\n"
+        else
+          printf "port 22022\n"
+        fi
+        return 0
+      fi
+      return 0
+    }
+    ss() {
+      printf "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nLISTEN 0 128 0.0.0.0:22022 0.0.0.0:*\n"
+    }
+    systemctl() {
+      case "${1:-}" in
+        try-reload-or-restart|reload) SSHD_RELOADED=1; return 0 ;;
+        is-active) return 0 ;;
+      esac
+      return 0
+    }
+    visudo() { return 0; }
+    is_firewall_on() { return 0; }
+    _firewall_target_zones() { echo "public"; }
+    _firewall_port_zones() { echo "public"; }
+    firewall-cmd() {
+      local all="$*"
+      case "$all" in
+        *--query-port=*)
+          local p="${all#*--query-port=}"
+          p="${p%% *}"
+          [[ "$FW_OPEN" == *" ${p} "* ]]
+          return $?
+          ;;
+        *--add-port=*)
+          local ap="${all#*--add-port=}"
+          ap="${ap%% *}"
+          FW_OPEN+="${ap} "
+          FW_ADDED+="${ap} "
+          return 0
+          ;;
+        *--reload*) return 0 ;;
+        *) return 1 ;;
+      esac
+    }
+    is_docker_ok() { return 0; }
+    _is_docker_compose_v2() { return 0; }
+    docker() {
+      if [[ "${1:-}" = "ps" ]]; then printf "lnmp-acme\n"; return 0; fi
+      if [[ "${1:-}" = "inspect" ]]; then printf "running|healthy\n"; return 0; fi
+      return 0
+    }
+    ensure_crontab() { return 0; }
+    crontab() {
+      if [[ "${1:-}" = "-l" ]]; then cat "$CRON_FILE" 2>/dev/null || true;
+      elif [[ "${1:-}" = "-" ]]; then cat > "$CRON_FILE"; fi
+    }
+    is_node_ok() { return 0; }
+    devops_bash_c() {
+      if [[ "$1" == *"pnpm"* ]]; then [[ -f "$COREPACK_FILE" ]]; return $?; fi
+      return 0
+    }
+    _node_enable_corepack() { : > "$COREPACK_FILE"; return 0; }
+
+    # 1) 先跑不带 --fix 的 doctor：检出全部存量迁移隐患，且 firewall_ports 因 22022 已开必须为 ok（绝不要求开 22/tcp）
+    LNMP_DOCTOR_ROOT="$MBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=0 run_init_doctor > "${MBOX}/m1.json" || true
+
+    # 2) 跑 doctor --fix：一次性自愈收口，且绝不把 22/tcp 加回防火墙
+    LNMP_DOCTOR_ROOT="$MBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=1 run_init_doctor > "${MBOX}/m2.json"
+
+    # 3) 二次跑 doctor 验证 100% 幂等全绿
+    LNMP_DOCTOR_ROOT="$MBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=0 run_init_doctor > "${MBOX}/m3.json"
+
+    [[ "$FW_ADDED" != *"22/tcp"* ]] || exit 31
+    [[ "$SSHD_RELOADED" -eq 1 ]] || exit 32
+    [[ ! -e "${MBOX}/etc/profile.d/lnmp-zsh.sh" && ! -e "${MBOX}/etc/profile.d/saferm-rm.sh" ]] || exit 33
+    [[ ! -d "${MBOX}/usr/local/bin/lib" && ! -d "${MBOX}/usr/local/bin/scripts" ]] || exit 34
+    [[ -L "${MBOX}/usr/local/bin/deploy-site.sh" ]] || exit 35
+    [[ -f "${MBOX}/etc/zsh/zshenv" ]] && grep -q "fnm" "${MBOX}/etc/zsh/zshenv" || exit 36
+    grep -q "^root:[^:]*:[^:]*:0:99999:" "${MBOX}/etc/shadow" || exit 37
+    grep -q "^${CUR_U}:[^:]*:[^:]*:0:99999:" "${MBOX}/etc/shadow" || exit 38
+    grep -q "^wheeladmin:[^:]*:[^:]*:0:99999:" "${MBOX}/etc/shadow" || exit 39
+    grep -q "^cyber_audit:[^:]*:[^:]*:0:90:" "${MBOX}/etc/shadow" || exit 40
+    grep -qxF "ubuntu ALL=(ALL) NOPASSWD:ALL" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 41
+    ! grep -q "ecs-user" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 42
+    ! grep -q "wheeladmin" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 43
+    ! grep -qE "^[[:space:]]*Port[[:space:]]+22" "${MBOX}/etc/ssh/sshd_config" || exit 44
+    ! grep -qE "^[[:space:]]*AllowUsers[[:space:]]+" "${MBOX}/etc/ssh/sshd_config" || exit 45
+    [[ -f "${MBOX}/etc/ssh/sshd_config.d/00-lnmp-hardening.conf" && ! -f "${MBOX}/etc/ssh/sshd_config.d/99-lnmp-hardening.conf" ]] || exit 46
+    ! grep -q "lib/common.sh" "${MBOX}/usr/local/bin/acme-renew.sh" || exit 47
+    grep -q "15 3 \* \* \*" "$CRON_FILE" && ! grep -q "0 3 1 \* \*" "$CRON_FILE" || exit 48
+
+    # 4) 验证 sshd -t 失败时自动回滚 sshd_config，且 PM2 净化后若仍残留 fnm_multishells 必须真实复检报 fail 而非虚报 fixed
+    printf "Port 22\n" >> "${MBOX}/etc/ssh/sshd_config"
+    sshd() { [[ "${1:-}" = "-t" ]] && return 1; printf "port 22022\nport 22\n"; }
+    : > "${MBOX}/etc/pm2-init.done"
+    printf "[Service]\nExecStart=/run/user/0/fnm_multishells/99/lib/node_modules/pm2/bin/pm2 resurrect\n" > "${MBOX}/etc/systemd/system/pm2-${CUR_U}.service"
+    _pm2_sanitize_unit_file() { return 0; } # 模拟净化未能清除残留
+
+    LNMP_DOCTOR_ROOT="$MBOX" LNMP_DOCTOR_TEST_DAEMONS=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=1 run_init_doctor > "${MBOX}/m4.json" || true
+    grep -q "^Port 22$" "${MBOX}/etc/ssh/sshd_config" || exit 49
+
+    # 5) 验证 account resync-allow 仅从配置角色重建 AllowUsers，绝不重新并入旧 AllowUsers 中的废弃用户
+    _ssh_config_read_allowusers() { echo "root ${CUR_U} deprecated_ghost"; }
+    id() {
+      case "${1:-}" in
+        root|"${CUR_U}"|wheeladmin|deprecated_ghost) return 0 ;;
+      esac
+      command id "$@"
+    }
+    _ssh_user_has_key() { return 0; }
+    SUDO_USER=""
+    ROOT_LOGIN="prohibit-password"
+    DEVOPS_USER="${CUR_U}"
+    WHEEL_USER="wheeladmin"
+    CYBER_ORDINARY=""
+    CYBER_AUDIT=""
+    CYBER_SAFE=""
+    rebuilt_allow="$(_account_build_allowusers_from_conf)"
+    [[ "$rebuilt_allow" != *"deprecated_ghost"* ]] || exit 50
+    [[ "$rebuilt_allow" == *"root"* && "$rebuilt_allow" == *"wheeladmin"* && "$rebuilt_allow" == *"${CUR_U}"* ]] || exit 51
+
+    python3 - "${MBOX}/m1.json" "${MBOX}/m2.json" "${MBOX}/m3.json" "${MBOX}/m4.json" <<PY
+import json, sys
+m1, m2, m3, m4 = [json.load(open(p)) for p in sys.argv[1:5]]
+s1 = {c["id"]: c["status"] for c in m1["checks"]}
+s2 = {c["id"]: c["status"] for c in m2["checks"]}
+s3 = {c["id"]: c["status"] for c in m3["checks"]}
+s4 = {c["id"]: c["status"] for c in m4["checks"]}
+
+assert s1["devops_chage"] == "warn", s1
+assert s1["legacy_migration"] == "warn", s1
+assert s1["cloud_sudoers_nopasswd"] == "fail", s1
+assert s1["ssh_port_consistency"] == "fail", s1
+assert s1["firewall_ports"] == "ok", s1
+assert s1["acme_cron"] == "warn", s1
+assert s1["node_corepack"] == "warn", s1
+
+assert m2["fail"] == 0, m2
+assert s2["devops_chage"] == "fixed", s2
+assert s2["legacy_migration"] == "fixed", s2
+assert s2["cloud_sudoers_nopasswd"] == "fixed", s2
+assert s2["ssh_port_consistency"] == "fixed", s2
+assert s2["firewall_ports"] == "ok", s2
+assert s2["acme_cron"] == "fixed", s2
+assert s2["node_corepack"] == "fixed", s2
+
+assert m3["fail"] == 0 and m3["warn"] == 0 and m3["fixed"] == 0, m3
+
+assert s4["ssh_port_consistency"] == "fail", s4
+assert s4["pm2_systemd_override"] == "fail", s4
+pm2_hint = [c["fix_hint"] for c in m4["checks"] if c["id"] == "pm2_systemd_override"][0]
+assert "install pm2" in pm2_hint, pm2_hint
+print("LEGACY_MIG_ALL_OK")
+PY
+  ' _ "$ROOT" "$TMP_ROOT"
+)"
+assert_eq "legacy environment migration, ssh multi-port/rollback, sudoers !*, acme, and pm2 recheck" \
+  "$legacy_mig_probe" "LEGACY_MIG_ALL_OK"
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1
