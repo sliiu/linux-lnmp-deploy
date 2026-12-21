@@ -822,10 +822,34 @@ $1
   fi
 }
 
+# shellcheck disable=SC2016
+_PHP_EXT_LOADED_PHP_CODE='$e = strtolower($argv[1] ?? "");
+if ($e === "") { exit(1); }
+$loaded = array_map("strtolower", array_merge(get_loaded_extensions(), get_loaded_extensions(true)));
+$aliases = [
+  "opcache" => ["opcache", "zend opcache"],
+  "zend opcache" => ["opcache", "zend opcache"],
+  "ioncube" => ["ioncube", "ioncube_loader", "ioncube loader"],
+  "ioncube_loader" => ["ioncube", "ioncube_loader", "ioncube loader"],
+  "ioncube loader" => ["ioncube", "ioncube_loader", "ioncube loader"],
+  "libsodium" => ["sodium", "libsodium"],
+  "sodium" => ["sodium", "libsodium"],
+  "pecl_http" => ["http", "pecl_http"],
+  "http" => ["http", "pecl_http"],
+  "datadog_trace" => ["ddtrace", "datadog_trace"],
+  "ddtrace" => ["ddtrace", "datadog_trace"],
+  "zend_test" => ["zend-test", "zend_test"],
+  "zend-test" => ["zend-test", "zend_test"],
+];
+foreach ($aliases[$e] ?? [$e] as $cand) {
+  if (in_array($cand, $loaded, true) || extension_loaded($cand)) { exit(0); }
+}
+exit(1);'
+
 _php_ext_loaded() {
   local cname="$1" e="$2"
-  [[ "$e" =~ ^[A-Za-z0-9_]+$ ]] || return 1
-  docker exec "$cname" php -r "exit(extension_loaded('${e}') ? 0 : 1);" 2>/dev/null
+  [[ "$e" =~ ^[A-Za-z0-9_-]+$ && "$e" != -* ]] || return 1
+  docker exec "$cname" php -r "$_PHP_EXT_LOADED_PHP_CODE" "$e" 2>/dev/null
 }
 
 _php_ext_pending_file() {

@@ -1556,7 +1556,7 @@ _install_php_extensions_one() {
   for e in "${exts[@]}"; do
     e="${e//[[:space:]]/}"
     [[ -z "$e" ]] && continue
-    [[ "$e" =~ ^[A-Za-z0-9_]+$ ]] || die "无效 PHP 扩展名: ${e}"
+    [[ "$e" =~ ^[A-Za-z0-9_-]+$ && "$e" != -* ]] || die "无效 PHP 扩展名: ${e}"
     _php_ext_loaded "$cname" "$e" && continue
     need+=("$e")
   done
@@ -1588,16 +1588,38 @@ _install_php_extensions_one() {
     info "安装扩展 ${e}（${cname}）"
     _php_apt_wait "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
     # 若持久化卷残留了因容器重建丢失系统依赖库而无法 dlopen 的旧 .so/.ini，先清理以便 install-php-extensions 完整补装依赖库
+    # shellcheck disable=SC2016
     docker exec -u root "$cname" sh -c '
       ext="$1"
+      check_code="$2"
+      ext_lc="$(printf "%s" "$ext" | tr "[:upper:]" "[:lower:]")"
       rm -f "/usr/local/etc/php/conf.d/docker-php-ext-${ext}.ini"
+      if [ "$ext_lc" != "$ext" ]; then
+        rm -f "/usr/local/etc/php/conf.d/docker-php-ext-${ext_lc}.ini"
+      fi
       ext_dir="$(php -r "echo ini_get(\"extension_dir\");" 2>/dev/null || true)"
       if [ -n "$ext_dir" ] && [ -f "${ext_dir}/${ext}.so" ]; then
-        if ! php -d "extension=${ext}.so" -r "exit(extension_loaded(\"${ext}\") ? 0 : 1);" >/dev/null 2>&1; then
+        so_ok=0
+        case "$ext_lc" in
+          opcache|xdebug|ioncube|ioncube_loader)
+            if php -d "zend_extension=${ext}.so" -r "$check_code" "$ext" >/dev/null 2>&1 \
+              || php -d "zend_extension=${ext_dir}/${ext}.so" -r "$check_code" "$ext" >/dev/null 2>&1; then
+              so_ok=1
+            fi
+            ;;
+          *)
+            if php -d "extension=${ext}.so" -r "$check_code" "$ext" >/dev/null 2>&1 \
+              || php -d "zend_extension=${ext}.so" -r "$check_code" "$ext" >/dev/null 2>&1 \
+              || php -d "zend_extension=${ext_dir}/${ext}.so" -r "$check_code" "$ext" >/dev/null 2>&1; then
+              so_ok=1
+            fi
+            ;;
+        esac
+        if [ "$so_ok" -ne 1 ]; then
           rm -f "${ext_dir}/${ext}.so"
         fi
       fi
-    ' sh "$e" >/dev/null 2>&1 || true
+    ' sh "$e" "$_PHP_EXT_LOADED_PHP_CODE" >/dev/null 2>&1 || true
 
     if ! docker exec -u root -e IPE_PROCESSOR_COUNT=1 -e MAKEFLAGS=-j1 \
       "$cname" install-php-extensions "$e" 2>&1 | tee -a "$logfile"; then

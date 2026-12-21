@@ -840,6 +840,302 @@ EOF
 assert_ok "update_lnmp --no-pull skips docker pull, validates container PHP version, and respects PHP_IMAGE" \
   _test_update_lnmp_nopull_and_php_image
 
+# 7d. 模拟生产 PHP 8.5（no-debug-zts-20250925）执行 update_lnmp --no-pull：
+#     get_loaded_extensions 仅含 "Zend OPcache"（extension_loaded("opcache") 为 false），
+#     断言 opcache 不被误判重装、redis 安装重启后校验 100% 通过且完整执行 composer/acme/conf_save；
+#     同时断言预清理探测使用 zend_extension= 与别名匹配，绝不误删完好的 opcache.so / xdebug.so / zend_test.so，仅清理真正损坏的 .so
+_test_php85_opcache_and_zend_so_probe() {
+  local obox="${TMP_ROOT}/php85-opcache-box"
+  local fakebin="${obox}/fakebin"
+  local ext_dir="${obox}/ext/no-debug-zts-20250925"
+  local state_dir="${obox}/state"
+  mkdir -p "${obox}/data" "$fakebin" "$ext_dir" "${obox}/conf.d" "$state_dir"
+  cat > "${obox}/data/docker-compose.yml" <<'EOF'
+services:
+  php:
+    image: dunglas/frankenphp:1.14.2-php8.5
+    container_name: lnmp-php
+EOF
+
+  # 写入模拟容器内 php 命令：真实还原 PHP 8.5 "Zend OPcache"（不含 "opcache" 字符串）及 Zend 扩展仅接受 -d zend_extension= 的行为
+  cat > "${fakebin}/php" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+STATE_DIR="${MOCK_PHP_STATE_DIR:?}"
+EXT_DIR="${MOCK_PHP_EXT_DIR:?}"
+
+d_exts=()
+d_zends=()
+code=""
+args=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d)
+      val="${2:-}"; shift 2
+      case "$val" in
+        extension=*) d_exts+=("${val#extension=}") ;;
+        zend_extension=*) d_zends+=("${val#zend_extension=}") ;;
+      esac
+      ;;
+    -d*)
+      val="${1#-d}"; shift
+      case "$val" in
+        extension=*) d_exts+=("${val#extension=}") ;;
+        zend_extension=*) d_zends+=("${val#zend_extension=}") ;;
+      esac
+      ;;
+    -r)
+      code="${2:-}"; shift 2
+      args=("$@")
+      break
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if [[ "$code" == *"extension_dir"* ]]; then
+  printf '%s' "$EXT_DIR"
+  exit 0
+fi
+
+# 组装当前进程可见的普通模块与 Zend 模块列表（绝不注入小写 "opcache"）
+std_mods=("Core" "date" "pdo_mysql")
+zend_mods=()
+if [[ -f "${STATE_DIR}/zend_opcache" ]]; then
+  std_mods+=("Zend OPcache")
+  zend_mods+=("Zend OPcache")
+fi
+[[ -f "${STATE_DIR}/redis" ]] && std_mods+=("redis")
+if [[ -f "${STATE_DIR}/xdebug" ]]; then
+  std_mods+=("Xdebug")
+  zend_mods+=("Xdebug")
+fi
+[[ -f "${STATE_DIR}/zend_test" ]] && std_mods+=("zend-test")
+[[ -f "${STATE_DIR}/zip" ]] && std_mods+=("zip")
+
+# 处理 -d extension=...：Zend 扩展（opcache.so / xdebug.so）与损坏扩展（zip.so）在 extension= 下均不能加载
+for so in "${d_exts[@]}"; do
+  base="$(basename "$so")"
+  [[ -f "${EXT_DIR}/${base}" ]] || continue
+  case "$base" in
+    opcache.so|xdebug.so|zip.so) ;;
+    zend_test.so) std_mods+=("zend-test") ;;
+    redis.so) std_mods+=("redis") ;;
+  esac
+done
+
+# 处理 -d zend_extension=...：完好的 opcache.so / xdebug.so 正常注册为 "Zend OPcache" / "Xdebug"；损坏的 zip.so 仍失败
+for zso in "${d_zends[@]}"; do
+  zpath="$zso"
+  [[ "$zpath" != /* ]] && zpath="${EXT_DIR}/${zso}"
+  [[ -f "$zpath" ]] || continue
+  case "$(basename "$zpath")" in
+    opcache.so)
+      std_mods+=("Zend OPcache")
+      zend_mods+=("Zend OPcache")
+      ;;
+    xdebug.so)
+      std_mods+=("Xdebug")
+      zend_mods+=("Xdebug")
+      ;;
+  esac
+done
+
+if command -v /opt/homebrew/bin/php >/dev/null 2>&1; then
+  REAL_PHP="/opt/homebrew/bin/php"
+elif command -v /usr/bin/php >/dev/null 2>&1; then
+  REAL_PHP="/usr/bin/php"
+elif command -v php >/dev/null 2>&1 && [[ "$(command -v php)" != "${BASH_SOURCE[0]}" ]]; then
+  REAL_PHP="$(command -v php)"
+else
+  REAL_PHP=""
+fi
+
+if [[ -n "$REAL_PHP" ]]; then
+  to_php_arr() {
+    local out="" item
+    for item in "$@"; do
+      out+="${out:+,}\"${item}\""
+    done
+    printf '[%s]' "$out"
+  }
+  std_php="$(to_php_arr "${std_mods[@]}")"
+  zend_php="[]"
+  if [[ "${#zend_mods[@]}" -gt 0 ]]; then
+    zend_php="$(to_php_arr "${zend_mods[@]}")"
+  fi
+  exec "$REAL_PHP" -n -r "namespace LnmpRuntimeMock;
+function get_loaded_extensions(\$z = false) {
+  return \$z ? ${zend_php} : ${std_php};
+}
+function extension_loaded(\$n) {
+  return in_array(strtolower(\$n), array_map('strtolower', get_loaded_extensions(false)), true);
+}
+${code}" -- "${args[@]}"
+fi
+
+{
+  printf '%s\n' "${std_mods[@]}"
+  if [[ "${#zend_mods[@]}" -gt 0 ]]; then
+    printf '%s\n' "${zend_mods[@]}"
+  fi
+} | python3 - "$code" "${args[0]:-}" <<'PY'
+import sys
+code, ext_arg = sys.argv[1:3]
+assert "get_loaded_extensions(true)" in code
+loaded = {line.strip().lower() for line in sys.stdin if line.strip()}
+e = ext_arg.lower()
+aliases = {
+    "opcache": ["opcache", "zend opcache"],
+    "ioncube": ["ioncube", "ioncube_loader", "ioncube loader"],
+    "ioncube_loader": ["ioncube", "ioncube_loader", "ioncube loader"],
+    "libsodium": ["sodium", "libsodium"],
+    "sodium": ["sodium", "libsodium"],
+    "pecl_http": ["http", "pecl_http"],
+    "http": ["http", "pecl_http"],
+    "datadog_trace": ["ddtrace", "datadog_trace"],
+    "ddtrace": ["ddtrace", "datadog_trace"],
+    "zend_test": ["zend-test", "zend_test"],
+    "zend-test": ["zend-test", "zend_test"],
+}
+sys.exit(0 if any(c in loaded for c in aliases.get(e, [e])) else 1)
+PY
+EOF
+  chmod +x "${fakebin}/php"
+
+  (
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    . "${ROOT}/lib/init/config.sh"
+    CONF_FILE="${obox}/lnmp-env.conf"
+    LNMP_SECRETS_FILE="${obox}/lnmp-secrets.conf"
+    DATA_DIR="${obox}/data"
+    conf_load
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    LNMP_ACME_RENEW_BIN="${obox}/acme-renew.sh"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    LNMP_SERVICES="php"
+    PHP_VERSION="8.5"
+    PHP_IMAGE=""
+    EXTRA_PHP_VERSIONS=""
+    DEVOPS_USER="$(id -un)"
+    LNMP_NO_PULL=1
+    INSTALL_CALLS="${obox}/ipe_calls.log"
+    : > "$INSTALL_CALLS"
+
+    is_docker_ok() { return 0; }
+    _is_docker_compose_v2() { return 0; }
+    _drop_devops_docker_group() { return 0; }
+    _ensure_php_ext_swap() { return 0; }
+    _php_container_os_mirror() { return 0; }
+    _php_apt_clear() { return 0; }
+    _php_apt_wait() { return 0; }
+    _compose_lnmp_up_recreate() { return 0; }
+    _wait_container() { return 0; }
+    _php_ext_restart_satisfied() { return 0; }
+    _docker_name_running() { [[ "$1" = "lnmp-php" ]]; }
+    ensure_crontab() { return 0; }
+    crontab() {
+      if [[ "${1:-}" = "-l" ]]; then cat "${obox}/cron" 2>/dev/null || true
+      elif [[ "${1:-}" = "-" ]]; then cat > "${obox}/cron"
+      fi
+    }
+    chown() { return 0; }
+
+    docker() {
+      case "${1:-}" in
+        image)
+          [[ "${2:-}" = "inspect" && "${3:-}" = "dunglas/frankenphp:1.14.2-php8.5" ]] && return 0
+          return 1
+          ;;
+        volume|run|restart|update)
+          return 0
+          ;;
+        exec)
+          shift
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -u|-e|-w) shift 2 ;;
+              -*) shift ;;
+              *) break ;;
+            esac
+          done
+          local ctr="${1:-}"; shift || true
+          [[ "$ctr" = "lnmp-php" ]] || return 1
+          case "${1:-}" in
+            php)
+              shift
+              MOCK_PHP_STATE_DIR="$state_dir" MOCK_PHP_EXT_DIR="$ext_dir" "${fakebin}/php" "$@"
+              return $?
+              ;;
+            sh)
+              shift
+              if [[ "${1:-}" = "-c" ]]; then
+                local sc="$2"; shift 2
+                if [[ "$sc" == *"command -v composer"* ]]; then
+                  return 0
+                fi
+                PATH="${fakebin}:${PATH}" MOCK_PHP_STATE_DIR="$state_dir" MOCK_PHP_EXT_DIR="$ext_dir" sh -c "$sc" "$@"
+                return $?
+              fi
+              return 0
+              ;;
+            install-php-extensions)
+              shift
+              local target_ext="${1:-}"
+              printf '%s\n' "$target_ext" >> "$INSTALL_CALLS"
+              case "$target_ext" in
+                opcache) : > "${state_dir}/zend_opcache" ;;
+                redis) : > "${state_dir}/redis" ;;
+                xdebug) : > "${state_dir}/xdebug" ;;
+                zend_test|zend-test) : > "${state_dir}/zend_test" ;;
+                zip) : > "${state_dir}/zip" ;;
+              esac
+              return 0
+              ;;
+          esac
+          return 0
+          ;;
+      esac
+      return 0
+    }
+
+    # 场景 1：PHP 8.5 内置 Zend OPcache 已就绪、redis 待装 -> update_lnmp --no-pull 仅安装 redis（绝不重装 opcache），重启后校验通过并完成落盘
+    : > "${state_dir}/zend_opcache"
+    rm -f "${state_dir}/redis"
+    PHP_EXTENSIONS="pdo_mysql,opcache,redis"
+    update_lnmp >/dev/null
+    [[ "$(cat "$INSTALL_CALLS")" = "redis" ]]
+    [[ -f "$CONF_FILE" && -f "$LNMP_ACME_RENEW_BIN" ]]
+    [[ "$(_conf_get "$CONF_FILE" PHP_EXTENSIONS)" = "pdo_mysql,opcache,redis" ]]
+
+    # 再次运行 _install_php_extensions_one：全部扩展（含 Zend OPcache）已齐全，0 次安装
+    : > "$INSTALL_CALLS"
+    _install_php_extensions_one "lnmp-php" >/dev/null
+    [[ ! -s "$INSTALL_CALLS" ]]
+
+    # 场景 2：模拟 PHP 8.4 卷残留完好的 opcache.so / xdebug.so / zend_test.so 与缺依赖库损坏的 zip.so（均尚未写入 .ini 加载）
+    rm -f "${state_dir}/zend_opcache" "${state_dir}/xdebug" "${state_dir}/zend_test" "${state_dir}/zip"
+    : > "${ext_dir}/opcache.so"
+    : > "${ext_dir}/xdebug.so"
+    : > "${ext_dir}/zend_test.so"
+    : > "${ext_dir}/zip.so"
+    : > "$INSTALL_CALLS"
+    PHP_EXTENSIONS="opcache,xdebug,zend_test,zip"
+    _install_php_extensions_one "lnmp-php" >/dev/null
+
+    # 完好的 Zend 扩展与别名扩展 .so 绝不能被预清理误删；损坏无法 dlopen 的 zip.so 必须被预清理删除
+    [[ -f "${ext_dir}/opcache.so" ]]
+    [[ -f "${ext_dir}/xdebug.so" ]]
+    [[ -f "${ext_dir}/zend_test.so" ]]
+    [[ ! -f "${ext_dir}/zip.so" ]]
+  )
+}
+assert_ok "PHP 8.5 Zend OPcache recognized in update_lnmp --no-pull and pre-cleanup preserves Zend/aliased .so" \
+  _test_php85_opcache_and_zend_so_probe
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

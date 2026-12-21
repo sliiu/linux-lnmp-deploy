@@ -77,11 +77,16 @@ _firewall_allow_port() {
   command -v firewall-cmd >/dev/null 2>&1 || return 0
   while IFS= read -r z; do
     [[ -n "$z" ]] || continue
-    firewall-cmd --permanent --zone="$z" --add-port="${port}/tcp" >/dev/null || return 1
+    if ! firewall-cmd --permanent --zone="$z" --query-port="${port}/tcp" >/dev/null 2>&1; then
+      firewall-cmd --permanent --zone="$z" --add-port="${port}/tcp" >/dev/null || return 1
+    fi
     if systemctl is-active firewalld >/dev/null 2>&1; then
-      firewall-cmd --zone="$z" --add-port="${port}/tcp" >/dev/null || return 1
+      if ! firewall-cmd --zone="$z" --query-port="${port}/tcp" >/dev/null 2>&1; then
+        firewall-cmd --zone="$z" --add-port="${port}/tcp" >/dev/null || return 1
+      fi
     fi
   done < <(_firewall_port_zones)
+  return 0
 }
 
 _firewall_apply_host_ports() {

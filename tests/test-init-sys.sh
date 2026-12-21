@@ -392,6 +392,64 @@ EOF
     [[ "$SUDOERS_CAPTURED" == *"ecs-user"* ]] && exit 27
     [[ "$SUDOERS_CAPTURED" == *"admin"* ]] && exit 28
 
+    # 5i. _firewall_allow_port 先 --query-port 再按需 --add-port，对已开启端口跳过重复放行且零 ALREADY_ENABLED 告警
+    FW_PERM=" 80/tcp 443/tcp "
+    FW_RUN=" 80/tcp "
+    FW_ADD_LOG="${TMP}/fw_add.log"
+    FW_WARN_LOG="${TMP}/fw_warn.log"
+    : > "$FW_ADD_LOG"
+    : > "$FW_WARN_LOG"
+    _firewall_port_zones() { echo "public"; }
+    systemctl() { [[ "${1:-}" = "is-active" ]] && return 0; return 0; }
+    firewall-cmd() {
+      local all=" $* " is_perm=0 p=""
+      [[ "$all" == *" --permanent "* ]] && is_perm=1
+      case "$all" in
+        *" --query-port="*)
+          p="${all#* --query-port=}"
+          p="${p%% *}"
+          if [[ "$is_perm" -eq 1 ]]; then
+            [[ "$FW_PERM" == *" ${p} "* ]]
+          else
+            [[ "$FW_RUN" == *" ${p} "* ]]
+          fi
+          return $?
+          ;;
+        *" --add-port="*)
+          p="${all#* --add-port=}"
+          p="${p%% *}"
+          if [[ "$is_perm" -eq 1 ]]; then
+            printf "perm:%s\n" "$p" >> "$FW_ADD_LOG"
+            if [[ "$FW_PERM" == *" ${p} "* ]]; then
+              printf "Warning: ALREADY_ENABLED: %s already in public\n" "$p" >&2
+            else
+              FW_PERM+="${p} "
+            fi
+          else
+            printf "run:%s\n" "$p" >> "$FW_ADD_LOG"
+            if [[ "$FW_RUN" == *" ${p} "* ]]; then
+              printf "Warning: ALREADY_ENABLED: %s already in public\n" "$p" >&2
+            else
+              FW_RUN+="${p} "
+            fi
+          fi
+          return 0
+          ;;
+      esac
+      return 0
+    }
+    # 80/tcp 在 permanent 与 runtime 均已放行 -> 0 次 --add-port，0 stderr
+    _firewall_allow_port 80 2>>"$FW_WARN_LOG" || exit 29
+    [[ ! -s "$FW_ADD_LOG" && ! -s "$FW_WARN_LOG" ]] || exit 30
+    # 443/tcp 仅在 permanent 已放行、runtime 未放行 -> 仅补调 run:443/tcp，0 stderr
+    _firewall_allow_port 443 2>>"$FW_WARN_LOG" || exit 31
+    [[ "$(cat "$FW_ADD_LOG")" = "run:443/tcp" && ! -s "$FW_WARN_LOG" ]] || exit 32
+    # 22022/tcp 全新放行后再重复放行一次 -> 首次 perm+run 各一次，二次 0 新增且 0 ALREADY_ENABLED
+    : > "$FW_ADD_LOG"
+    _firewall_allow_port 22022 2>>"$FW_WARN_LOG" || exit 33
+    _firewall_allow_port 22022 2>>"$FW_WARN_LOG" || exit 34
+    [[ "$(tr "\n" "," < "$FW_ADD_LOG")" = "perm:22022/tcp,run:22022/tcp," && ! -s "$FW_WARN_LOG" ]] || exit 35
+
     echo "SSH_SYS_OK"
   ' _ "$ROOT" "$TMP_ROOT" || echo "PROBE_ERR:$?"
 )"

@@ -417,7 +417,7 @@ _init_apply_kv_flag() {
       ;;
     --php-ext)
       PHP_EXTENSIONS="$val"
-      [[ "$PHP_EXTENSIONS" =~ ^[A-Za-z0-9_,]+$ ]] || die "无效 --php-ext"
+      [[ "$PHP_EXTENSIONS" =~ ^[A-Za-z0-9_][A-Za-z0-9_,-]*$ && "$PHP_EXTENSIONS" != *,-* ]] || die "无效 --php-ext"
       ;;
     --phpmyadmin-bind)
       PHPMYADMIN_BIND="$val"

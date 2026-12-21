@@ -782,6 +782,104 @@ EOF
 }
 assert_ok "_ensure_lnmp_docker_helper_root writes dual lnmp-docker and lnmp-horizon sudoers lines" _test_helper_root_dual_sudoers
 
+# ─── _php_ext_loaded: PHP 8.5 Zend OPcache & installer slug aliases ──────────
+_test_php_ext_loaded_aliases() {
+  local tmpd calls_file rc=0
+  tmpd="$(mktemp -d)"
+  calls_file="${tmpd}/docker_calls.log"
+  : > "$calls_file"
+
+  (
+    set -euo pipefail
+    MOCK_OPCACHE_ENABLED=1
+
+    docker() {
+      [[ "${1:-}" = "exec" && "${2:-}" = "lnmp-php" && "${3:-}" = "php" && "${4:-}" = "-r" ]] || return 2
+      printf '%s\n' "${6:-}" >> "$calls_file"
+      local php_code="${5:-}" ext_arg="${6:-}"
+      if command -v php >/dev/null 2>&1; then
+        local zend_list='["ionCube Loader"]'
+        local std_list='["Core", "date", "pdo_mysql", "redis", "sodium", "http", "ddtrace", "zend-test"]'
+        if [[ "$MOCK_OPCACHE_ENABLED" -eq 1 ]]; then
+          zend_list='["Zend OPcache", "ionCube Loader"]'
+          std_list='["Core", "date", "Zend OPcache", "pdo_mysql", "redis", "sodium", "http", "ddtrace", "zend-test"]'
+        fi
+        php -n -r "namespace LnmpPhp85Mock;
+function get_loaded_extensions(\$z = false) {
+  return \$z ? ${zend_list} : ${std_list};
+}
+function extension_loaded(\$n) {
+  return in_array(strtolower(\$n), array_map('strtolower', get_loaded_extensions(false)), true);
+}
+${php_code}" -- "$ext_arg"
+        return $?
+      fi
+      # Fallback if host has no php binary: validate code structure and evaluate with python3
+      [[ "$php_code" == *"get_loaded_extensions(true)"* ]] || return 3
+      python3 - "$MOCK_OPCACHE_ENABLED" "$ext_arg" <<'PY'
+import sys
+op_on = sys.argv[1] == "1"
+e = sys.argv[2].lower()
+loaded = {"core", "date", "pdo_mysql", "redis", "sodium", "http", "ddtrace", "zend-test", "ioncube loader"}
+if op_on:
+    loaded.add("zend opcache")
+aliases = {
+    "opcache": ["opcache", "zend opcache"],
+    "ioncube": ["ioncube", "ioncube_loader", "ioncube loader"],
+    "ioncube_loader": ["ioncube", "ioncube_loader", "ioncube loader"],
+    "libsodium": ["sodium", "libsodium"],
+    "sodium": ["sodium", "libsodium"],
+    "pecl_http": ["http", "pecl_http"],
+    "http": ["http", "pecl_http"],
+    "datadog_trace": ["ddtrace", "datadog_trace"],
+    "ddtrace": ["ddtrace", "datadog_trace"],
+    "zend_test": ["zend-test", "zend_test"],
+    "zend-test": ["zend-test", "zend_test"],
+}
+sys.exit(0 if any(c in loaded for c in aliases.get(e, [e])) else 1)
+PY
+    }
+
+    # Invalid extension identifiers rejected before invoking docker exec
+    ! _php_ext_loaded "lnmp-php" ""
+    ! _php_ext_loaded "lnmp-php" "-evil"
+    ! _php_ext_loaded "lnmp-php" "redis;id"
+    ! _php_ext_loaded "lnmp-php" "../opcache"
+    [[ ! -s "$calls_file" ]]
+
+    # PHP 8.5 built-in Zend OPcache (get_loaded_extensions has "Zend OPcache", NOT "opcache")
+    _php_ext_loaded "lnmp-php" "opcache"
+    [[ "$(wc -l < "$calls_file" | tr -d '[:space:]')" -eq 1 ]]
+    _php_ext_loaded "lnmp-php" "OPcache"
+
+    # All installer slug <-> runtime module name aliases
+    _php_ext_loaded "lnmp-php" "ioncube"
+    _php_ext_loaded "lnmp-php" "ioncube_loader"
+    _php_ext_loaded "lnmp-php" "libsodium"
+    _php_ext_loaded "lnmp-php" "sodium"
+    _php_ext_loaded "lnmp-php" "pecl_http"
+    _php_ext_loaded "lnmp-php" "http"
+    _php_ext_loaded "lnmp-php" "datadog_trace"
+    _php_ext_loaded "lnmp-php" "ddtrace"
+    _php_ext_loaded "lnmp-php" "zend_test"
+    _php_ext_loaded "lnmp-php" "zend-test"
+    _php_ext_loaded "lnmp-php" "pdo_mysql"
+    _php_ext_loaded "lnmp-php" "redis"
+
+    # Unloaded extensions must still return 1
+    ! _php_ext_loaded "lnmp-php" "apcu"
+    ! _php_ext_loaded "lnmp-php" "xdebug"
+
+    # When Zend OPcache is absent from both module lists, opcache must return 1
+    MOCK_OPCACHE_ENABLED=0
+    ! _php_ext_loaded "lnmp-php" "opcache"
+  ) || rc=1
+
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "_php_ext_loaded recognizes PHP 8.5 Zend OPcache and all installer module aliases" _test_php_ext_loaded_aliases
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
