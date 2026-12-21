@@ -20,12 +20,7 @@ setup_laravel() {
 
   if [[ ! -f "$envfile" ]]; then
     [[ -f "${site_dir}/.env.example" ]] || die ".env.example 不存在"
-    if command -v setpriv >/dev/null 2>&1; then
-      setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-        cp -- "${site_dir}/.env.example" "${envfile}"
-    else
-      runuser -u "${DEVOPS_USER}" -- cp -- "${site_dir}/.env.example" "${envfile}"
-    fi
+    _devops_exec_cmd cp -- "${site_dir}/.env.example" "${envfile}" || die "复制 .env.example 失败"
   fi
 
   local queue_conn="redis" session_drv="redis" cache_drv="redis"
@@ -66,7 +61,8 @@ setup_laravel() {
     _write_laravel_db_env "$envfile"
   fi
 
-  for kv in "${CUSTOM_ENV[@]}"; do
+  for kv in "${CUSTOM_ENV[@]+"${CUSTOM_ENV[@]}"}"; do
+    [[ -n "$kv" ]] || continue
     local k="${kv%%=*}" v="${kv#*=}"
     env_set "$k" "$v" "$envfile"
   done
@@ -144,13 +140,13 @@ setup_laravel() {
 run_migrations() {
   local domain="$1"
   info "artisan migrate..."
-  docker_php_artisan "$domain" migrate --force
+  docker_php_artisan "$domain" migrate --force || die "artisan migrate 失败（${domain}）"
 }
 
 run_seed() {
   local domain="$1"
   info "artisan db:seed..."
-  docker_php_artisan "$domain" db:seed --force
+  docker_php_artisan "$domain" db:seed --force || die "artisan db:seed 失败（${domain}）"
 }
 
 setup_crontab() {
@@ -162,11 +158,11 @@ setup_crontab() {
   cname="$(_php_container_for_site "$domain")"
   cron_log="${WWW_ROOT}/${domain}/storage/logs/cron.log"
   _install_lnmp_docker_helper
-  local cron_cmd="* * * * * sudo -n /usr/local/libexec/lnmp-docker exec -u ${uid}:${gid} -w \"${CONTAINER_WWW}/${domain}\" ${cname} /bin/sh -c 'umask 0002; php artisan schedule:run' >> ${cron_log} 2>&1 # lnmp-site:${domain}"
+  local cron_cmd="* * * * * sudo -n /usr/local/libexec/lnmp-docker exec -u ${uid}:${gid} -w \"${CONTAINER_WWW}/${domain}\" ${cname} /bin/sh -c 'umask 0002; php artisan schedule:run' >> \"${cron_log}\" 2>&1 # lnmp-site:${domain}"
   local existing filtered
   existing=$(_devops_crontab -l 2>/dev/null || true)
   filtered="$(_cron_text_without_site "$existing" "$domain" "$cron_log")"
-  { printf '%s\n' "$filtered" | grep -v '^$' || true; echo "$cron_cmd"; } | _devops_crontab -
+  { printf '%s\n' "$filtered" | grep -v '^$' || true; echo "$cron_cmd"; } | _devops_crontab - || die "更新 crontab 失败（${domain}）"
   ok "schedule:run crontab 已更新（${cname}）"
 }
 
@@ -179,8 +175,10 @@ setup_horizon() {
     warn "Horizon 跳过：要求 Laravel ≥ 5.7.7（当前 ${_hlv:-未知}）+ PHP ≥ 7.2（当前 ${_hphp}）；老站请改用 supervisor + queue:work"
     return 0
   fi
-  local sup_path
-  if ! sup_path=$(horizon_supervisor_conf_path "$domain"); then
+  local sup_path had_existing=0
+  if sup_path=$(horizon_supervisor_conf_path "$domain"); then
+    had_existing=1
+  else
     sup_path=$(horizon_supervisor_conf_write_path "$domain")
   fi
   mkdir -p "$(dirname "$sup_path")" 2>/dev/null || true
@@ -191,7 +189,7 @@ setup_horizon() {
   _hc="$(_php_container_for_site "$domain")"
   _horizon_body="$(cat <<HORIZON
 [program:laravel-horizon-${domain}]
-command=docker exec -u ${_hu}:${_hg} -w "${CONTAINER_WWW}/${domain}" ${_hc} /bin/sh -c 'umask 0002; php artisan horizon'
+command=docker exec -u ${_hu}:${_hg} -w "${CONTAINER_WWW}/${domain}" ${_hc} /bin/sh -c 'umask 0002; exec php artisan horizon'
 process_name=%(program_name)s
 autostart=true
 autorestart=true
@@ -205,6 +203,9 @@ stopwaitsecs=60
 stopsignal=TERM
 HORIZON
 )"
+  if [[ "$had_existing" -eq 1 ]]; then
+    docker_php_artisan "$domain" horizon:terminate >/dev/null 2>&1 || true
+  fi
   if [[ "$(id -u)" -eq 0 ]]; then
     printf '%s\n' "$_horizon_body" > "$sup_path"
   else
@@ -213,8 +214,12 @@ HORIZON
   fi
 
   if [[ "$(id -u)" -ne 0 ]]; then
-    sudo -n /usr/local/libexec/lnmp-horizon reload "$domain" || true
-    ok "Horizon 已启动"
+    if supervisord_ready; then
+      sudo -n /usr/local/libexec/lnmp-horizon reload "$domain" || warn "Horizon reload 失败"
+      ok "Horizon 已启动"
+    else
+      warn "supervisord 未运行，已更新 Horizon 配置"
+    fi
   elif supervisord_ready; then
     supervisorctl reread &>/dev/null || true
     supervisorctl update &>/dev/null || true
@@ -231,6 +236,8 @@ HORIZON
 # ═══════════════════════════════════════════════
 #  子命令: add
 # ═══════════════════════════════════════════════
+# shellcheck disable=SC2034
+{
 _DEPLOY_REDIS_PASSWORD="${REDIS_PASSWORD:-}"
 DOMAIN="" GIT_REPO="" GIT_BRANCH="" GIT_REF="" SITE_TYPE="" SITE_TYPE_CLI=0
 SITE_PHP_VERSION="" SITE_PHP_VERSION_CLI=0
@@ -247,7 +254,7 @@ SITE_SPRING_PORT="" SITE_SPRING_PORT_CLI=0 SITE_SPRING_JAR="" SITE_SPRING_JAR_CL
 SPRING_BUILD="" SITE_SPRING_PROFILES="" SITE_SPRING_PROFILES_CLI=0
 SITE_SPRING_JAVA_OPTS="" SITE_SPRING_JAVA_OPTS_CLI=0
 SITE_PROXY_PASS="" SITE_PROXY_PASS_CLI=0
-SSL_DNS="" CF_TOKEN="" FORCE_SSL="" SSL_STAGING=0
+SSL_DNS="" CF_TOKEN="" FORCE_SSL="" SSL_STAGING=0 SKIP_DNS_CHECK=0
 ALI_KEY="" ALI_SECRET="" DP_ID="" DP_KEY="" GD_KEY="" GD_SECRET=""
 AWS_ACCESS_KEY_ID="" AWS_SECRET_ACCESS_KEY="" TENCENT_SECRET_ID="" TENCENT_SECRET_KEY=""
 CUSTOM_ENV=()
@@ -268,8 +275,13 @@ WEBHOOK_SETUP_CLI=0
 YES=0
 STATUS_ALL=0
 SKIP_GIT=0
+SKIP_PRE_UPDATE_BACKUP=0
+DROP_DB=0
+PURGE_CODE=0
+}
 
 # 主菜单每次操作前调用，避免 DOMAIN / SITE_TYPE 等残留导致跳过交互
+# shellcheck disable=SC2034
 reset_menu_deploy_state() {
   DOMAIN=""
   GIT_REPO=""
@@ -310,6 +322,7 @@ reset_menu_deploy_state() {
   CF_TOKEN=""
   FORCE_SSL=""
   SSL_STAGING=0
+  SKIP_DNS_CHECK=0
   ALI_KEY=""
   ALI_SECRET=""
   DP_ID=""
@@ -348,18 +361,34 @@ reset_menu_deploy_state() {
   YES=0
   STATUS_ALL=0
   SKIP_GIT=0
+  SKIP_PRE_UPDATE_BACKUP=0
+  DROP_DB=0
+  PURGE_CODE=0
+}
+
+_is_known_deploy_cli_flag() {
+  local f="${1:-}"
+  [[ "$f" == --* ]] || return 1
+  local k="${f%%=*}"
+  case "$k" in
+    --|--domain|--sse-prefixes|--git|--git-branch|--git-ref|--git-tag|--type|--php-version|--app-name|--redis-host|--redis-port|--redis-password|--need-db|--db-connection|--db-host|--db-port|--db-user|--db-name|--db-password|--create-db|--run-migrate|--run-seed|--add-crontab|--need-horizon|--frontend-root|--pm2-port|--pm2-cmd|--pm2-build|--spring-port|--spring-jar|--spring-build|--spring-profiles|--spring-java-opts|--proxy-pass|--webhook|--webhook-release-name|--webhook-secret|--webhook-github-token|--webhook-gitee-token|--webhook-asset-name|--webhook-incremental|--webhook-no-incremental|--webhook-only|--webhook-bind|--webhook-port|--webhook-path|--webhook-proxy-domain|--webhook-public-mode|--webhook-notify-url|--rollback-to|--rollback-index|--body-file|--headers-file|--event|--github-signature|--gitee-token|--env|--dns|--cf-token|--ali-key|--ali-secret|--dp-id|--dp-key|--gd-key|--gd-secret|--aws-access-key|--aws-secret-key|--tencent-secret-id|--tencent-secret-key|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--yes|--all)
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 _parse_flag_needs_value() {
   case "$1" in
     --*=*) return 1 ;;
-    --yes|--all|--force-ssl|--ssl-staging|--webhook-no-incremental|--webhook-only) return 1 ;;
-    --sse-prefixes|--php-version|--redis-password|--db-password|--pm2-port|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts) return 1 ;;
+    --yes|--all|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--webhook-no-incremental|--webhook-only) return 1 ;;
+    --sse-prefixes|--php-version|--redis-password|--db-password|--pm2-port|--pm2-cmd|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts) return 1 ;;
     --*) return 0 ;;
     *) return 1 ;;
   esac
 }
 
+# shellcheck disable=SC2034
 parse_args() {
   while [[ $# -gt 0 ]]; do
     if _parse_flag_needs_value "$1"; then
@@ -373,8 +402,8 @@ parse_args() {
       --sse-prefixes=*)  SITE_SSE_PREFIXES="${1#*=}"; SITE_SSE_PREFIXES_CLI=1 ;;
       --sse-prefixes)
         SITE_SSE_PREFIXES_CLI=1
-        shift
-        if [[ $# -ge 1 && "$1" != --* ]]; then
+        if [[ $# -ge 2 && "$2" != --* ]]; then
+          shift
           SITE_SSE_PREFIXES="$1"
         else
           SITE_SSE_PREFIXES=""
@@ -464,12 +493,24 @@ parse_args() {
           SITE_PM2_PORT=""
         fi
         ;;
-      --pm2-cmd=*)       SITE_PM2_CMD="${1#*=}"; SITE_PM2_CMD_CLI=1; _pm2_cmd_ok "$SITE_PM2_CMD" || die "无效 --pm2-cmd" ;;
+      --pm2-cmd=*)
+        SITE_PM2_CMD="${1#*=}"
+        SITE_PM2_CMD_CLI=1
+        if [[ -n "$SITE_PM2_CMD" && "$SITE_PM2_CMD" != "-" ]]; then
+          _pm2_cmd_ok "$SITE_PM2_CMD" || die "无效 --pm2-cmd"
+        fi
+        ;;
       --pm2-cmd)
-        shift
-        [[ $# -gt 0 && "$1" != -* ]] || die "--pm2-cmd 需要参数"
-        SITE_PM2_CMD="$1"; SITE_PM2_CMD_CLI=1
-        _pm2_cmd_ok "$SITE_PM2_CMD" || die "无效 --pm2-cmd"
+        SITE_PM2_CMD_CLI=1
+        if [[ $# -ge 2 ]] && ! _is_known_deploy_cli_flag "$2"; then
+          shift
+          SITE_PM2_CMD="$1"
+          if [[ -n "$SITE_PM2_CMD" && "$SITE_PM2_CMD" != "-" ]]; then
+            _pm2_cmd_ok "$SITE_PM2_CMD" || die "无效 --pm2-cmd"
+          fi
+        else
+          SITE_PM2_CMD=""
+        fi
         ;;
       --pm2-build=*)     PM2_BUILD="${1#*=}" ;;
       --pm2-build)       shift; PM2_BUILD="$1" ;;
@@ -505,7 +546,7 @@ parse_args() {
       --spring-java-opts=*) SITE_SPRING_JAVA_OPTS="${1#*=}"; SITE_SPRING_JAVA_OPTS_CLI=1 ;;
       --spring-java-opts)
         SITE_SPRING_JAVA_OPTS_CLI=1
-        if [[ $# -ge 2 && "$2" != --* ]]; then
+        if [[ $# -ge 2 ]] && ! _is_known_deploy_cli_flag "$2"; then
           shift; SITE_SPRING_JAVA_OPTS="$1"
         else
           SITE_SPRING_JAVA_OPTS=""
@@ -529,12 +570,12 @@ parse_args() {
       --webhook-incremental)   shift; WEBHOOK_INCREMENTAL="$1" ;;
       --webhook-no-incremental) WEBHOOK_INCREMENTAL=0 ;;
       --webhook-only)    WEBHOOK_ONLY=1; WEBHOOK_ENABLE=1 ;;
-      --webhook-bind=*)  WEBHOOK_BIND="${1#*=}"; WEBHOOK_PUBLIC_MODE=bind; WEBHOOK_SETUP_CLI=1 ;;
-      --webhook-bind)    shift; WEBHOOK_BIND="$1"; WEBHOOK_PUBLIC_MODE=bind; WEBHOOK_SETUP_CLI=1 ;;
-      --webhook-port=*)  WEBHOOK_PORT="${1#*=}"; WEBHOOK_SETUP_CLI=1 ;;
-      --webhook-port)    shift; WEBHOOK_PORT="$1"; WEBHOOK_SETUP_CLI=1 ;;
-      --webhook-path=*)  WEBHOOK_PATH="${1#*=}"; WEBHOOK_SETUP_CLI=1 ;;
-      --webhook-path)    shift; WEBHOOK_PATH="$1"; WEBHOOK_SETUP_CLI=1 ;;
+      --webhook-bind=*)  WEBHOOK_BIND="${1#*=}"; _webhook_validate_bind "$WEBHOOK_BIND" || die "无效 --webhook-bind: ${WEBHOOK_BIND}"; WEBHOOK_PUBLIC_MODE=bind; WEBHOOK_SETUP_CLI=1 ;;
+      --webhook-bind)    shift; WEBHOOK_BIND="$1"; _webhook_validate_bind "$WEBHOOK_BIND" || die "无效 --webhook-bind: ${WEBHOOK_BIND}"; WEBHOOK_PUBLIC_MODE=bind; WEBHOOK_SETUP_CLI=1 ;;
+      --webhook-port=*)  WEBHOOK_PORT="${1#*=}"; _validate_port "$WEBHOOK_PORT" || die "无效 --webhook-port: ${WEBHOOK_PORT}"; WEBHOOK_SETUP_CLI=1 ;;
+      --webhook-port)    shift; WEBHOOK_PORT="$1"; _validate_port "$WEBHOOK_PORT" || die "无效 --webhook-port: ${WEBHOOK_PORT}"; WEBHOOK_SETUP_CLI=1 ;;
+      --webhook-path=*)  WEBHOOK_PATH="${1#*=}"; _webhook_validate_path "$WEBHOOK_PATH" || die "无效 --webhook-path: ${WEBHOOK_PATH}"; WEBHOOK_SETUP_CLI=1 ;;
+      --webhook-path)    shift; WEBHOOK_PATH="$1"; _webhook_validate_path "$WEBHOOK_PATH" || die "无效 --webhook-path: ${WEBHOOK_PATH}"; WEBHOOK_SETUP_CLI=1 ;;
       --webhook-proxy-domain=*) WEBHOOK_PROXY_DOMAIN="${1#*=}"; require_domain "$WEBHOOK_PROXY_DOMAIN"; WEBHOOK_PUBLIC_MODE=nginx; WEBHOOK_SETUP_CLI=1 ;;
       --webhook-proxy-domain)   shift; WEBHOOK_PROXY_DOMAIN="$1"; require_domain "$WEBHOOK_PROXY_DOMAIN"; WEBHOOK_PUBLIC_MODE=nginx; WEBHOOK_SETUP_CLI=1 ;;
       --webhook-public-mode=*) WEBHOOK_PUBLIC_MODE="${1#*=}"; WEBHOOK_SETUP_CLI=1 ;;
@@ -583,6 +624,9 @@ parse_args() {
       --tencent-secret-key)   shift; TENCENT_SECRET_KEY="$1" ;;
       --force-ssl)       FORCE_SSL="--force" ;;
       --ssl-staging)     SSL_STAGING=1 ;;
+      --skip-dns-check)  SKIP_DNS_CHECK=1 ;;
+      --drop-db)         DROP_DB=1 ;;
+      --purge-code)      PURGE_CODE=1 ;;
       --yes)             YES=1 ;;
       --all)             STATUS_ALL=1 ;;
       --)                shift; break ;;
@@ -616,8 +660,14 @@ _list_deployed_domains() {
 # DOMAIN 为空 + TTY 时弹菜单选择已部署站点；prefer_action=update/remove/ssl/status 仅用于标题
 prompt_pick_domain() {
   [[ -n "$DOMAIN" ]] && return 0
+  if [[ "${YES:-0}" -eq 1 ]]; then
+    die "--yes 非交互模式必须指定 --domain="
+  fi
   local -a doms=()
-  while IFS= read -r d; do doms+=("$d"); done < <(_list_deployed_domains)
+  while IFS= read -r d; do
+    _is_standalone_webhook_caddy "$d" && continue
+    doms+=("$d")
+  done < <(_list_deployed_domains)
   if [[ ${#doms[@]} -eq 0 ]]; then
     prompt "站点域名（当前无已部署站点）"
     DOMAIN=$PROMPT_RESULT
@@ -704,6 +754,11 @@ _offer_skip_git_if_code_present() {
   [[ -d "$d" ]] || return 0
   [[ -n "$(ls -A "$d" 2>/dev/null)" ]] || return 0
   warn "已检测到 ${d} 含代码（无 .git）；继续 clone 会失败"
+  if [[ "${YES:-0}" -eq 1 ]]; then
+    info "--yes 模式检测到预置代码目录（无 .git），自动跳过 Git clone 使用现有代码"
+    GIT_REPO=""; GIT_BRANCH=""
+    return 0
+  fi
   if confirm "跳过 Git，使用现有代码？" "y"; then
     GIT_REPO=""; GIT_BRANCH=""
   fi
@@ -841,14 +896,12 @@ _pm2_site_has_launchable_code() {
 }
 
 _nginx_reload_or_die() {
-  wait_container_running "$(_web_container)" 45
-  caddy_validate || die "Caddy 配置校验失败"
-  caddy_reload
+  _caddy_validate_and_reload_or_die "$DOMAIN"
 }
 
 # Webhook Release 首次部署：无代码也应完整注册站点（.webhook / 类型 / 端口），打破「无代码→无法 webhook」死循环
 _cmd_add_webhook_release_site() {
-  local domain="$DOMAIN" port="" _fe_sub=""
+  local domain="$DOMAIN" port=""
   WEBHOOK_RELEASE_ADD_DONE=1
 
   write_site_type_file "$domain" "$SITE_TYPE"
@@ -858,9 +911,8 @@ _cmd_add_webhook_release_site() {
     chown -R "${DEVOPS_USER}:${DEVOPS_USER}" "${WWW_ROOT}/${domain}/.well-known" 2>/dev/null || true
     apply_site_pm2_port_cli "$domain"
     apply_site_pm2_cmd_cli "$domain"
-    port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-8787}")"
-    printf '%s\n' "$port" > "$(site_pm2_port_file "$domain")"
-    chmod 644 "$(site_pm2_port_file "$domain")" 2>/dev/null || true
+    port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-3000}")"
+    _write_site_meta_atomic "$(site_pm2_port_file "$domain")" "$port" 664
     if _pm2_site_has_launchable_code "$domain"; then
       setup_pm2 "$domain"
     else
@@ -868,7 +920,6 @@ _cmd_add_webhook_release_site() {
       warn "可先配置 ${WWW_ROOT}/${domain}/.env.production 与 .env.production.local"
     fi
   else
-    _fe_sub=""
     fix_site_readable_for_nginx "$domain" "frontend" ""
   fi
 
@@ -892,6 +943,7 @@ _cmd_add_webhook_release_site() {
   hr; info "[3/6] SSL 证书"; echo ""
   if _is_dns_mode "${SSL_DNS:-webroot}"; then
     if container_ok "lnmp-acme"; then
+      # shellcheck disable=SC2034
       SSL_SOFT_FAIL=1
       issue_ssl "$domain" "$SITE_TYPE" "${SSL_DNS:-webroot}" "${FORCE_SSL:-}" "" || true
       unset SSL_SOFT_FAIL
@@ -899,6 +951,7 @@ _cmd_add_webhook_release_site() {
       warn "lnmp-acme 未运行，跳过 DNS-01 签发"
     fi
   else
+    # shellcheck disable=SC2034
     SSL_SOFT_FAIL=1
     issue_ssl "$domain" "$SITE_TYPE" "${SSL_DNS:-webroot}" "${FORCE_SSL:-}" "" || true
     unset SSL_SOFT_FAIL
@@ -924,7 +977,87 @@ _cmd_add_webhook_release_site() {
   hr
 }
 
+# shellcheck disable=SC2034
+collect_non_interactive_defaults() {
+  [[ -n "$DOMAIN" ]] || die "--yes 非交互模式必须指定 --domain="
+  _validate_domain "$DOMAIN" || die "无效域名: ${DOMAIN}"
+  deploy_log_bind_domain "$DOMAIN"
+
+  SITE_TYPE="${SITE_TYPE:-laravel}"
+  case "$SITE_TYPE" in
+    laravel|frontend|pm2|spring|proxy) ;;
+    *) die "无效站点类型: ${SITE_TYPE}（laravel|frontend|pm2|spring|proxy）" ;;
+  esac
+
+  if [[ "$SITE_TYPE" = "proxy" ]]; then
+    GIT_REPO=""
+    GIT_BRANCH=""
+    SITE_PROXY_PASS="$(_normalize_proxy_pass "${SITE_PROXY_PASS:-}")" \
+      || die "--yes 模式下 proxy 站点必须指定合法的 --proxy-pass="
+    SITE_PROXY_PASS_CLI=1
+  elif [[ "${WEBHOOK_MODE:-}" = "release" ]]; then
+    [[ "$SITE_TYPE" = "frontend" || "$SITE_TYPE" = "pm2" ]] \
+      || die "仅 frontend / pm2 站点支持 webhook release；当前类型 ${SITE_TYPE} 请使用 --webhook=tag"
+    [[ -n "$GIT_REPO" ]] || die "--yes 模式下 webhook release 必须指定 --git="
+    [[ -n "$WEBHOOK_RELEASE_NAME" ]] || die "--yes 模式下 webhook release 必须指定 --webhook-release-name="
+    [[ -n "$WEBHOOK_SECRET" ]] || die "--yes 模式下启用 webhook 必须指定 --webhook-secret="
+    WEBHOOK_INCREMENTAL="$(_webhook_normalize_incremental "${WEBHOOK_INCREMENTAL:-0}")"
+    GIT_BRANCH=""
+    [[ "$SITE_TYPE" = "frontend" ]] && FRONTEND_ROOT=""
+  else
+    _offer_skip_git_if_code_present
+    [[ -n "$GIT_REPO" ]] || GIT_BRANCH=""
+    if [[ "${WEBHOOK_ENABLE:-0}" -eq 1 || -n "${WEBHOOK_MODE:-}" ]]; then
+      [[ -n "$GIT_REPO" ]] || die "--yes 模式下启用 webhook 必须指定 --git="
+      [[ -n "$WEBHOOK_SECRET" ]] || die "--yes 模式下启用 webhook 必须指定 --webhook-secret="
+    fi
+  fi
+
+  if [[ "$SITE_TYPE" = "laravel" ]]; then
+    NEED_DB="${NEED_DB:-y}"
+    if [[ "$NEED_DB" = "y" ]]; then
+      DB_CONNECTION="${DB_CONNECTION:-$(_default_db_connection)}"
+      DB_CONNECTION="$(_normalize_db_connection "$DB_CONNECTION")"
+      DB_HOST="${DB_HOST:-$(_default_db_host "$DB_CONNECTION")}"
+      [[ -n "$DB_NAME" ]] || die "--yes 模式下 Laravel 启用数据库必须指定 --db-name="
+      [[ -n "$DB_PWD" ]] || die "--yes 模式下 Laravel 启用数据库必须指定 --db-password="
+      CREATE_DB="${CREATE_DB:-y}"
+      RUN_MIGRATE="${RUN_MIGRATE:-y}"
+      RUN_SEED="${RUN_SEED:-y}"
+    fi
+    REDIS_HOST="${REDIS_HOST:-redis}"
+    REDIS_PORT="${REDIS_PORT:-6379}"
+    ADD_CRONTAB="${ADD_CRONTAB:-y}"
+    NEED_HORIZON="${NEED_HORIZON:-y}"
+    APP_NAME="${APP_NAME:-Laravel}"
+  elif [[ "$SITE_TYPE" = "pm2" ]]; then
+    [[ "$SITE_PM2_PORT" = "auto" || "$SITE_PM2_PORT" = "-" ]] && SITE_PM2_PORT=""
+    [[ -n "$SITE_PM2_PORT" ]] && SITE_PM2_PORT_CLI=1
+    PM2_BUILD="${PM2_BUILD:-y}"
+  elif [[ "$SITE_TYPE" = "spring" ]]; then
+    [[ "$SITE_SPRING_PORT" = "auto" || "$SITE_SPRING_PORT" = "-" ]] && SITE_SPRING_PORT=""
+    [[ -n "$SITE_SPRING_PORT" ]] && SITE_SPRING_PORT_CLI=1
+    [[ -n "$SITE_SPRING_JAR" ]] && SITE_SPRING_JAR_CLI=1
+  elif [[ "$SITE_TYPE" = "frontend" && "${WEBHOOK_MODE:-}" != "release" ]]; then
+    [[ -z "$FRONTEND_ROOT" || "$FRONTEND_ROOT" = "." ]] || _validate_rel_subdir "$FRONTEND_ROOT" || die "无效前端子目录: ${FRONTEND_ROOT}"
+  fi
+
+  SSL_DNS="${SSL_DNS:-${ACME_SSL_DNS_DEFAULT:-webroot}}"
+  case "$SSL_DNS" in
+    webroot|dns_cf|dns_ali|dns_dp|dns_gd|dns_aws|dns_tencent) ;;
+    *) die "无效 SSL 模式: ${SSL_DNS}" ;;
+  esac
+  if _is_dns_mode "$SSL_DNS"; then
+    _acme_ssl_validate_dns_creds "$SSL_DNS"
+  fi
+}
+
+# shellcheck disable=SC2034
 collect_interactive() {
+  if [[ "${YES:-0}" -eq 1 ]]; then
+    collect_non_interactive_defaults
+    return 0
+  fi
   if [[ -z "$DOMAIN" ]]; then
     prompt_required "站点域名 (如 app.com)"
     DOMAIN=$PROMPT_RESULT
@@ -1139,11 +1272,18 @@ cmd_add() {
     ensure_java_runtime
   fi
 
-  if [[ -f "$(site_caddy_file "$DOMAIN" 2>/dev/null || true)" || -d "${WWW_ROOT}/${DOMAIN}/.git" || -f "${WWW_ROOT}/${DOMAIN}/artisan" ]]; then
+  local _has_caddy_or_conf=0 _has_site_type=0
+  if [[ -f "$(site_caddy_file "$DOMAIN" 2>/dev/null || true)" || -f "${NGINX_CONF}/${DOMAIN}.conf" ]] && ! _is_standalone_webhook_caddy "$DOMAIN"; then
+    _has_caddy_or_conf=1
+  fi
+  [[ -f "$(site_type_file "$DOMAIN")" ]] && _has_site_type=1
+  if [[ "$_has_caddy_or_conf" -eq 1 && "$_has_site_type" -eq 1 ]]; then
     if [[ "${YES:-0}" -eq 1 ]]; then
       die "站点 ${DOMAIN} 已存在，拒绝重复 add。请使用 update"
     fi
     confirm "站点 ${DOMAIN} 已存在，继续 add 可能覆盖配置。仍要继续？" "n" || { info "已取消"; return 0; }
+  elif [[ "$_has_caddy_or_conf" -eq 1 || "$_has_site_type" -eq 1 || -d "${WWW_ROOT}/${DOMAIN}/.git" || -f "${WWW_ROOT}/${DOMAIN}/artisan" ]]; then
+    warn "检测到站点 ${DOMAIN} 存在半成品状态或预置代码（缺完整 .caddy/.site-type），继续执行 add 续装..."
   fi
 
   _require_deploy_containers "$SITE_TYPE" || return 0
@@ -1306,9 +1446,8 @@ cmd_add() {
     apply_site_pm2_port_cli "$DOMAIN"
     apply_site_pm2_cmd_cli "$DOMAIN"
     local port
-    port="$(allocate_pm2_port "$DOMAIN" "${SITE_PM2_PORT:-8787}")"
-    printf '%s\n' "$port" > "$(site_pm2_port_file "$DOMAIN")"
-    chmod 644 "$(site_pm2_port_file "$DOMAIN")" 2>/dev/null || true
+    port="$(allocate_pm2_port "$DOMAIN" "${SITE_PM2_PORT:-3000}")"
+    _write_site_meta_atomic "$(site_pm2_port_file "$DOMAIN")" "$port" 664
     if ! _pm2_site_has_launchable_code "$DOMAIN"; then
       warn "站点目录尚无 package.json / ecosystem 配置，跳过 PM2 启动"
       warn "代码就绪后执行: deploy-site.sh update --domain=${DOMAIN}"
@@ -1324,7 +1463,12 @@ cmd_add() {
     setup_spring "$DOMAIN"
     gen_nginx_spring "$DOMAIN"
     _nginx_reload_or_die
-    ok "Caddy 反代已生成（→ $(_docker_host_gateway):$(spring_port_for_site "$DOMAIN")）"
+    ok "Caddy 反代已生成（→ $(spring_container_name "$DOMAIN"):$(spring_listen_port "$DOMAIN")）"
+  fi
+
+  if [[ "${WEBHOOK_SAVED_ON_ADD:-0}" -ne 1 && "$SITE_TYPE" != "proxy" ]]; then
+    _webhook_save_on_add
+    WEBHOOK_SAVED_ON_ADD=1
   fi
 
   if [[ "${WEBHOOK_RELEASE_ADD_DONE:-0}" -ne 1 && "$SITE_TYPE" != "laravel" ]]; then
@@ -1495,6 +1639,46 @@ _cmd_update_restore_backup() {
   fi
 }
 
+_trim_site_update_backups() {
+  local domain="$1" keep="${2:-10}" base="${DATA_DIR}/backups/${1}"
+  [[ -d "$base" ]] || return 0
+  local -a dirs=()
+  local d total idx
+  shopt -s nullglob
+  for d in "${base}"/update-*; do
+    [[ -d "$d" ]] && dirs+=("$d")
+  done
+  shopt -u nullglob
+  total=${#dirs[@]}
+  (( total <= keep )) && return 0
+  for ((idx = 0; idx < total - keep; idx++)); do
+    rm -rf "${dirs[$idx]}" 2>/dev/null || true
+  done
+}
+
+_laravel_refresh_opcache() {
+  local domain="$1" cname="$2"
+  local site_dir="${WWW_ROOT}/${domain}" tok fname fpath
+  info "FrankenPHP reload（${cname}）..."
+  docker exec "$cname" "$(_web_bin "$cname")" reload --config /etc/caddy/Caddyfile 2>/dev/null \
+    && ok "FrankenPHP 已 reload（${cname}）" \
+    || warn "FrankenPHP reload 失败；可手动: docker restart ${cname}"
+  if [[ -d "${site_dir}/public" ]] && command -v curl >/dev/null 2>&1; then
+    tok="lnmp-$(date +%s)-$$-${RANDOM:-0}"
+    fname=".lnmp-opcache-${RANDOM:-0}-$$.php"
+    fpath="${site_dir}/public/${fname}"
+    if printf '<?php if (($_SERVER["HTTP_X_LNMP_OPCACHE_TOKEN"] ?? "") === "%s") { if (function_exists("opcache_reset")) { opcache_reset(); } echo "ok"; }\n' "$tok" > "$fpath" 2>/dev/null; then
+      chmod 644 "$fpath" 2>/dev/null || true
+      curl -sk --connect-timeout 2 --max-time 5 -H "X-Lnmp-Opcache-Token: ${tok}" \
+        --resolve "${domain}:443:127.0.0.1" "https://${domain}/${fname}" >/dev/null 2>&1 \
+        || curl -s --connect-timeout 2 --max-time 5 -H "X-Lnmp-Opcache-Token: ${tok}" \
+          --resolve "${domain}:80:127.0.0.1" "http://${domain}/${fname}" >/dev/null 2>&1 \
+        || true
+      rm -f "$fpath" 2>/dev/null || true
+    fi
+  fi
+}
+
 cmd_update() {
   prompt_pick_domain "选择要更新的站点"
   [[ -n "$DOMAIN" ]] || { menu_fail "域名不能为空" || return 0; }
@@ -1503,28 +1687,38 @@ cmd_update() {
   local site_dir="${WWW_ROOT}/${DOMAIN}"
   [[ -d "$site_dir" ]] || { menu_fail "站点 ${DOMAIN} 不存在（${site_dir}）" || return 0; }
 
+  local _own_upd_lock=0
+  if [[ "${_WEBHOOK_LOCK_DOMAIN:-}" != "$DOMAIN" && "${_WEBHOOK_PARENT_LOCK_DOMAIN:-}" != "$DOMAIN" ]] && declare -F _webhook_acquire_lock >/dev/null 2>&1; then
+    _webhook_acquire_lock "$DOMAIN" || die "无法获取站点 ${DOMAIN} 部署锁"
+    _own_upd_lock=1
+  fi
+
   local site_type
   site_type="$(_site_type_for_domain "$DOMAIN")"
 
   _CMD_UPDATE_RESTORE=0
-  local _upd_bak="${DATA_DIR}/backups/${DOMAIN}/update-$(date +%Y%m%d%H%M%S)"
-  mkdir -p "$_upd_bak"
-  if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete "${site_dir}/" "${_upd_bak}/site/" || die "更新前备份失败"
-  else
-    mkdir -p "${_upd_bak}/site"
-    cp -a "${site_dir}/." "${_upd_bak}/site/" || die "更新前备份失败"
-  fi
-  if [[ "$site_type" = "laravel" ]] && declare -F dump_site_database >/dev/null 2>&1; then
-    dump_site_database "$DOMAIN" "${_upd_bak}/db.sql"
-  fi
-  info "已备份当前站点到 ${_upd_bak}"
-  _CMD_UPDATE_BAK="$_upd_bak"
-  _CMD_UPDATE_SITE="$site_dir"
-  _CMD_UPDATE_RESTORE=1
-  if declare -F _webhook_backup_site >/dev/null 2>&1; then
-    _webhook_backup_site "$DOMAIN" "pre-update" "update" >/dev/null \
-      || warn "未能写入可回退的更新历史，仍保留 ${_upd_bak}"
+  if [[ "${SKIP_PRE_UPDATE_BACKUP:-0}" -ne 1 ]]; then
+    local _upd_bak
+    _upd_bak="${DATA_DIR}/backups/${DOMAIN}/update-$(date +%Y%m%d%H%M%S)"
+    mkdir -p "$_upd_bak"
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -a --delete "${site_dir}/" "${_upd_bak}/site/" || die "更新前备份失败"
+    else
+      mkdir -p "${_upd_bak}/site"
+      cp -a "${site_dir}/." "${_upd_bak}/site/" || die "更新前备份失败"
+    fi
+    if [[ "$site_type" = "laravel" ]] && declare -F dump_site_database >/dev/null 2>&1; then
+      dump_site_database "$DOMAIN" "${_upd_bak}/db.sql"
+    fi
+    info "已备份当前站点到 ${_upd_bak}"
+    _CMD_UPDATE_BAK="$_upd_bak"
+    _CMD_UPDATE_SITE="$site_dir"
+    _CMD_UPDATE_RESTORE=1
+    _trim_site_update_backups "$DOMAIN" "${UPDATE_BACKUP_KEEP:-10}"
+    if declare -F _webhook_backup_site >/dev/null 2>&1; then
+      _webhook_backup_site "$DOMAIN" "pre-update" "update" >/dev/null \
+        || warn "未能写入可回退的更新历史，仍保留 ${_upd_bak}"
+    fi
   fi
 
   echo ""
@@ -1532,8 +1726,13 @@ cmd_update() {
 
   if [[ "$site_type" != "proxy" ]]; then
     if [[ "${WEBHOOK_ENABLE:-0}" -eq 1 || -n "${WEBHOOK_MODE:-}" ]]; then
-      _webhook_configure_site || return 0
-      [[ "${WEBHOOK_ONLY:-0}" -eq 1 ]] && { _CMD_UPDATE_RESTORE=0; ok "Webhook 配置完成（未执行代码更新）"; return 0; }
+      _webhook_configure_site || { [[ "$_own_upd_lock" -eq 1 ]] && _webhook_release_lock "$DOMAIN"; return 0; }
+      if [[ "${WEBHOOK_ONLY:-0}" -eq 1 ]]; then
+        _CMD_UPDATE_RESTORE=0
+        [[ "$_own_upd_lock" -eq 1 ]] && _webhook_release_lock "$DOMAIN"
+        ok "Webhook 配置完成（未执行代码更新）"
+        return 0
+      fi
     fi
   fi
 
@@ -1554,7 +1753,7 @@ cmd_update() {
     if [[ -n "${GIT_REF:-}" ]]; then
       _git_fetch_checkout "${site_dir}" "${GIT_REF}"
     else
-      if [[ -z "${GIT_BRANCH:-}" ]]; then
+      if [[ -z "${GIT_BRANCH:-}" && "${YES:-0}" -ne 1 ]]; then
         prompt "Git 分支（回车=当前分支 pull）" ""
         GIT_BRANCH=$PROMPT_RESULT
       fi
@@ -1566,9 +1765,21 @@ cmd_update() {
   fi
 
   if [[ "$site_type" = "laravel" ]]; then
-    _collect_site_php_version_interactive
+    if [[ "${YES:-0}" -ne 1 ]]; then
+      _collect_site_php_version_interactive
+    fi
     apply_site_php_version_cli "$DOMAIN"
     ensure_site_php_container "$DOMAIN"
+
+    if [[ ${#CUSTOM_ENV[@]} -gt 0 && -f "${site_dir}/.env" ]]; then
+      local _ukv _uk _uv
+      for _ukv in "${CUSTOM_ENV[@]+"${CUSTOM_ENV[@]}"}"; do
+        [[ -n "$_ukv" ]] || continue
+        _uk="${_ukv%%=*}"
+        _uv="${_ukv#*=}"
+        env_set "$_uk" "$_uv" "${site_dir}/.env"
+      done
+    fi
 
     info "composer install..."
     local uid gid
@@ -1577,7 +1788,7 @@ cmd_update() {
     local cname; cname="$(_php_container_for_site "$DOMAIN")"
     local _db_conn="mysql"
     if [[ -f "${site_dir}/.env" ]]; then
-      _db_conn="$(grep -E '^DB_CONNECTION=' "${site_dir}/.env" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '[:space:]"'"'"'' || true)"
+      _db_conn="$(_env_get_key "${site_dir}/.env" "DB_CONNECTION")"
       [[ -z "$_db_conn" ]] && _db_conn="mysql"
     fi
     ensure_lnmp_php_laravel_extensions "$cname" "$_db_conn"
@@ -1602,11 +1813,15 @@ cmd_update() {
     fix_site_readable_for_nginx "$DOMAIN" "laravel" ""
 
     if [[ -z "${RUN_MIGRATE}" ]]; then
-      confirm "执行 migrate？" "y" && RUN_MIGRATE=y || RUN_MIGRATE=n
+      if [[ "${YES:-0}" -eq 1 ]]; then
+        RUN_MIGRATE=y
+      else
+        confirm "执行 migrate？" "y" && RUN_MIGRATE=y || RUN_MIGRATE=n
+      fi
     fi
     if [[ "$RUN_MIGRATE" = "y" ]]; then
       info "artisan migrate..."
-      docker_php_artisan "$DOMAIN" migrate --force
+      docker_php_artisan "$DOMAIN" migrate --force || die "artisan migrate 失败（${DOMAIN}）"
     else
       info "跳过 migrate（--run-migrate=n）"
     fi
@@ -1620,15 +1835,17 @@ cmd_update() {
     else
       info "跳过 artisan optimize（Laravel ${_lv:-未知} < 5.7 不支持）"
       docker_php_artisan "$DOMAIN" cache:clear 2>/dev/null || true
-      docker_php_artisan "$DOMAIN" config:cache 2>/dev/null || true
+      docker_php_artisan "$DOMAIN" config:cache || die "config:cache 失败（${DOMAIN}）"
       docker_php_artisan "$DOMAIN" route:cache 2>/dev/null || true
     fi
     fix_site_readable_for_nginx "$DOMAIN" "laravel" ""
 
-    info "FrankenPHP reload（${cname}）..."
-    docker exec "$cname" "$(_web_bin "$cname")" reload --config /etc/caddy/Caddyfile 2>/dev/null \
-      && ok "FrankenPHP 已 reload（${cname}）" \
-      || warn "FrankenPHP reload 失败；可手动: docker restart ${cname}"
+    local sup_conf=""
+    sup_conf=$(horizon_supervisor_conf_path "$DOMAIN") || true
+    if [[ -n "$sup_conf" ]]; then
+      info "优雅通知 Horizon worker 退出（horizon:terminate）..."
+      docker_php_artisan "$DOMAIN" horizon:terminate 2>/dev/null || true
+    fi
 
     # 切换 PHP 版本时 cron 里的 docker exec 仍指向旧容器，若已注册过则重写
     local _cron_log="${WWW_ROOT}/${DOMAIN}/storage/logs/cron.log"
@@ -1638,8 +1855,6 @@ cmd_update() {
       setup_crontab "$DOMAIN"
     fi
 
-    local sup_conf=""
-    sup_conf=$(horizon_supervisor_conf_path "$DOMAIN") || true
     if [[ -n "$sup_conf" ]]; then
       # 站点已配 Horizon：可能切换了 PHP 版本，重写 supervisor conf 并重启
       setup_horizon "$DOMAIN"
@@ -1648,23 +1863,26 @@ cmd_update() {
     interactive_sse_prefixes_maybe_for_update "$DOMAIN"
     apply_site_sse_prefixes_cli "$DOMAIN"
     gen_nginx_laravel "$DOMAIN"
-    _caddy_reload_soft "Caddy 已 reload（与模板同步）"
+    _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已 reload（与模板同步）"
+    _laravel_refresh_opcache "$DOMAIN" "$cname"
   elif [[ "$site_type" = "pm2" ]]; then
     apply_site_pm2_port_cli "$DOMAIN"
     apply_site_pm2_cmd_cli "$DOMAIN"
     if _pm2_site_has_launchable_code "$DOMAIN"; then
       reload_pm2_site "$DOMAIN"
     elif frontend_release_webhook_site "$DOMAIN" 2>/dev/null; then
+      _pm2_apply_custom_env "$DOMAIN"
       warn "待 gateway-release webhook 推送产物后再启动 PM2"
     else
+      _pm2_apply_custom_env "$DOMAIN"
       warn "站点目录尚无 package.json / ecosystem 配置，跳过 PM2"
     fi
     gen_nginx_pm2 "$DOMAIN"
-    _caddy_reload_soft "Caddy 已 reload"
+    _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已 reload"
   elif [[ "$site_type" = "spring" ]]; then
     reload_spring_site "$DOMAIN"
     gen_nginx_spring "$DOMAIN"
-    _caddy_reload_soft "Caddy 已 reload"
+    _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已 reload"
   elif [[ "$site_type" = "proxy" ]]; then
     if [[ "${SITE_PROXY_PASS_CLI:-0}" -ne 1 && "${YES:-0}" -ne 1 ]]; then
       prompt "反代上游" "$(proxy_pass_for_site "$DOMAIN")"
@@ -1673,11 +1891,10 @@ cmd_update() {
     fi
     apply_site_proxy_pass_cli "$DOMAIN"
     gen_nginx_proxy "$DOMAIN"
-    _caddy_reload_soft "Caddy 已 reload（→ $(proxy_pass_for_site "$DOMAIN")）"
+    _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已 reload（→ $(proxy_pass_for_site "$DOMAIN")）"
   else
     if frontend_release_webhook_site "$DOMAIN" 2>/dev/null; then
       warn "Webhook Release 站点：请通过 Release 推送更新（update 不拉代码）"
-      local _feu=""
       gen_nginx_frontend "$DOMAIN" ""
       fix_site_readable_for_nginx "$DOMAIN" "frontend" ""
     else
@@ -1692,7 +1909,7 @@ cmd_update() {
       gen_nginx_frontend "$DOMAIN" "$_feu"
       fix_site_readable_for_nginx "$DOMAIN" "frontend" "$_feu"
     fi
-    _caddy_reload_soft "Caddy 已 reload"
+    _caddy_validate_and_reload_soft "$DOMAIN" "Caddy 已 reload"
   fi
 
   if [[ "${PRUNE_IMAGES:-0}" = "1" ]]; then
@@ -1702,6 +1919,7 @@ cmd_update() {
 
   echo ""
   _CMD_UPDATE_RESTORE=0
+  [[ "$_own_upd_lock" -eq 1 ]] && _webhook_release_lock "$DOMAIN"
   ok "站点 ${DOMAIN} 更新完成"
 }
 

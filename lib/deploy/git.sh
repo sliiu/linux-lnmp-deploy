@@ -13,23 +13,26 @@ _devops_home() {
   printf '%s' "$home"
 }
 
+_devops_exec_cmd() {
+  local home
+  home="$(_devops_home)" || return 1
+  if [[ "$(id -un)" = "${DEVOPS_USER}" ]]; then
+    env HOME="$home" USER="${DEVOPS_USER}" LOGNAME="${DEVOPS_USER}" "$@"
+  elif command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
+      env HOME="$home" USER="${DEVOPS_USER}" LOGNAME="${DEVOPS_USER}" "$@"
+  else
+    runuser -u "${DEVOPS_USER}" -- \
+      env HOME="$home" USER="${DEVOPS_USER}" LOGNAME="${DEVOPS_USER}" "$@"
+  fi
+}
+
 _devops_git() {
   local site_dir="$1"; shift
-  local git_ssh home
+  local git_ssh
   git_ssh="$(_build_git_ssh_cmd)"
-  git config --global --replace-all safe.directory "${site_dir}" 2>/dev/null || true
-  if [[ "$(id -un)" = "${DEVOPS_USER}" ]]; then
-    home="$(_devops_home)" || return 1
-    env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
-      git -C "$site_dir" "$@"
-  elif command -v setpriv >/dev/null 2>&1; then
-    home="$(_devops_home)" || return 1
-    setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-      env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
-      git -C "$site_dir" "$@"
-  else
-    runuser -u "${DEVOPS_USER}" -- env GIT_SSH_COMMAND="$git_ssh" git -C "$site_dir" "$@"
-  fi
+  _devops_exec_cmd env GIT_SSH_COMMAND="$git_ssh" \
+    git -c "safe.directory=${site_dir}" -C "$site_dir" "$@"
 }
 
 _git_branch_file() {
@@ -40,8 +43,12 @@ _git_record_branch() {
   local site_dir="$1" branch="$2"
   [[ -n "$branch" ]] || return 0
   _validate_git_ref "$branch" || return 0
-  mkdir -p "$NGINX_CONF"
-  printf '%s\n' "$branch" > "$(_git_branch_file "$site_dir")"
+  if declare -F _write_site_meta_atomic >/dev/null 2>&1; then
+    _write_site_meta_atomic "$(_git_branch_file "$site_dir")" "$branch" 664
+  else
+    mkdir -p "$NGINX_CONF"
+    printf '%s\n' "$branch" > "$(_git_branch_file "$site_dir")"
+  fi
 }
 
 _git_recorded_branch() {
@@ -67,59 +74,49 @@ _git_fetch_checkout() {
 }
 
 _git_pull_or_clone() {
-  local site_dir="$1" git_repo="${2:-}" git_branch="${3:-}" cur="" home=""
+  local site_dir="$1" git_repo="${2:-}" git_branch="${3:-}" cur=""
   _validate_git_repo "$git_repo" || die "无效 Git 仓库地址"
-  [[ -z "$git_branch" ]] || _validate_git_ref "$git_branch" || die "无效分支名: ${git_branch}"
+  [[ -z "$git_branch" ]] || _validate_git_ref "$git_branch" || die "无效分支或引用名: ${git_branch}"
 
   if [[ -d "${site_dir}/.git" ]]; then
     if [[ -z "$git_branch" ]] && ! _devops_git "$site_dir" symbolic-ref -q HEAD >/dev/null; then
       git_branch="$(_git_recorded_branch "$site_dir" || true)"
     fi
     if [[ -n "$git_branch" ]]; then
-      info "已有仓库，切换到分支 ${git_branch} 并拉取"
-      _devops_git "$site_dir" fetch origin "$git_branch" || die "git fetch 失败，请检查分支名与 SSH Key"
-      _devops_git "$site_dir" checkout "$git_branch" -- || die "git checkout 失败"
-      _devops_git "$site_dir" pull --ff-only || die "git pull 失败，请检查 SSH Key"
-      _git_record_branch "$site_dir" "$git_branch"
+      info "已有仓库，同步引用 ${git_branch}"
+      _devops_git "$site_dir" fetch --all --tags || die "git fetch 失败，请检查分支/标签名与 SSH Key"
+      if _devops_git "$site_dir" show-ref --verify --quiet "refs/remotes/origin/${git_branch}"; then
+        _devops_git "$site_dir" checkout -B "$git_branch" "origin/${git_branch}" -- || die "git checkout ${git_branch} 失败"
+        _git_record_branch "$site_dir" "$git_branch"
+      elif _devops_git "$site_dir" rev-parse --verify --quiet "${git_branch}^{commit}" >/dev/null; then
+        _devops_git "$site_dir" checkout "$git_branch" -- || die "git checkout ${git_branch} 失败"
+        _git_record_branch "$site_dir" "$git_branch"
+      else
+        die "未找到远端分支、标签或提交: ${git_branch}"
+      fi
     else
       info "已有仓库，执行 git pull"
       if _devops_git "$site_dir" symbolic-ref -q HEAD >/dev/null; then
-        _devops_git "$site_dir" pull --ff-only || die "git pull 失败，请检查 SSH Key"
+        _devops_git "$site_dir" pull --ff-only || die "git pull 失败，请检查 SSH Key 或本地未提交修改"
         cur="$(_devops_git "$site_dir" symbolic-ref --short -q HEAD 2>/dev/null || true)"
         [[ -n "$cur" ]] && _git_record_branch "$site_dir" "$cur"
       else
-        die "当前是 detached HEAD，请指定 --git-branch 后再更新"
+        die "当前是 detached HEAD（如已切换到指定 tag/commit），请指定 --git-branch 或 --git-ref 后再更新"
       fi
     fi
   elif [[ -n "$git_repo" ]]; then
     local git_ssh
     git_ssh="$(_build_git_ssh_cmd)"
     if [[ -n "$git_branch" ]]; then
-      info "首次 clone（分支: ${git_branch}）..."
-      if command -v setpriv >/dev/null 2>&1; then
-        home="$(_devops_home)" || die "无法读取 ${DEVOPS_USER} 家目录"
-        setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-          env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
-          git clone -b "$git_branch" -- "$git_repo" "$site_dir" \
-          || die "git clone 失败，请检查分支名与 SSH Key"
-      else
-        runuser -u "${DEVOPS_USER}" -- env GIT_SSH_COMMAND="$git_ssh" \
-          git clone -b "$git_branch" -- "$git_repo" "$site_dir" \
-          || die "git clone 失败，请检查分支名与 SSH Key"
-      fi
+      info "首次 clone（分支/标签: ${git_branch}）..."
+      _devops_exec_cmd env GIT_SSH_COMMAND="$git_ssh" \
+        git clone -b "$git_branch" -- "$git_repo" "$site_dir" \
+        || die "git clone 失败，请检查分支/标签名与 SSH Key"
     else
       info "首次 clone..."
-      if command -v setpriv >/dev/null 2>&1; then
-        home="$(_devops_home)" || die "无法读取 ${DEVOPS_USER} 家目录"
-        setpriv --reuid="$(id -u "${DEVOPS_USER}")" --regid="$(id -g "${DEVOPS_USER}")" --init-groups -- \
-          env GIT_SSH_COMMAND="$git_ssh" HOME="$home" \
-          git clone -- "$git_repo" "$site_dir" \
-          || die "git clone 失败，请检查 SSH Key"
-      else
-        runuser -u "${DEVOPS_USER}" -- env GIT_SSH_COMMAND="$git_ssh" \
-          git clone -- "$git_repo" "$site_dir" \
-          || die "git clone 失败，请检查 SSH Key"
-      fi
+      _devops_exec_cmd env GIT_SSH_COMMAND="$git_ssh" \
+        git clone -- "$git_repo" "$site_dir" \
+        || die "git clone 失败，请检查 SSH Key"
     fi
     cur="$(_devops_git "$site_dir" symbolic-ref --short -q HEAD 2>/dev/null || true)"
     [[ -n "$git_branch" ]] && cur="$git_branch"

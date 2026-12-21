@@ -29,14 +29,33 @@ _db_port_for_connection() {
   esac
 }
 
+_db_short_hash() {
+  local s="$1" h=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    h="$(printf '%s' "$s" | sha256sum | awk '{print substr($1,1,6)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    h="$(printf '%s' "$s" | shasum -a 256 | awk '{print substr($1,1,6)}')"
+  elif command -v python3 >/dev/null 2>&1; then
+    h="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:6])' "$s")"
+  else
+    h="$(printf '%s' "$s" | cksum | awk '{printf "%06x", $1 % 16777216}')"
+  fi
+  printf '%s' "${h:-000000}"
+}
+
 _db_user_for_connection() {
-  local name="${1:-}"
+  local name="${1:-}" h
   if [[ -n "${DB_USERNAME:-}" && "${DB_USERNAME}" != "root" && "${DB_USERNAME}" != "postgres" ]]; then
     printf '%s' "$DB_USERNAME"
     return 0
   fi
   if [[ -n "$name" ]]; then
-    printf 'u_%s' "${name:0:28}"
+    if [[ ${#name} -le 28 ]]; then
+      printf 'u_%s' "$name"
+    else
+      h="$(_db_short_hash "$name")"
+      printf 'u_%s_%s' "${name:0:21}" "$h"
+    fi
     return 0
   fi
   die "缺少站点数据库名，无法生成站点数据库用户"
@@ -96,6 +115,7 @@ _write_laravel_db_env() {
   host="${DB_HOST:-$(_default_db_host "$conn")}"
   port="${DB_PORT:-$(_db_port_for_connection "$conn")}"
   user="${DB_USERNAME:-$(_db_user_for_connection "${DB_NAME:-}")}"
+  _validate_db_user "$user"
 
   env_set "DB_CONNECTION" "$conn" "$envfile"
   env_set "DB_HOST"       "$host" "$envfile"
@@ -151,9 +171,15 @@ create_database() {
           || docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
             psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${db_name}\" ENCODING 'UTF8'" \
           || die "PostgreSQL 建库失败"
-        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-          psql -U postgres -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '${user}') THEN CREATE ROLE \"${user}\" LOGIN PASSWORD '$(_sql_quote "$db_pwd")'; ELSE ALTER ROLE \"${user}\" LOGIN PASSWORD '$(_sql_quote "$db_pwd")'; END IF; END \$\$;" \
+        docker exec -i -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -v target_user="$user" -v target_pwd="$db_pwd" <<'SQL' >/dev/null \
           || die "PostgreSQL 创建站点用户失败"
+SELECT CASE
+  WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'target_user')
+  THEN format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'target_user', :'target_pwd')
+  ELSE format('CREATE ROLE %I WITH LOGIN PASSWORD %L', :'target_user', :'target_pwd')
+END \gexec
+SQL
         docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
           psql -U postgres -v ON_ERROR_STOP=1 -c "GRANT ALL PRIVILEGES ON DATABASE \"${db_name}\" TO \"${user}\";" \
           || die "PostgreSQL 授权失败"
@@ -187,28 +213,111 @@ FLUSH PRIVILEGES;" \
 _env_unquote() {
   local v="$1"
   v="${v%$'\r'}"
+  v="${v#"${v%%[![:space:]]*}"}"
+  if [[ "$v" == \'*\' && ${#v} -ge 2 ]]; then
+    v="${v#\'}"
+    v="${v%\'}"
+    printf '%s' "$v"
+    return 0
+  fi
   if [[ "$v" == \"*\" && ${#v} -ge 2 ]]; then
     v="${v#\"}"
     v="${v%\"}"
-  elif [[ "$v" == \'*\' && ${#v} -ge 2 ]]; then
-    v="${v#\'}"
-    v="${v%\'}"
+    local out="" i=0 n=${#v} ch nxt
+    while (( i < n )); do
+      ch="${v:i:1}"
+      if [[ "$ch" = "\\" && $((i + 1)) -lt $n ]]; then
+        nxt="${v:i+1:1}"
+        case "$nxt" in
+          \"|\\|\$) out+="$nxt"; i=$((i + 2)); continue ;;
+        esac
+      fi
+      out+="$ch"
+      i=$((i + 1))
+    done
+    printf '%s' "$out"
+    return 0
   fi
+  # 未加引号的 .env 值剥离行内注释与首尾空白
+  v="${v%%[[:space:]]#*}"
+  v="${v%"${v##*[![:space:]]}"}"
   printf '%s' "$v"
+}
+
+_env_get_key() {
+  local envf="$1" key="$2" raw=""
+  [[ -f "$envf" ]] || return 0
+  raw="$(awk -v k="$key" '
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+      line = $0
+      sub("^[[:space:]]*" k "[[:space:]]*=", "", line)
+      val = line
+    }
+    END { printf "%s", val }
+  ' "$envf" 2>/dev/null || true)"
+  _env_unquote "$raw"
+}
+
+_db_shared_by_other_site() {
+  local domain="$1" conn="$2" db_name="$3" user="${4:-}"
+  local other_env other_dir other_dom o_conn o_db o_user
+  local shared_db="" shared_user=""
+  shopt -s nullglob
+  for other_env in "${WWW_ROOT}"/*/.env; do
+    [[ -f "$other_env" ]] || continue
+    other_dir="$(dirname "$other_env")"
+    other_dom="$(basename "$other_dir")"
+    [[ "$other_dom" = "$domain" ]] && continue
+    o_db="$(_env_get_key "$other_env" "DB_DATABASE")"
+    [[ -n "$o_db" ]] || continue
+    o_conn="$(_env_get_key "$other_env" "DB_CONNECTION")"
+    o_conn="$(_normalize_db_connection "${o_conn:-mysql}")"
+    [[ "$o_conn" = "$conn" ]] || continue
+    o_user="$(_env_get_key "$other_env" "DB_USERNAME")"
+    if [[ "$o_db" = "$db_name" ]]; then
+      shared_db="$other_dom"
+      break
+    fi
+    if [[ -n "$user" && "$o_user" = "$user" ]]; then
+      shared_user="$other_dom"
+    fi
+  done
+  shopt -u nullglob
+  if [[ -n "$shared_db" ]]; then
+    printf 'db:%s' "$shared_db"
+    return 0
+  fi
+  if [[ -n "$shared_user" ]]; then
+    printf 'user:%s' "$shared_user"
+    return 0
+  fi
+  return 1
 }
 
 drop_site_database() {
   local domain="$1"
   local envf="${WWW_ROOT}/${domain}/.env"
-  local conn db_name user admin
+  local conn db_name user admin shared_info="" drop_user=1
   [[ -f "$envf" ]] || { info "无 .env，跳过删库"; return 0; }
-  conn="$(_env_unquote "$(grep -E '^DB_CONNECTION=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
-  db_name="$(_env_unquote "$(grep -E '^DB_DATABASE=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
-  user="$(_env_unquote "$(grep -E '^DB_USERNAME=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
+  conn="$(_env_get_key "$envf" "DB_CONNECTION")"
+  db_name="$(_env_get_key "$envf" "DB_DATABASE")"
+  user="$(_env_get_key "$envf" "DB_USERNAME")"
   [[ -n "$db_name" ]] || { info "站点未配置数据库，跳过删库"; return 0; }
   conn="$(_normalize_db_connection "${conn:-mysql}")"
   _validate_db_name "$db_name"
   [[ -n "$user" ]] && _validate_db_user "$user"
+  if shared_info="$(_db_shared_by_other_site "$domain" "$conn" "$db_name" "$user")"; then
+    case "$shared_info" in
+      db:*)
+        warn "数据库 ${db_name} 仍被站点 ${shared_info#db:} 共享使用，已跳过删库"
+        return 0
+        ;;
+      user:*)
+        warn "数据库用户 ${user} 仍被站点 ${shared_info#user:} 共享使用，仅删库保留该用户"
+        drop_user=0
+        ;;
+    esac
+  fi
   admin="$(_db_admin_password "$conn")"
   [[ -n "$admin" ]] || die "缺少数据库管理员密码，无法删除站点库"
   case "$conn" in
@@ -220,7 +329,7 @@ drop_site_database() {
       docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
         psql -U postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${db_name}\";" \
         || die "PostgreSQL 删库失败"
-      if [[ -n "$user" ]]; then
+      if [[ -n "$user" && "$drop_user" -eq 1 ]]; then
         docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
           psql -U postgres -v ON_ERROR_STOP=1 -c "DROP ROLE IF EXISTS \"${user}\";" \
           || die "PostgreSQL 删除站点用户失败"
@@ -230,20 +339,25 @@ drop_site_database() {
       container_ok "lnmp-mysql" || die "lnmp-mysql 未运行，无法删库"
       docker exec -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot \
         -e "DROP DATABASE IF EXISTS \`${db_name}\`;
-$( [[ -n "$user" ]] && printf "DROP USER IF EXISTS '%s'@'%%';" "$user" )
+$( [[ -n "$user" && "$drop_user" -eq 1 ]] && printf "DROP USER IF EXISTS '%s'@'%%';" "$user" )
 FLUSH PRIVILEGES;" \
         || die "MySQL 删库失败"
       ;;
   esac
-  ok "已删除站点数据库 ${db_name}${user:+ / 用户 ${user}}"
+  if [[ -n "$user" && "$drop_user" -eq 1 ]]; then
+    ok "已删除站点数据库 ${db_name} / 用户 ${user}"
+  else
+    ok "已删除站点数据库 ${db_name}"
+  fi
 }
 
 _site_db_identity() {
-  local domain="$1" envf="${WWW_ROOT}/${1}/.env"
+  local domain="$1"
+  local envf="${WWW_ROOT}/${domain}/.env"
   local conn db_name
   [[ -f "$envf" ]] || return 1
-  conn="$(_env_unquote "$(grep -E '^DB_CONNECTION=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
-  db_name="$(_env_unquote "$(grep -E '^DB_DATABASE=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
+  conn="$(_env_get_key "$envf" "DB_CONNECTION")"
+  db_name="$(_env_get_key "$envf" "DB_DATABASE")"
   [[ -n "$db_name" ]] || return 1
   conn="$(_normalize_db_connection "${conn:-mysql}")"
   _validate_db_name "$db_name"
@@ -251,83 +365,130 @@ _site_db_identity() {
 }
 
 dump_site_database() {
-  local domain="$1" dest="$2" ident conn db_name admin
+  local domain="$1" dest="$2" ident conn db_name admin envf site_user site_pwd db_port
   ident="$(_site_db_identity "$domain")" || return 0
   conn="${ident%% *}"
   db_name="${ident#* }"
-  admin="$(_db_admin_password "$conn")"
-  [[ -n "$admin" ]] || die "缺少数据库管理员密码，无法备份站点库"
+  envf="${WWW_ROOT}/${domain}/.env"
+  site_user="$(_env_get_key "$envf" "DB_USERNAME")"
+  site_pwd="$(_env_get_key "$envf" "DB_PASSWORD")"
+  db_port="$(_env_get_key "$envf" "DB_PORT")"
+  [[ -z "$site_user" ]] || _validate_db_user "$site_user"
+  [[ -z "$db_port" ]] || _validate_port "$db_port" || db_port=""
+  admin=""
+  if [[ "$(id -u)" -eq 0 ]]; then
+    admin="$(_db_admin_password "$conn")"
+  fi
+  if [[ -z "$admin" && ( -z "$site_user" || -z "$site_pwd" ) ]]; then
+    die "缺少数据库备份凭据（无管理员密码且站点 .env 未配置 DB_USERNAME/DB_PASSWORD）"
+  fi
   mkdir -p "$(dirname "$dest")"
-  local _old_umask
-  _old_umask="$(umask)"
-  umask 077
-  case "$conn" in
-    pgsql)
-      container_ok "lnmp-postgres" || die "lnmp-postgres 未运行，无法备份站点库"
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        pg_dump -U postgres --no-owner --no-acl "$db_name" > "$dest" \
-        || die "PostgreSQL 备份失败"
-      ;;
-    mysql)
-      container_ok "lnmp-mysql" || die "lnmp-mysql 未运行，无法备份站点库"
-      docker exec -e MYSQL_PWD="${admin}" lnmp-mysql \
-        mysqldump -uroot --single-transaction --routines --triggers --databases "$db_name" > "$dest" \
-        || die "MySQL 备份失败"
-      ;;
-  esac
-  chmod 600 "$dest" 2>/dev/null || true
-  umask "$_old_umask"
+  (
+    umask 077
+    case "$conn" in
+      pgsql)
+        container_ok "lnmp-postgres" || die "lnmp-postgres 未运行，无法备份站点库"
+        if [[ -n "$admin" ]]; then
+          docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+            pg_dump -U postgres --no-owner --no-acl "$db_name" > "$dest" \
+            || die "PostgreSQL 备份失败"
+        else
+          docker exec -e PGPASSWORD="${site_pwd}" lnmp-postgres \
+            pg_dump -h 127.0.0.1 -p "${db_port:-5432}" -U "$site_user" --no-owner --no-acl "$db_name" > "$dest" \
+            || die "PostgreSQL 站点账号备份失败"
+        fi
+        ;;
+      mysql)
+        container_ok "lnmp-mysql" || die "lnmp-mysql 未运行，无法备份站点库"
+        if [[ -n "$admin" ]]; then
+          docker exec -e MYSQL_PWD="${admin}" lnmp-mysql \
+            mysqldump -uroot --single-transaction --no-tablespaces --routines --triggers "$db_name" > "$dest" \
+            || die "MySQL 备份失败"
+        else
+          docker exec -e MYSQL_PWD="${site_pwd}" lnmp-mysql \
+            mysqldump -h 127.0.0.1 -P "${db_port:-3306}" -u "${site_user}" --single-transaction --no-tablespaces --routines --triggers "$db_name" > "$dest" \
+            || die "MySQL 站点账号备份失败"
+        fi
+        ;;
+    esac
+    chmod 600 "$dest" 2>/dev/null || true
+  )
 }
 
 restore_site_database() {
-  local domain="$1" src="$2" ident conn db_name admin
+  local domain="$1" src="$2" ident conn db_name admin envf user site_pwd db_port
   [[ -f "$src" ]] || return 0
   ident="$(_site_db_identity "$domain")" || return 1
   conn="${ident%% *}"
   db_name="${ident#* }"
-  admin="$(_db_admin_password "$conn")"
-  [[ -n "$admin" ]] || return 1
+  envf="${WWW_ROOT}/${domain}/.env"
+  user="$(_env_get_key "$envf" "DB_USERNAME")"
+  site_pwd="$(_env_get_key "$envf" "DB_PASSWORD")"
+  db_port="$(_env_get_key "$envf" "DB_PORT")"
+  [[ -n "$user" ]] || return 1
+  _validate_db_user "$user"
+  [[ -z "$db_port" ]] || _validate_port "$db_port" || db_port=""
+  admin=""
+  if [[ "$(id -u)" -eq 0 ]]; then
+    admin="$(_db_admin_password "$conn")"
+  fi
   case "$conn" in
     pgsql)
       container_ok "lnmp-postgres" || return 1
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${db_name}' AND pid <> pg_backend_pid();" \
-        >/dev/null || true
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${db_name}\";" || return 1
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${db_name}\" ENCODING 'UTF8'" || return 1
-      docker exec -i -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -d "$db_name" < "$src" || return 1
-      local user envf
-      envf="${WWW_ROOT}/${domain}/.env"
-      user="$(_env_unquote "$(grep -E '^DB_USERNAME=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
-      [[ -n "$user" ]] || return 1
-      _validate_db_user "$user"
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -c "GRANT ALL PRIVILEGES ON DATABASE \"${db_name}\" TO \"${user}\";" \
-        || return 1
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -d "$db_name" -c "ALTER SCHEMA public OWNER TO \"${user}\"; GRANT ALL ON SCHEMA public TO \"${user}\"; GRANT ALL ON ALL TABLES IN SCHEMA public TO \"${user}\"; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"${user}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO \"${user}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO \"${user}\";" \
-        || return 1
-      docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
-        psql -U postgres -v ON_ERROR_STOP=1 -d "$db_name" -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','p','S','v','m','f') LOOP CASE r.relkind WHEN 'S' THEN EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', r.relname, '${user}'); WHEN 'v' THEN EXECUTE format('ALTER VIEW public.%I OWNER TO %I', r.relname, '${user}'); WHEN 'm' THEN EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', r.relname, '${user}'); ELSE EXECUTE format('ALTER TABLE public.%I OWNER TO %I', r.relname, '${user}'); END CASE; END LOOP; END \$\$;" \
-        || return 1
+      if [[ -n "$admin" ]]; then
+        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${db_name}' AND pid <> pg_backend_pid();" \
+          >/dev/null || true
+        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"${db_name}\";" || return 1
+        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"${db_name}\" ENCODING 'UTF8'" || return 1
+        docker exec -i -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -d "$db_name" < "$src" || return 1
+        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -c "GRANT ALL PRIVILEGES ON DATABASE \"${db_name}\" TO \"${user}\";" \
+          || return 1
+        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -d "$db_name" -c "ALTER SCHEMA public OWNER TO \"${user}\"; GRANT ALL ON SCHEMA public TO \"${user}\"; GRANT ALL ON ALL TABLES IN SCHEMA public TO \"${user}\"; GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"${user}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO \"${user}\"; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO \"${user}\";" \
+          || return 1
+        docker exec -e PGPASSWORD="${admin}" lnmp-postgres \
+          psql -U postgres -v ON_ERROR_STOP=1 -d "$db_name" -c "DO \$\$ DECLARE r record; BEGIN FOR r IN SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r','p','S','v','m','f') LOOP CASE r.relkind WHEN 'S' THEN EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', r.relname, '${user}'); WHEN 'v' THEN EXECUTE format('ALTER VIEW public.%I OWNER TO %I', r.relname, '${user}'); WHEN 'm' THEN EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', r.relname, '${user}'); ELSE EXECUTE format('ALTER TABLE public.%I OWNER TO %I', r.relname, '${user}'); END CASE; END LOOP; END \$\$;" \
+          || return 1
+      else
+        [[ -n "$site_pwd" ]] || return 1
+        docker exec -e PGPASSWORD="${site_pwd}" lnmp-postgres \
+          psql -h 127.0.0.1 -p "${db_port:-5432}" -U "${user}" -v ON_ERROR_STOP=1 -d "$db_name" \
+          -c "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public AUTHORIZATION \"${user}\"; GRANT ALL ON SCHEMA public TO \"${user}\";" \
+          || return 1
+        docker exec -i -e PGPASSWORD="${site_pwd}" lnmp-postgres \
+          psql -h 127.0.0.1 -p "${db_port:-5432}" -U "${user}" -v ON_ERROR_STOP=1 -d "$db_name" < "$src" \
+          || return 1
+      fi
       ;;
     mysql)
       container_ok "lnmp-mysql" || return 1
-      docker exec -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot \
-        -e "DROP DATABASE IF EXISTS \`${db_name}\`; CREATE DATABASE \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" \
-        || return 1
-      docker exec -i -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot < "$src" || return 1
-      local user envf
-      envf="${WWW_ROOT}/${domain}/.env"
-      user="$(_env_unquote "$(grep -E '^DB_USERNAME=' "$envf" 2>/dev/null | tail -1 | cut -d= -f2- || true)")"
-      [[ -n "$user" ]] || return 1
-      _validate_db_user "$user"
-      docker exec -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot \
-        -e "GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${user}'@'%'; FLUSH PRIVILEGES;" \
-        || return 1
+      if [[ -n "$admin" ]]; then
+        docker exec -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot \
+          -e "DROP DATABASE IF EXISTS \`${db_name}\`; CREATE DATABASE \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;" \
+          || return 1
+        docker exec -i -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot "$db_name" < "$src" || return 1
+        docker exec -e MYSQL_PWD="${admin}" lnmp-mysql mysql -uroot \
+          -e "GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${user}'@'%'; FLUSH PRIVILEGES;" \
+          || return 1
+      else
+        [[ -n "$site_pwd" ]] || return 1
+        local drop_sql=""
+        drop_sql="$(docker exec -e MYSQL_PWD="${site_pwd}" lnmp-mysql mysql -N -B \
+          -h 127.0.0.1 -P "${db_port:-3306}" -u "${user}" "$db_name" \
+          -e "SELECT CONCAT('DROP ', IF(TABLE_TYPE='VIEW','VIEW','TABLE'), ' IF EXISTS \`', REPLACE(TABLE_NAME,'\`','\`\`'), '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA='${db_name}';" 2>/dev/null || true)"
+        if [[ -n "$drop_sql" ]]; then
+          printf 'SET FOREIGN_KEY_CHECKS=0;\n%s\nSET FOREIGN_KEY_CHECKS=1;\n' "$drop_sql" \
+            | docker exec -i -e MYSQL_PWD="${site_pwd}" lnmp-mysql mysql \
+              -h 127.0.0.1 -P "${db_port:-3306}" -u "${user}" "$db_name" || return 1
+        fi
+        docker exec -i -e MYSQL_PWD="${site_pwd}" lnmp-mysql mysql \
+          -h 127.0.0.1 -P "${db_port:-3306}" -u "${user}" "$db_name" < "$src" || return 1
+      fi
       ;;
   esac
 }

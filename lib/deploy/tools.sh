@@ -23,31 +23,163 @@ _install_lnmp_docker_helper() {
   [[ -x /usr/local/libexec/lnmp-docker ]] || die "缺少 /usr/local/libexec/lnmp-docker"
 }
 
+# 在独立子 shell 中强制开启 set -e 执行事务函数，避免外层 if ! / || true 导致整个调用树 set -e 失效
+_ERREXIT_TX_RC=0
+_run_errexit_tx() {
+  _ERREXIT_TX_RC=0
+  set +e
+  (
+    set -euo pipefail
+    # 子 shell 退出时不可误释放或误删除父进程持有的锁与快照文件
+    # shellcheck disable=SC2034
+    _WEBHOOK_PARENT_LOCK_DOMAIN="${_WEBHOOK_LOCK_DOMAIN:-${_WEBHOOK_PARENT_LOCK_DOMAIN:-}}"
+    # shellcheck disable=SC2034
+    _WEBHOOK_INHERITED_FDS="${_WEBHOOK_INHERITED_FDS:-} ${_WEBHOOK_LOCK_FD:-} ${_WEBHOOK_DELIVERY_FD:-}"
+    # shellcheck disable=SC2034
+    _WEBHOOK_LOCK_FD=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_MKDIR_LOCK=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_LOCK_DOMAIN=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_DELIVERY_FD=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_DELIVERY_MKDIR_LOCK=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_BODY_CLEAN=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_HEADERS_CLEAN=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_SNAP_BODY=""
+    # shellcheck disable=SC2034
+    _WEBHOOK_SNAP_HEADERS=""
+    # shellcheck disable=SC2034
+    _LIB_TMPDIR=""
+    # shellcheck disable=SC2034
+    _LIB_TMP_FOR_CLEANUP=""
+    # shellcheck disable=SC2034
+    _CMD_UPDATE_RESTORE=0
+    trap '_lib_cleanup_run' EXIT
+    "$@"
+  )
+  _ERREXIT_TX_RC=$?
+  set -e
+}
+
+_ensure_shared_conf_dir() {
+  local d="$1"
+  mkdir -p "$d"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    if id "${DEVOPS_USER:-devops}" &>/dev/null; then
+      chown "root:${DEVOPS_USER:-devops}" "$d" 2>/dev/null || true
+      chmod 2775 "$d" 2>/dev/null || true
+    else
+      chmod 755 "$d" 2>/dev/null || true
+    fi
+  fi
+}
+
+_apply_shared_conf_file_perms() {
+  local f="$1" mode="${2:-664}"
+  [[ -f "$f" ]] || return 0
+  if [[ "$(id -u)" -eq 0 ]] && id "${DEVOPS_USER:-devops}" &>/dev/null; then
+    chown "root:${DEVOPS_USER:-devops}" "$f" 2>/dev/null || true
+  fi
+  chmod "$mode" "$f" 2>/dev/null || true
+}
+
+_write_site_meta_atomic() {
+  local dest="$1" content="$2" mode="${3:-664}" dir tmp
+  dir="$(dirname "$dest")"
+  _ensure_shared_conf_dir "$dir"
+  tmp="$(mktemp "${dir}/.$(basename "$dest").tmp.XXXXXX")"
+  printf '%s\n' "$content" > "$tmp"
+  _apply_shared_conf_file_perms "$tmp" "$mode"
+  mv "$tmp" "$dest"
+  _apply_shared_conf_file_perms "$dest" "$mode"
+}
+
 # printf -v 写入命名变量，避免 stdout 被 tee 记入日志（兼容 bash 3.2）
 prompt_secret_into() {
   local msg="$1" _var="$2" val=""
   [[ "$_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || die "内部错误: 无效变量名"
-  read -rsp "  ${msg}: " val </dev/tty; echo >/dev/tty
+  if [[ "${YES:-0}" -eq 1 ]]; then
+    die "${msg} 不能为空（--yes 非交互模式请通过命令行参数指定）"
+  fi
+  if interactive_tty_ok; then
+    printf '  %s: ' "${msg}" >/dev/tty
+    read -rs val </dev/tty || die "读取输入失败: ${msg}"
+    printf '\n' >/dev/tty
+  else
+    printf '  %s: ' "${msg}" >&2
+    read -rs val || die "非交互环境且标准输入已关闭，无法读取: ${msg}"
+    printf '\n' >&2
+  fi
   printf -v "$_var" '%s' "$val"
 }
 
 env_set() {
   local key="$1" val="$2" envfile="$3"
-  # key 必须符合 .env 规范，避免 sed 分隔符/元字符注入（CUSTOM_ENV 来源不可信）
+  # key 必须符合 .env 规范，避免元字符注入（CUSTOM_ENV 来源不可信）
   [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "env_set: 非法 key: ${key}"
   # val 含换行 dotenv 解析不一致；显式拒绝
-  [[ "$val" == *$'\n'* ]] && die "env_set: ${key} 值含换行符，不支持"
-  local quoted escaped_val
-  quoted="\"$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
-  escaped_val=$(printf '%s' "$quoted" | sed 's/[\\&|]/\\&/g' || true)
-  # 支持 KEY=value、KEY = value、# KEY=value；漏改会导致旧行仍被 dotenv 读入（如 DB_DATABASE = mysql）
-  if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$envfile" 2>/dev/null; then
-    sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${escaped_val}|" "$envfile"
-  elif grep -qE "^[[:space:]]*#+[[:space:]]*${key}[[:space:]]*=" "$envfile" 2>/dev/null; then
-    sed -i -E "s|^[[:space:]]*#+[[:space:]]*${key}[[:space:]]*=.*|${key}=${escaped_val}|" "$envfile"
+  [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] && die "env_set: ${key} 值含换行符，不支持"
+  local quoted esc tmp
+  # phpdotenv 对双引号内的 $VAR 做变量插值：含 $ 且无单引号时用单引号字面量包裹；否则在双引号内转义 \ " $
+  if [[ "$val" == *'$'* && "$val" != *"'"* ]]; then
+    quoted="'${val}'"
   else
-    printf '%s=%s\n' "$key" "$quoted" >> "$envfile"
+    esc="$val"
+    esc="${esc//\\/\\\\}"
+    esc="${esc//\"/\\\"}"
+    esc="${esc//\$/\\\$}"
+    quoted="\"${esc}\""
   fi
+  tmp="$(mktemp)"
+  if [[ -f "$envfile" ]]; then
+    ENV_SET_K="$key" ENV_SET_Q="$quoted" awk '
+      BEGIN {
+        k = ENVIRON["ENV_SET_K"]
+        q = ENVIRON["ENV_SET_Q"]
+        done_active = 0
+        done_comment = 0
+      }
+      {
+        line = $0
+        if (!done_active && line ~ "^[[:space:]]*" k "[[:space:]]*=") {
+          print k "=" q
+          done_active = 1
+          next
+        }
+        lines[NR] = line
+      }
+      END {
+        if (done_active) {
+          for (i = 1; i <= NR; i++) {
+            if (i in lines) print lines[i]
+          }
+        } else {
+          for (i = 1; i <= NR; i++) {
+            if (!(i in lines)) continue
+            if (!done_comment && lines[i] ~ "^[[:space:]]*#+[[:space:]]*" k "[[:space:]]*=") {
+              print k "=" q
+              done_comment = 1
+            } else {
+              print lines[i]
+            }
+          }
+          if (!done_comment) {
+            print k "=" q
+          }
+        }
+      }
+    ' "$envfile" > "$tmp"
+  else
+    printf '%s=%s\n' "$key" "$quoted" > "$tmp"
+  fi
+  # 保持目标文件原有 inode、属主、权限与 POSIX ACL
+  cat "$tmp" > "$envfile"
+  rm -f "$tmp"
 }
 
 container_ok() {
@@ -152,9 +284,16 @@ _php_runtime_ver_in_container() {
   printf '%s' "$v"
 }
 
-# 按 Laravel 版本决定健康探测路径（11+ 默认有 /up，否则用 /）
+# 按站点类型与 Laravel 版本决定健康探测路径（11+ 默认有 /up，独立 webhook 反代探测 /hooks，否则用 /）
 _status_probe_path_for_site() {
   local d="$1" t="$2" lv
+  if [[ "$t" = "webhook" ]]; then
+    if declare -F _webhook_load_listener_env >/dev/null 2>&1; then
+      _webhook_load_listener_env 2>/dev/null || true
+    fi
+    printf '%s' "${WEBHOOK_PATH:-/hooks}"
+    return
+  fi
   [[ "$t" != "laravel" ]] && { printf '/'; return; }
   lv="$(_laravel_min_for_site "$d")"
   if [[ -n "$lv" ]] && _lv_ge "$lv" "11"; then printf '/up'; else printf '/'; fi
@@ -271,6 +410,7 @@ ensure_composer_in_lnmp_php() {
   else
     info "在 ${cname} 内安装 Composer ${want_major}.x（PHP ${php_ver}）..."
   fi
+  [[ "$(id -u)" -eq 0 ]] || die "${cname} 内缺少匹配的 Composer ${want_major}.x，非 root（webhook）环境无法动态安装，请先以 root 执行 deploy-site.sh update"
   docker exec -u root -e "_COMPOSER_MAJOR=${want_major}" "$cname" sh -c '
     set -e
     inst=/tmp/composer-setup.php
@@ -282,7 +422,7 @@ ensure_composer_in_lnmp_php() {
       echo "容器内没有 curl 或 wget，无法下载 Composer 安装器" >&2
       exit 1
     fi
-    expected="$(php -r "echo hash_file('sha384', '$inst');")"
+    expected="$(php -r '\''echo hash_file("sha384", $argv[1]);'\'' -- "$inst")"
     actual="$(curl -fsSL https://getcomposer.org/installer.sig 2>/dev/null || wget -qO- https://getcomposer.org/installer.sig)"
     [ -n "$actual" ] && [ "$expected" = "$actual" ] || { echo "Composer 安装器签名校验失败" >&2; exit 1; }
     php "$inst" --install-dir=/usr/local/bin --filename=composer --"${_COMPOSER_MAJOR}"
@@ -323,6 +463,7 @@ ensure_lnmp_php_laravel_extensions() {
   fi
   local _ipe="bcmath pcntl gd zip redis"
   [[ $need_pgsql -eq 1 ]] && _ipe+=" pdo_pgsql" || _ipe+=" pdo_mysql"
+  [[ "$(id -u)" -eq 0 ]] || die "${cname} 缺少 Laravel 所需 PHP 扩展，非 root（webhook）环境无法动态安装，请先以 root 执行 deploy-site.sh update 或 init.sh update lnmp php"
   info "安装 Laravel 所需 PHP 扩展（${cname}）..."
   _php_container_os_mirror "$cname"
   _php_apt_clear "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
@@ -356,9 +497,18 @@ ensure_lnmp_php_laravel_extensions() {
 }
 
 ensure_composer_cache_writable() {
-  local cname="${1:-lnmp-php}"
-  docker exec -u root "$cname" sh -c 'mkdir -p /tmp/composer-cache && chmod -R 1777 /tmp/composer-cache' \
-    || die "${cname} 无法写入 Composer 缓存目录 /tmp/composer-cache"
+  local cname="${1:-lnmp-php}" uid gid
+  uid="$(id -u "${DEVOPS_USER}")"
+  gid="$(id -g "${DEVOPS_USER}")"
+  if docker exec -u "${uid}:${gid}" "$cname" sh -c 'mkdir -p /tmp/composer-cache && test -w /tmp/composer-cache' >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$(id -u)" -eq 0 ]]; then
+    docker exec -u root "$cname" sh -c 'mkdir -p /tmp/composer-cache && chmod -R 1777 /tmp/composer-cache' \
+      || die "${cname} 无法写入 Composer 缓存目录 /tmp/composer-cache"
+    return 0
+  fi
+  die "${cname} 的 /tmp/composer-cache 不可写，请以 root 执行 deploy-site.sh update 或 init.sh update lnmp php 修复"
 }
 
 wait_container_running() {
@@ -390,17 +540,28 @@ compose_cmd() {
 fix_nginx_conf_d_file() {
   local f="$1"
   [[ -f "$f" ]] || return 0
-  chmod 644 "$f" 2>/dev/null || true
-  chown "${NGINX_C_UID}:${NGINX_C_GID}" "$f" 2>/dev/null || true
+  _apply_shared_conf_file_perms "$f" 664
 }
 
 normalize_nginx_conf_d() {
-  mkdir -p "${NGINX_CONF}" "${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
-  chmod 755 "${DATA_DIR}/nginx" "${NGINX_CONF}" 2>/dev/null || true
-  local f
+  local caddy_dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
+  mkdir -p "${DATA_DIR}/nginx" "${DATA_DIR}/caddy"
+  chmod 755 "${DATA_DIR}/nginx" "${DATA_DIR}/caddy" 2>/dev/null || true
+  _ensure_shared_conf_dir "${NGINX_CONF}"
+  _ensure_shared_conf_dir "$caddy_dir"
+  local f bn
   shopt -s nullglob
-  for f in "${NGINX_CONF}"/*.conf "${CADDY_SITES:-${DATA_DIR}/caddy/sites}"/*.caddy; do
-    fix_nginx_conf_d_file "$f"
+  for f in "${NGINX_CONF}"/* "$caddy_dir"/*.caddy "$caddy_dir"/*.security; do
+    [[ -f "$f" ]] || continue
+    bn="$(basename "$f")"
+    case "$bn" in
+      *.spring-env|*.webhook)
+        _apply_shared_conf_file_perms "$f" 640
+        ;;
+      *)
+        fix_nginx_conf_d_file "$f"
+        ;;
+    esac
   done
   shopt -u nullglob
 }
@@ -563,7 +724,8 @@ fix_site_readable_for_nginx() {
     find "$docroot" \( -name .git -prune \) -o -type d -exec chmod a+rx {} + 2>/dev/null || true
     find "$docroot" \( -name .git -prune \) -o -type f -exec chmod a+r {} + 2>/dev/null || true
   else
-    chmod -R a+rX "$docroot" 2>/dev/null || true
+    find "$docroot" -type d -exec chmod a+rx {} + 2>/dev/null || true
+    find "$docroot" -type f -exec chmod a+r {} + 2>/dev/null || true
   fi
   ok "fix_site_readable_for_nginx 已执行（前端: ${domain}，文档根: ${docroot}）"
 }

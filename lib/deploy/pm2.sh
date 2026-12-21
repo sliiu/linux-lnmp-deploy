@@ -9,9 +9,7 @@ site_proxy_pass_file() { printf '%s/%s.proxy-pass' "$NGINX_CONF" "$1"; }
 
 write_site_proxy_pass() {
   local domain="$1" url="$2"
-  mkdir -p "${NGINX_CONF}"
-  printf '%s\n' "$url" > "$(site_proxy_pass_file "$domain")"
-  chmod 644 "$(site_proxy_pass_file "$domain")" 2>/dev/null || true
+  _write_site_meta_atomic "$(site_proxy_pass_file "$domain")" "$url" 664
 }
 
 proxy_pass_for_site() {
@@ -37,9 +35,15 @@ apply_site_proxy_pass_cli() {
 
 write_site_type_file() {
   local domain="$1" stype="$2"
-  mkdir -p "${NGINX_CONF}"
-  printf '%s\n' "$stype" > "$(site_type_file "$domain")"
-  chmod 644 "$(site_type_file "$domain")" 2>/dev/null || true
+  _write_site_meta_atomic "$(site_type_file "$domain")" "$stype" 664
+}
+
+_is_standalone_webhook_caddy() {
+  local domain="$1" cf
+  [[ ! -f "$(site_type_file "$domain")" ]] || return 1
+  cf="$(site_caddy_file "$domain" 2>/dev/null || true)"
+  [[ -n "$cf" && -f "$cf" ]] || return 1
+  grep -q '^# lnmp-standalone-webhook-proxy$' "$cf" 2>/dev/null
 }
 
 _site_type_for_domain() {
@@ -50,6 +54,10 @@ _site_type_for_domain() {
     case "$t" in
       laravel|frontend|pm2|proxy|spring) printf '%s' "$t"; return 0 ;;
     esac
+  fi
+  if _is_standalone_webhook_caddy "$domain"; then
+    printf 'webhook'
+    return 0
   fi
   [[ -f "${WWW_ROOT}/${domain}/artisan" ]] && { printf 'laravel'; return 0; }
   printf 'frontend'
@@ -90,17 +98,28 @@ _pm2_legacy_fallback_app_name() {
   printf 'lnmp-%s' "${1//./-}"
 }
 
+# 派生 PM2 等常驻守护进程前关闭当前 shell 打开的 webhook 锁 FD，防止子进程长期占锁死锁
+_pm2_devops_bash_c() {
+  (
+    local _fd
+    for _fd in ${_WEBHOOK_LOCK_FD:-} ${_WEBHOOK_DELIVERY_FD:-} ${_WEBHOOK_INHERITED_FDS:-}; do
+      [[ "$_fd" =~ ^[0-9]+$ ]] && eval "exec ${_fd}>&-" 2>/dev/null || true
+    done
+    devops_bash_c "$1"
+  )
+}
+
 _pm2_drop_legacy_fallback() {
   local domain="$1" app="$2" legacy cwd site_dir
   legacy="$(_pm2_legacy_fallback_app_name "$domain")"
   [[ "$legacy" != "$app" ]] || return 0
   site_dir="${WWW_ROOT}/${domain}"
-  devops_bash_c "pm2 describe '${legacy}' &>/dev/null" || return 0
+  _pm2_devops_bash_c "pm2 describe '${legacy}' &>/dev/null" || return 0
   cwd="$(_pm2_process_cwd "$legacy" 2>/dev/null || true)"
   cwd="${cwd%/}"
   if [[ "$cwd" = "$site_dir" ]]; then
     info "删除旧 PM2 回退进程名 ${legacy}"
-    devops_bash_c "pm2 delete '${legacy}'" 2>/dev/null || true
+    _pm2_devops_bash_c "pm2 delete '${legacy}'" 2>/dev/null || true
   fi
 }
 
@@ -115,7 +134,7 @@ pm2_app_name() {
 }
 
 _pm2_jlist() {
-  devops_bash_c "pm2 jlist 2>/dev/null" || echo "[]"
+  _pm2_devops_bash_c "pm2 jlist 2>/dev/null" || echo "[]"
 }
 
 _pm2_process_cwd() {
@@ -224,11 +243,14 @@ _pm2_port_claimed_by_site() {
 allocate_pm2_port() {
   local domain="$1" start port cur
   start="${2:-3000}"
+  _validate_port "$start" || start=3000
   port="$start"
   cur="$(pm2_port_for_site "$domain" 2>/dev/null || true)"
-  if [[ -n "$cur" && "$cur" =~ ^[0-9]+$ ]]; then
-    printf '%s' "$cur"
-    return 0
+  if [[ -n "$cur" ]] && _validate_port "$cur"; then
+    if ! _pm2_port_claimed_by_site "$cur" "$domain"; then
+      printf '%s' "$cur"
+      return 0
+    fi
   fi
   while [[ "$port" -le 65535 ]]; do
     _pm2_port_claimed_by_site "$port" "$domain" && { port=$((port + 1)); continue; }
@@ -291,40 +313,43 @@ pm2_start_cmd_for_site() {
 }
 
 apply_site_pm2_port_cli() {
-  local domain="$1"
+  local domain="$1" cur=""
   [[ "${SITE_PM2_PORT_CLI:-0}" -ne 1 ]] && return 0
-  mkdir -p "${NGINX_CONF}"
   local v="${SITE_PM2_PORT// /}"
-  if [[ -z "$v" || "$v" = "-" ]]; then
+  if [[ -z "$v" || "$v" = "-" || "$v" = "auto" ]]; then
     rm -f "$(site_pm2_port_file "$domain")" 2>/dev/null || true
     info "站点 ${domain} PM2 端口：清除 → 自动分配"
     return 0
   fi
-  [[ "$v" =~ ^[0-9]+$ ]] || die "无效 --pm2-port: $v"
-  printf '%s\n' "$v" > "$(site_pm2_port_file "$domain")"
-  chmod 644 "$(site_pm2_port_file "$domain")" 2>/dev/null || true
+  _validate_port "$v" || die "无效 --pm2-port: $v（须为 1-65535）"
+  if _pm2_port_claimed_by_site "$v" "$domain"; then
+    die "PM2 端口 ${v} 已被其他站点占用"
+  fi
+  cur="$(pm2_port_for_site "$domain" 2>/dev/null || true)"
+  if [[ "$v" != "$cur" ]] && _pm2_port_in_use_on_host "$v"; then
+    die "PM2 端口 ${v} 已被宿主机其他进程监听占用"
+  fi
+  _write_site_meta_atomic "$(site_pm2_port_file "$domain")" "$v" 664
   info "站点 ${domain} PM2 端口：${v}"
 }
 
 apply_site_pm2_cmd_cli() {
   local domain="$1"
   [[ "${SITE_PM2_CMD_CLI:-0}" -ne 1 ]] && return 0
-  mkdir -p "${NGINX_CONF}"
-  if [[ -z "${SITE_PM2_CMD}" ]]; then
+  if [[ -z "${SITE_PM2_CMD}" || "${SITE_PM2_CMD}" = "-" ]]; then
     rm -f "$(site_pm2_cmd_file "$domain")" 2>/dev/null || true
     info "站点 ${domain} PM2 启动命令：清除 → 自动检测"
     return 0
   fi
   _pm2_cmd_ok "$SITE_PM2_CMD" || die "无效 --pm2-cmd"
-  printf '%s\n' "$SITE_PM2_CMD" > "$(site_pm2_cmd_file "$domain")"
-  chmod 644 "$(site_pm2_cmd_file "$domain")" 2>/dev/null || true
+  _write_site_meta_atomic "$(site_pm2_cmd_file "$domain")" "$SITE_PM2_CMD" 664
   info "站点 ${domain} PM2 启动命令：${SITE_PM2_CMD}"
 }
 
 _pm2_run_as_devops() {
   local site_dir="$1" cmd="$2" tmp_out rc=0
   tmp_out="$(mktemp)"
-  devops_bash_c "cd '${site_dir}' && { ${cmd}; }" >"$tmp_out" 2>&1 || rc=$?
+  _pm2_devops_bash_c "cd '${site_dir}' && { ${cmd}; }" >"$tmp_out" 2>&1 || rc=$?
   cat "$tmp_out"
   if [[ "$rc" -ne 0 ]]; then
     rm -f "$tmp_out"
@@ -383,27 +408,27 @@ _pm2_env_prefix() {
 
 _pm2_get_app_status() {
   local app_name="$1"
-  local jlist_output status_val
-  jlist_output="$(devops_bash_c "pm2 jlist 2>/dev/null" || echo "[]")"
+  local jlist_output status_val=""
+  jlist_output="$(_pm2_jlist)"
   [[ -z "$jlist_output" || "$jlist_output" = "[]" ]] && { echo ""; return 0; }
-  
+
   if command -v jq &>/dev/null; then
-    status_val="$(echo "$jlist_output" | jq -r ".[] | select(.name==\"${app_name}\") | .pm2_env.status" 2>/dev/null || true)"
+    status_val="$(printf '%s' "$jlist_output" | jq -r --arg n "$app_name" '.[] | select(.name==$n) | .pm2_env.status // empty' 2>/dev/null | head -n1 || true)"
   elif command -v python3 &>/dev/null; then
-    status_val="$(python3 -c "
-import json, sys
+    status_val="$(PM2_JLIST="$jlist_output" PM2_APP="$app_name" python3 -c '
+import json, os, sys
 try:
-    apps = json.loads('''${jlist_output}''')
+    apps = json.loads(os.environ.get("PM2_JLIST") or "[]")
+    name = os.environ.get("PM2_APP") or ""
     for app in apps:
-        if app.get('name') == '${app_name}':
-            print(app.get('pm2_env', {}).get('status', ''))
+        if app.get("name") == name:
+            print((app.get("pm2_env") or {}).get("status") or "")
             sys.exit(0)
-except: pass
-" 2>/dev/null || true)"
-  else
-    status_val=""
+except Exception:
+    pass
+' 2>/dev/null || true)"
   fi
-  
+
   [[ -n "$status_val" ]] && echo "$status_val" || echo ""
 }
 
@@ -418,6 +443,46 @@ check_pm2_app_running() {
   else
     return 1
   fi
+}
+
+_pm2_wait_app_online() {
+  local app_name="$1" max="${2:-15}" i rc=0
+  for ((i = 0; i < max; i++)); do
+    rc=0
+    check_pm2_app_running "$app_name" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      if [[ "$i" -ge 1 ]]; then
+        return 0
+      fi
+    elif [[ "$rc" -eq 1 && "$i" -ge 2 ]]; then
+      _pm2_devops_bash_c "pm2 logs --nostream --lines 30 '${app_name}' 2>&1" || true
+      die "PM2 进程 ${app_name} 启动后异常退出（非 online 状态）"
+    fi
+    sleep 1
+  done
+  if check_pm2_app_running "$app_name"; then
+    return 0
+  fi
+  _pm2_devops_bash_c "pm2 logs --nostream --lines 30 '${app_name}' 2>&1" || true
+  die "PM2 进程 ${app_name} 在 ${max}s 内未进入 online 状态"
+}
+
+_pm2_apply_custom_env() {
+  local domain="$1"
+  local site_dir="${WWW_ROOT}/${domain}" envfile="${WWW_ROOT}/${domain}/.env" kv k v
+  [[ ${#CUSTOM_ENV[@]} -gt 0 ]] || return 0
+  mkdir -p "$site_dir"
+  if [[ ! -f "$envfile" ]]; then
+    ( umask 077; : > "$envfile" )
+  fi
+  for kv in "${CUSTOM_ENV[@]+"${CUSTOM_ENV[@]}"}"; do
+    [[ -n "$kv" ]] || continue
+    k="${kv%%=*}"
+    v="${kv#*=}"
+    env_set "$k" "$v" "$envfile"
+  done
+  chown "${DEVOPS_USER}:${DEVOPS_USER}" "$envfile" 2>/dev/null || true
+  chmod 640 "$envfile" 2>/dev/null || true
 }
 
 _pm2_detect_pkg_manager() {
@@ -466,10 +531,10 @@ setup_pm2() {
   ensure_pm2_runtime
   apply_site_pm2_port_cli "$domain"
   apply_site_pm2_cmd_cli "$domain"
+  _pm2_apply_custom_env "$domain"
 
   port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-3000}")"
-  printf '%s\n' "$port" > "$(site_pm2_port_file "$domain")"
-  chmod 644 "$(site_pm2_port_file "$domain")" 2>/dev/null || true
+  _write_site_meta_atomic "$(site_pm2_port_file "$domain")" "$port" 664
 
   cmd="$(pm2_start_cmd_for_site "$domain")" || die "无法推断 PM2 启动命令；请提供 ecosystem.config.js 或 package.json scripts.start，或使用 --pm2-cmd"
   app="$(pm2_app_name "$domain")"
@@ -481,24 +546,28 @@ setup_pm2() {
   _pm2_drop_legacy_fallback "$domain" "$app"
 
   info "PM2 启动（端口 ${port}）..."
-  if devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
-    devops_bash_c "cd '${site_dir}' && ${env_prefix} pm2 reload '${app}' --update-env" \
-      || devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}"
-    devops_bash_c "pm2 save" || die "PM2 save 失败"
+  if _pm2_devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
+    _pm2_devops_bash_c "cd '${site_dir}' && ${env_prefix} pm2 reload '${app}' --update-env" \
+      || _pm2_devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}" \
+      || die "PM2 启动/重载失败: ${app}"
+    _pm2_wait_app_online "$app" 15
+    _pm2_devops_bash_c "pm2 save" || die "PM2 save 失败"
     ok "PM2 已 reload: ${app}"
   else
-    devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}" \
-      || die "PM2 启动失败"
-    devops_bash_c "pm2 save" || die "PM2 save 失败"
+    _pm2_devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}" \
+      || die "PM2 启动失败: ${app}"
+    _pm2_wait_app_online "$app" 15
+    _pm2_devops_bash_c "pm2 save" || die "PM2 save 失败"
     ok "PM2 已启动: ${app}（监听 $(_pm2_bind_host):${port}）"
   fi
 }
 
 reload_pm2_site() {
   local domain="$1"
-  local site_dir="${WWW_ROOT}/${domain}" port app env_prefix
+  local site_dir="${WWW_ROOT}/${domain}" port app cmd env_prefix
   [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || return 0
   ensure_pm2_runtime
+  _pm2_apply_custom_env "$domain"
   port="$(pm2_port_for_site "$domain" || true)"
   [[ -n "$port" ]] || die "缺少 ${NGINX_CONF}/${domain}.pm2-port"
   app="$(pm2_app_name "$domain")"
@@ -509,11 +578,14 @@ reload_pm2_site() {
   _pm2_run_build "$domain"
   _pm2_drop_legacy_fallback "$domain" "$app"
 
-  if devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
+  if _pm2_devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
     info "PM2 reload ${app}..."
-    devops_bash_c "cd '${site_dir}' && ${env_prefix} pm2 reload '${app}' --update-env" \
-      || devops_bash_c "cd '${site_dir}' && ${env_prefix} $(pm2_start_cmd_for_site "$domain")"
-    devops_bash_c "pm2 save" || die "PM2 save 失败"
+    cmd="$(pm2_start_cmd_for_site "$domain")" || die "无法推断 PM2 启动命令（${domain}）"
+    _pm2_devops_bash_c "cd '${site_dir}' && ${env_prefix} pm2 reload '${app}' --update-env" \
+      || _pm2_devops_bash_c "cd '${site_dir}' && ${env_prefix} ${cmd}" \
+      || die "PM2 reload 失败: ${app}"
+    _pm2_wait_app_online "$app" 15
+    _pm2_devops_bash_c "pm2 save" || die "PM2 save 失败"
     ok "PM2 已 reload"
   else
     warn "PM2 进程 ${app} 不存在，重新 setup..."
@@ -525,9 +597,9 @@ stop_pm2_site() {
   local domain="$1" app
   [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || return 0
   app="$(pm2_app_name "$domain")"
-  if devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
-    devops_bash_c "pm2 delete '${app}'" 2>/dev/null || true
-    devops_bash_c "pm2 save" 2>/dev/null || true
+  if _pm2_devops_bash_c "pm2 describe '${app}' &>/dev/null"; then
+    _pm2_devops_bash_c "pm2 delete '${app}'" 2>/dev/null || true
+    _pm2_devops_bash_c "pm2 save" 2>/dev/null || true
     ok "PM2 进程已删除: ${app}"
   fi
 }

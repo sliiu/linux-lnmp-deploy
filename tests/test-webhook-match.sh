@@ -74,6 +74,16 @@ _webhook_remember_delivery "abc-123"
 assert_ok "remembered delivery is done" _webhook_delivery_done "abc-123"
 assert_fail "unknown delivery is not done" _webhook_delivery_done "no-such"
 
+body_only_dir="${DATA_DIR}/webhook/incoming-hdr"
+mkdir -p "$body_only_dir"
+printf '{"ping":1}\n' > "${body_only_dir}/payload.json"
+body_did="$(_webhook_delivery_id_from_headers "" "${body_only_dir}/payload.json")"
+[[ "$body_did" == body-* ]] || { echo "FAIL: headerless delivery id should have body- prefix (got '${body_did}')" >&2; fail=1; }
+_webhook_remember_delivery "$body_did"
+assert_ok "fresh body-hash delivery is deduplicated within short window" _webhook_delivery_done "$body_did"
+WEBHOOK_BODY_DEDUP_TTL=-1 assert_fail "expired body-hash delivery does not block future re-push" _webhook_delivery_done "$body_did"
+WEBHOOK_BODY_DEDUP_TTL=-1 assert_ok "explicit header delivery id remains deduplicated" _webhook_delivery_done "abc-123"
+
 mkdir -p "$NGINX_CONF"
 cat > "${NGINX_CONF}/api.pay.example.com.webhook" <<'EOF'
 enabled=1
@@ -97,6 +107,29 @@ assert_fail "alias does not match gitee payload" \
   _webhook_normalized_repo_matches "github-backend:sliiu/sliiupay-backend" "gitee:sliiu/sliiupay-backend"
 assert_fail "github and gitee stay distinct" \
   _webhook_normalized_repo_matches "gitee:sliiu/sliiupay-backend" "github:sliiu/sliiupay-backend"
+
+# ssh:// URLs, multi-level subgroups, gitee-* aliases, and SSH config HostName resolution
+[[ "$(_webhook_normalize_repo "ssh://git@github.com/Org/Repo.git")" == "github:org/repo" ]] \
+  || { echo "FAIL: ssh:// github repo normalize failed" >&2; fail=1; }
+[[ "$(_webhook_normalize_repo "ssh://git@git.example.com:2222/group/sub/repo.git")" == "git.example.com:group/sub/repo" ]] \
+  || { echo "FAIL: ssh:// custom port subgroup normalize failed" >&2; fail=1; }
+[[ "$(_webhook_normalize_repo "https://gitlab.example.com/group/sub/repo.git")" == "gitlab.example.com:group/sub/repo" ]] \
+  || { echo "FAIL: https multi-level subgroup normalize failed" >&2; fail=1; }
+assert_ok "gitee-* alias matches gitee payload" \
+  _webhook_normalized_repo_matches "$(_webhook_normalize_repo "git@gitee-api:sliiu/sliiupay-backend.git")" "gitee:sliiu/sliiupay-backend"
+assert_fail "gitee-* alias does not match github payload" \
+  _webhook_normalized_repo_matches "$(_webhook_normalize_repo "git@gitee-api:sliiu/sliiupay-backend.git")" "github:sliiu/sliiupay-backend"
+assert_fail "multi-level subgroup stays distinct from sibling subgroup" \
+  _webhook_normalized_repo_matches "gitlab.example.com:group/sub-a/repo" "gitlab.example.com:group/sub-b/repo"
+
+ssh_cfg="${DATA_DIR}/ssh_config_test"
+cat > "$ssh_cfg" <<'EOF'
+Host corp-gt
+  HostName gitee.com
+  User git
+EOF
+[[ "$(WEBHOOK_SSH_CONFIG="$ssh_cfg" _webhook_normalize_repo "git@corp-gt:team/service.git")" == "gitee:team/service" ]] \
+  || { echo "FAIL: WEBHOOK_SSH_CONFIG HostName resolution failed" >&2; fail=1; }
 
 DEVOPS_USER="${DEVOPS_USER:-$(id -un)}"
 arch_dir="${DATA_DIR}/archives"
@@ -131,6 +164,48 @@ _webhook_extract_archive "${arch_dir}/pkg.tar.gz" "${arch_dir}/zip-out"
 _webhook_extract_archive "${arch_dir}/pkg.zip" "${arch_dir}/tar-out"
 [[ "$(cat "${arch_dir}/tar-out/index.html")" == "tar-ok" ]] \
   || { echo "FAIL: tar.gz content named .zip was not extracted as tar.gz" >&2; fail=1; }
+
+# Reject tar/zip symlinks and hardlinks (P0-13), and preserve single top-level asset dir (P2-8)
+python3 - "${arch_dir}/evil-tar-symlink.tar.gz" "${arch_dir}/evil-tar-hardlink.tar.gz" "${arch_dir}/evil-zip-symlink.zip" <<'PY'
+import io, stat, sys, tarfile, zipfile
+
+with tarfile.open(sys.argv[1], "w:gz") as tf:
+    ti = tarfile.TarInfo("leak.txt")
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = "/etc/passwd"
+    tf.addfile(ti)
+
+with tarfile.open(sys.argv[2], "w:gz") as tf:
+    data = b"hello\n"
+    t1 = tarfile.TarInfo("a.txt")
+    t1.size = len(data)
+    tf.addfile(t1, io.BytesIO(data))
+    t2 = tarfile.TarInfo("b.txt")
+    t2.type = tarfile.LNKTYPE
+    t2.linkname = "a.txt"
+    tf.addfile(t2)
+
+with zipfile.ZipFile(sys.argv[3], "w") as zf:
+    zi = zipfile.ZipInfo("sym.txt")
+    zi.create_system = 3
+    zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+    zf.writestr(zi, "/etc/passwd")
+PY
+assert_fail "tar symlink rejected" _webhook_archive_members_safe "${arch_dir}/evil-tar-symlink.tar.gz"
+assert_fail "tar hardlink rejected" _webhook_archive_members_safe "${arch_dir}/evil-tar-hardlink.tar.gz"
+assert_fail "zip symlink rejected" _webhook_archive_members_safe "${arch_dir}/evil-zip-symlink.zip"
+
+mkdir -p "${arch_dir}/assets-pkg/assets" "${arch_dir}/wrap-pkg/release-v1"
+printf 'console.log(1);\n' > "${arch_dir}/assets-pkg/assets/app.js"
+printf 'wrapped-ok\n' > "${arch_dir}/wrap-pkg/release-v1/index.html"
+tar -czf "${arch_dir}/only-assets.tar.gz" -C "${arch_dir}/assets-pkg" assets
+tar -czf "${arch_dir}/wrapped.tar.gz" -C "${arch_dir}/wrap-pkg" release-v1
+_webhook_extract_archive "${arch_dir}/only-assets.tar.gz" "${arch_dir}/assets-out"
+[[ -f "${arch_dir}/assets-out/assets/app.js" ]] \
+  || { echo "FAIL: single top-level assets/ directory must not be flattened" >&2; fail=1; }
+_webhook_extract_archive "${arch_dir}/wrapped.tar.gz" "${arch_dir}/wrapped-out"
+[[ -f "${arch_dir}/wrapped-out/index.html" ]] \
+  || { echo "FAIL: single release wrapper directory should be flattened" >&2; fail=1; }
 
 stub="${DATA_DIR}/slow-deploy-site.sh"
 cat > "$stub" <<'EOF'
