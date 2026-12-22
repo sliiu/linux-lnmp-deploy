@@ -382,6 +382,8 @@ assert_eq "normalized ext volume name" "$(_php_ext_vol_docker "8.3")" "mylnmppro
 assert_eq "normalized extra confd volume name" "$(_php_confd_vol_docker "8.4")" "mylnmpprod_php-confd-84"
 assert_eq "default /data/docker-lnmp project name unchanged" \
   "$(DATA_DIR=/data/docker-lnmp COMPOSE_PROJECT_NAME="" _compose_project_name)" "docker-lnmp"
+assert_eq "all frankenphp services explicitly pass --config /etc/caddy/Caddyfile" \
+  "$(grep -Fc 'command: ["frankenphp", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]' "${DATA_DIR}/docker-compose.yml")" "2"
 assert_ok "compose mounts php-confd volume" \
   grep -q 'php-confd:/usr/local/etc/php/conf.d' "$COMPOSE_FILE"
 assert_ok "compose mysql healthcheck supports MariaDB 11+ healthcheck.sh / mariadb-admin" \

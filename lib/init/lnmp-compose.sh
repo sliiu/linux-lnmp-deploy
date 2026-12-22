@@ -678,6 +678,7 @@ ${php_env}"
   ${svc}:
     image: $(_php_franken_image "$ver")
     container_name: ${cname}
+    command: [\"frankenphp\", \"run\", \"--config\", \"/etc/caddy/Caddyfile\", \"--adapter\", \"caddyfile\"]
     user: \"33:33\"
     mem_limit: ${php_mem}m
     security_opt: [\"no-new-privileges:true\"]${group_add}${cap}${ports}
