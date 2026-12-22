@@ -500,6 +500,7 @@ _caddy_laravel_mercure_handle() {
   cors="$(_site_mercure_cors_origins "$domain")"
   printf '\thandle /.well-known/mercure {\n'
   printf '\t\tmercure {\n'
+  printf '\t\t\ttransport local\n'
   printf '\t\t\tprotocol_version_compatibility %s\n' "$compat"
   printf '\t\t\tpublisher_jwt {env.MERCURE_PUBLISHER_JWT_KEY} HS256\n'
   printf '\t\t\tsubscriber_jwt {env.MERCURE_SUBSCRIBER_JWT_KEY} HS256\n'
@@ -783,7 +784,7 @@ _caddy_validate_and_reload_soft() {
       die "Caddy 配置校验失败，已回滚站点 ${domain} 的 Caddy 配置"
     fi
     _caddy_backup_commit
-    caddy_reload "$c" 2>/dev/null && ok "$msg" || die "Caddy reload 失败（${domain}）"
+    caddy_reload "$c" && ok "$msg" || die "Caddy reload 失败（${domain}）"
   else
     _caddy_backup_commit
   fi

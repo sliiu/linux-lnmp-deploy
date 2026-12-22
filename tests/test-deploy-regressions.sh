@@ -2173,6 +2173,7 @@ fi
 
 merc_caddy="$(site_caddy_file "merc.example.com")"
 grep -Fq "handle /.well-known/mercure {" "$merc_caddy" || fail_msg "Caddy config missing handle /.well-known/mercure"
+grep -Fq "transport local" "$merc_caddy" || fail_msg "Caddy config missing transport local (avoids boltdb lock during validate/reload)"
 grep -Fq "protocol_version_compatibility 10" "$merc_caddy" || fail_msg "Caddy config missing protocol_version_compatibility 10"
 grep -Fq "publisher_jwt {env.MERCURE_PUBLISHER_JWT_KEY} HS256" "$merc_caddy" || fail_msg "Caddy config missing publisher_jwt"
 grep -Fq "subscriber_jwt {env.MERCURE_SUBSCRIBER_JWT_KEY} HS256" "$merc_caddy" || fail_msg "Caddy config missing subscriber_jwt"
