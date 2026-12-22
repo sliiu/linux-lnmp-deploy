@@ -402,21 +402,7 @@ _restart_site_tx() {
         caddy_reload "$web_c" || die "Caddy 重载失败（${web_c}）"
         ok "Caddy 已重载（${web_c}）"
       fi
-      if [[ -d "${site_dir}/public" ]] && command -v curl >/dev/null 2>&1; then
-        local tok fname fpath
-        tok="lnmp-$(date +%s)-$$-${RANDOM:-0}"
-        fname=".lnmp-opcache-${RANDOM:-0}-$$.php"
-        fpath="${site_dir}/public/${fname}"
-        if printf '<?php if (($_SERVER["HTTP_X_LNMP_OPCACHE_TOKEN"] ?? "") === "%s") { if (function_exists("opcache_reset")) { opcache_reset(); } echo "ok"; }\n' "$tok" > "$fpath" 2>/dev/null; then
-          chmod 644 "$fpath" 2>/dev/null || true
-          curl -sk --connect-timeout 2 --max-time 5 -H "X-Lnmp-Opcache-Token: ${tok}" \
-            --resolve "${domain}:443:127.0.0.1" "https://${domain}/${fname}" >/dev/null 2>&1 \
-            || curl -s --connect-timeout 2 --max-time 5 -H "X-Lnmp-Opcache-Token: ${tok}" \
-              --resolve "${domain}:80:127.0.0.1" "http://${domain}/${fname}" >/dev/null 2>&1 \
-            || true
-          rm -f "$fpath" 2>/dev/null || true
-        fi
-      fi
+      # 99-laravel.ini 已开启 opcache.validate_timestamps=1 (revalidate_freq=2)；不在 FrankenPHP 中调用 opcache_reset() 以防线程池死锁
       ;;
     pm2)
       local app port env_prefix cmd

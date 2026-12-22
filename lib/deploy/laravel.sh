@@ -341,23 +341,14 @@ remove_site_horizon() {
 
 _laravel_refresh_opcache() {
   local domain="$1" cname="$2"
-  local site_dir="${WWW_ROOT}/${domain}" tok fname fpath
-  info "FrankenPHP reload（${cname}）..."
-  docker exec "$cname" "$(_web_bin "$cname")" reload --config /etc/caddy/Caddyfile 2>/dev/null \
-    && ok "FrankenPHP 已 reload（${cname}）" \
-    || warn "FrankenPHP reload 失败；可手动: docker restart ${cname}"
-  if [[ -d "${site_dir}/public" ]] && command -v curl >/dev/null 2>&1; then
-    tok="lnmp-$(date +%s)-$$-${RANDOM:-0}"
-    fname=".lnmp-opcache-${RANDOM:-0}-$$.php"
-    fpath="${site_dir}/public/${fname}"
-    if printf '<?php if (($_SERVER["HTTP_X_LNMP_OPCACHE_TOKEN"] ?? "") === "%s") { if (function_exists("opcache_reset")) { opcache_reset(); } echo "ok"; }\n' "$tok" > "$fpath" 2>/dev/null; then
-      chmod 644 "$fpath" 2>/dev/null || true
-      curl -sk --connect-timeout 2 --max-time 5 -H "X-Lnmp-Opcache-Token: ${tok}" \
-        --resolve "${domain}:443:127.0.0.1" "https://${domain}/${fname}" >/dev/null 2>&1 \
-        || curl -s --connect-timeout 2 --max-time 5 -H "X-Lnmp-Opcache-Token: ${tok}" \
-          --resolve "${domain}:80:127.0.0.1" "http://${domain}/${fname}" >/dev/null 2>&1 \
-        || true
-      rm -f "$fpath" 2>/dev/null || true
-    fi
+  # 99-laravel.ini 已启用 opcache.validate_timestamps=1 & revalidate_freq=2（2 秒内自动失效重编译）。
+  # 严禁在 FrankenPHP ZTS 线程池内通过 HTTP 调用 opcache_reset()：在 FrankenPHP 1.14 + PHP 8.5 下会触发
+  # "rebooting all PHP threads" -> 6s 超时 force-killing thread 导致整个 FrankenPHP 进程死锁无响应。
+  # 若站点位于独立多版本容器（非主 Web 容器），仅需对该容器执行一次配置重载；主容器已在前序步骤重载，不再重复 reload。
+  if [[ "$cname" != "$(_web_container)" ]]; then
+    info "FrankenPHP reload（${cname}）..."
+    docker exec "$cname" "$(_web_bin "$cname")" reload --config /etc/caddy/Caddyfile 2>/dev/null \
+      && ok "FrankenPHP 已 reload（${cname}）" \
+      || warn "FrankenPHP reload 失败；可手动: docker restart ${cname}"
   fi
 }
