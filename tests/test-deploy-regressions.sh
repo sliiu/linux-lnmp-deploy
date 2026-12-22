@@ -2072,6 +2072,39 @@ init_log_status="$(
 assert_eq "ok" "$init_log_status" "perms_logs_tree must ignore init.sh 0600 logs/init.log"
 assert_eq "600" "$(_doctor_mode_octal "${init_log_box}/logs/init.log")" "init.log must remain 0600 after doctor --fix"
 
+# External DB_HOST (e.g. cloud RDS PostgreSQL) must skip local container dump instead of failing on missing lnmp-postgres
+mkdir -p "${WWW_ROOT}/extdb.example.com"
+cat > "${WWW_ROOT}/extdb.example.com/.env" <<'EOF'
+DB_CONNECTION=pgsql
+DB_HOST=pgm-uf6xxxx.pg.rds.aliyuncs.com
+DB_PORT=5432
+DB_DATABASE=pay_prod
+DB_USERNAME=pay_user
+DB_PASSWORD=secret
+EOF
+ext_dump_out="${TEST_BASE}/extdb-backup/db.sql"
+(
+  container_ok() { return 1; }
+  dump_site_database "extdb.example.com" "$ext_dump_out" >/dev/null
+) || fail_msg "dump_site_database must skip local container check when DB_HOST is external"
+[[ ! -e "$ext_dump_out" ]] || fail_msg "external DB skip must not create empty db.sql"
+
+mkdir -p "${WWW_ROOT}/locdb.example.com"
+cat > "${WWW_ROOT}/locdb.example.com/.env" <<'EOF'
+DB_CONNECTION=pgsql
+DB_HOST=postgres
+DB_PORT=5432
+DB_DATABASE=pay_local
+DB_USERNAME=pay_user
+DB_PASSWORD=secret
+EOF
+if (
+  container_ok() { return 1; }
+  dump_site_database "locdb.example.com" "${TEST_BASE}/locdb-backup/db.sql" >/dev/null 2>&1
+); then
+  fail_msg "dump_site_database must still fail when local postgres container is not running"
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

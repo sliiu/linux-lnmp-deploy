@@ -326,16 +326,36 @@ _db_shared_by_other_site() {
   return 1
 }
 
+_db_host_is_local() {
+  local conn="$1" host="${2:-}"
+  host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  [[ -z "$host" ]] && return 0
+  case "$host" in
+    localhost|127.0.0.1|::1) return 0 ;;
+  esac
+  case "$conn" in
+    pgsql) [[ "$host" = "postgres" || "$host" = "lnmp-postgres" ]] && return 0 ;;
+    mysql) [[ "$host" = "mysql" || "$host" = "lnmp-mysql" ]] && return 0 ;;
+  esac
+  return 1
+}
+
 drop_site_database() {
   local domain="$1"
   local envf="${WWW_ROOT}/${domain}/.env"
-  local conn db_name user admin shared_info="" drop_user=1
+  local conn db_host db_name user admin shared_info="" drop_user=1
   [[ -f "$envf" ]] || { info "无 .env，跳过删库"; return 0; }
   conn="$(_env_get_key "$envf" "DB_CONNECTION")"
+  [[ "${conn,,}" = "sqlite" ]] && { info "SQLite 站点，跳过本机容器删库"; return 0; }
+  db_host="$(_env_get_key "$envf" "DB_HOST")"
   db_name="$(_env_get_key "$envf" "DB_DATABASE")"
   user="$(_env_get_key "$envf" "DB_USERNAME")"
   [[ -n "$db_name" ]] || { info "站点未配置数据库，跳过删库"; return 0; }
   conn="$(_normalize_db_connection "${conn:-mysql}")"
+  if ! _db_host_is_local "$conn" "$db_host"; then
+    info "站点 ${domain} 使用外部数据库（${conn}://${db_host}），跳过本机容器删库"
+    return 0
+  fi
   _validate_db_name "$db_name"
   [[ -n "$user" ]] && _validate_db_user "$user"
   if shared_info="$(_db_shared_by_other_site "$domain" "$conn" "$db_name" "$user")"; then
@@ -389,6 +409,7 @@ _site_db_identity() {
   local conn db_name
   [[ -f "$envf" ]] || return 1
   conn="$(_env_get_key "$envf" "DB_CONNECTION")"
+  [[ "${conn,,}" = "sqlite" ]] && return 1
   db_name="$(_env_get_key "$envf" "DB_DATABASE")"
   [[ -n "$db_name" ]] || return 1
   conn="$(_normalize_db_connection "${conn:-mysql}")"
@@ -397,11 +418,16 @@ _site_db_identity() {
 }
 
 dump_site_database() {
-  local domain="$1" dest="$2" ident conn db_name admin envf site_user site_pwd db_port
+  local domain="$1" dest="$2" ident conn db_name admin envf db_host site_user site_pwd db_port
   ident="$(_site_db_identity "$domain")" || return 0
   conn="${ident%% *}"
   db_name="${ident#* }"
   envf="${WWW_ROOT}/${domain}/.env"
+  db_host="$(_env_get_key "$envf" "DB_HOST")"
+  if ! _db_host_is_local "$conn" "$db_host"; then
+    info "站点 ${domain} 使用外部数据库（${conn}://${db_host}），跳过本机容器数据库备份"
+    return 0
+  fi
   site_user="$(_env_get_key "$envf" "DB_USERNAME")"
   site_pwd="$(_env_get_key "$envf" "DB_PASSWORD")"
   db_port="$(_env_get_key "$envf" "DB_PORT")"
@@ -448,12 +474,17 @@ dump_site_database() {
 }
 
 restore_site_database() {
-  local domain="$1" src="$2" ident conn db_name admin envf user site_pwd db_port
+  local domain="$1" src="$2" ident conn db_name admin envf db_host user site_pwd db_port
   [[ -f "$src" ]] || return 0
   ident="$(_site_db_identity "$domain")" || return 1
   conn="${ident%% *}"
   db_name="${ident#* }"
   envf="${WWW_ROOT}/${domain}/.env"
+  db_host="$(_env_get_key "$envf" "DB_HOST")"
+  if ! _db_host_is_local "$conn" "$db_host"; then
+    warn "站点 ${domain} 使用外部数据库（${conn}://${db_host}），跳过本机容器数据库恢复"
+    return 0
+  fi
   user="$(_env_get_key "$envf" "DB_USERNAME")"
   site_pwd="$(_env_get_key "$envf" "DB_PASSWORD")"
   db_port="$(_env_get_key "$envf" "DB_PORT")"
