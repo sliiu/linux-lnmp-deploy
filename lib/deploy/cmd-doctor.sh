@@ -320,6 +320,8 @@ _doctor_check_dirs_and_conf_perms() {
     done
     for lr in "${log_scan_targets[@]+"${log_scan_targets[@]}"}"; do
       while IFS= read -r -d '' lf; do
+        # init.sh 专属 root 审计日志有意保持 0600，避免与 deploy-site doctor 互相覆盖
+        [[ "$lf" = "${DATA_DIR}/logs/init.log" ]] && continue
         lmode="$(_doctor_mode_octal "$lf")"
         lgid="$(_doctor_gid "$lf")"
         if [[ "$has_devops" -eq 1 ]]; then
@@ -340,21 +342,45 @@ _doctor_check_dirs_and_conf_perms() {
     [[ "$has_devops" -eq 1 ]] && _dg_name="$(_devops_primary_group)"
     for lr in "${log_scan_targets[@]+"${log_scan_targets[@]}"}"; do
       [[ -d "$lr" ]] || continue
-      if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 && -n "$_dg_name" ]]; then
-        chgrp -Rh "$_dg_name" "$lr" 2>/dev/null || chgrp -R "$_dg_name" "$lr" 2>/dev/null || true
-      fi
-      while IFS= read -r -d '' lsub; do
-        if [[ "$has_devops" -eq 1 ]]; then
-          chmod 2770 "$lsub" 2>/dev/null || true
-          [[ "$(_doctor_mode_octal "$lsub")" = "2770" ]] || chmod 770 "$lsub" 2>/dev/null || true
-        else
-          chmod 700 "$lsub" 2>/dev/null || true
-        fi
-      done < <(find "$lr" -type d -print0 2>/dev/null || true)
-      if [[ "$has_devops" -eq 1 ]]; then
-        find "$lr" -type f -name '*.log' -exec chmod 660 {} + 2>/dev/null || true
+      if [[ "$lr" = "${DATA_DIR}/logs" ]]; then
+        while IFS= read -r -d '' lsub; do
+          [[ "$lsub" = "$lr" ]] && continue
+          if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 && -n "$_dg_name" ]]; then
+            chgrp -Rh "$_dg_name" "$lsub" 2>/dev/null || chgrp -R "$_dg_name" "$lsub" 2>/dev/null || true
+          fi
+          if [[ "$has_devops" -eq 1 ]]; then
+            chmod 2770 "$lsub" 2>/dev/null || true
+            [[ "$(_doctor_mode_octal "$lsub")" = "2770" ]] || chmod 770 "$lsub" 2>/dev/null || true
+          else
+            chmod 700 "$lsub" 2>/dev/null || true
+          fi
+        done < <(find "$lr" -mindepth 1 -type d -print0 2>/dev/null || true)
+        while IFS= read -r -d '' lf; do
+          [[ "$lf" = "${DATA_DIR}/logs/init.log" ]] && continue
+          if [[ "$has_devops" -eq 1 ]]; then
+            [[ "$is_root" -eq 1 && -n "$_dg_name" ]] && { chgrp "$_dg_name" "$lf" 2>/dev/null || true; }
+            chmod 660 "$lf" 2>/dev/null || true
+          else
+            chmod 600 "$lf" 2>/dev/null || true
+          fi
+        done < <(find "$lr" -type f -name '*.log' -print0 2>/dev/null || true)
       else
-        find "$lr" -type f -name '*.log' -exec chmod 600 {} + 2>/dev/null || true
+        if [[ "$is_root" -eq 1 && "$has_devops" -eq 1 && -n "$_dg_name" ]]; then
+          chgrp -Rh "$_dg_name" "$lr" 2>/dev/null || chgrp -R "$_dg_name" "$lr" 2>/dev/null || true
+        fi
+        while IFS= read -r -d '' lsub; do
+          if [[ "$has_devops" -eq 1 ]]; then
+            chmod 2770 "$lsub" 2>/dev/null || true
+            [[ "$(_doctor_mode_octal "$lsub")" = "2770" ]] || chmod 770 "$lsub" 2>/dev/null || true
+          else
+            chmod 700 "$lsub" 2>/dev/null || true
+          fi
+        done < <(find "$lr" -type d -print0 2>/dev/null || true)
+        if [[ "$has_devops" -eq 1 ]]; then
+          find "$lr" -type f -name '*.log' -exec chmod 660 {} + 2>/dev/null || true
+        else
+          find "$lr" -type f -name '*.log' -exec chmod 600 {} + 2>/dev/null || true
+        fi
       fi
     done
   fi

@@ -2043,6 +2043,35 @@ done
 grep -Fq -- "-e HOME=/data" "${ROOT}/lib/deploy/spring.sh" \
   || fail_msg "_spring_start_container must inject -e HOME=/data (P2-15)"
 
+# perms_logs_tree must ignore init.sh's 0600 root audit log (${DATA_DIR}/logs/init.log)
+init_log_box="${TEST_BASE}/init-log-box"
+mkdir -p "${init_log_box}/logs/_global" "${init_log_box}/nginx/conf.d" "${init_log_box}/caddy/sites" "${init_log_box}/deploy-history" "${init_log_box}/backups" "${init_log_box}/www"
+chmod 2775 "${init_log_box}/caddy/sites" "${init_log_box}/nginx/conf.d" 2>/dev/null || chmod 775 "${init_log_box}/caddy/sites" "${init_log_box}/nginx/conf.d"
+chmod 770 "${init_log_box}/logs" "${init_log_box}/logs/_global"
+chmod 700 "${init_log_box}/deploy-history" "${init_log_box}/backups" 2>/dev/null || true
+printf 'init\n' > "${init_log_box}/logs/init.log"
+chmod 600 "${init_log_box}/logs/init.log"
+printf 'ok\n' > "${init_log_box}/logs/_global/2026-12-22.log"
+chmod 660 "${init_log_box}/logs/_global/2026-12-22.log"
+init_log_status="$(
+  DATA_DIR="$init_log_box"
+  NGINX_CONF="${init_log_box}/nginx/conf.d"
+  CADDY_SITES="${init_log_box}/caddy/sites"
+  WWW_ROOT="${init_log_box}/www"
+  DOCTOR_FIX=1
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_dirs_and_conf_perms ""
+  for idx in "${!_DOCTOR_IDS[@]}"; do
+    if [[ "${_DOCTOR_IDS[$idx]}" = "perms_logs_tree" ]]; then
+      printf '%s' "${_DOCTOR_STATUSES[$idx]}"
+      break
+    fi
+  done
+)"
+assert_eq "ok" "$init_log_status" "perms_logs_tree must ignore init.sh 0600 logs/init.log"
+assert_eq "600" "$(_doctor_mode_octal "${init_log_box}/logs/init.log")" "init.log must remain 0600 after doctor --fix"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
