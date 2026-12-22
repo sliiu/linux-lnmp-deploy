@@ -2105,6 +2105,14 @@ if (
   fail_msg "dump_site_database must still fail when local postgres container is not running"
 fi
 
+# --sse-prefixes=- / none / off must disable SSE matcher blocks completely (no @lnmp_sse0, no fallback to /wave*)
+SITE_SSE_PREFIXES="-" SITE_SSE_PREFIXES_CLI=1 apply_site_sse_prefixes_cli "nosse.example.com"
+nosse_resolved="$(_laravel_sse_prefixes_resolve "nosse.example.com")"
+assert_eq "" "$nosse_resolved" "--sse-prefixes=- must resolve to empty without falling back to wave"
+nosse_handles="$(_caddy_laravel_sse_handles "nosse.example.com" "php")"
+assert_eq "" "$nosse_handles" "--sse-prefixes=- must emit no @lnmp_sse blocks"
+rm -f "${NGINX_CONF}/nosse.example.com.sse-prefixes"
+
 # ─── 21. FrankenPHP native Mercure support (Caddy, CORS injection, .env sync, config, site-conf, doctor, remove) ───
 mkdir -p "${WWW_ROOT}/merc.example.com/public" "${WWW_ROOT}/merc.example.com/storage/logs" "${WWW_ROOT}/merc.example.com/bootstrap/cache"
 printf '<?php\n' > "${WWW_ROOT}/merc.example.com/artisan"

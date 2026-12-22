@@ -184,8 +184,21 @@ _laravel_sse_prefixes_resolve() {
       [[ -z "$line" ]] && continue
       acc+="${line}"$'\n'
     done < "$f"
-    [[ -n "$acc" ]] && printf '%s' "$acc" && return
+    [[ -n "$acc" ]] && {
+      local _trimmed_sse
+      _trimmed_sse="$(printf '%s' "$acc" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+      case "$_trimmed_sse" in
+        -|none|off) return 0 ;;
+      esac
+      printf '%s' "$acc"
+      return
+    }
   fi
+  local _env_sse
+  _env_sse="$(printf '%s' "${LARAVEL_SSE_PREFIXES:-wave}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  case "$_env_sse" in
+    -|none|off) return 0 ;;
+  esac
   printf '%s' "${LARAVEL_SSE_PREFIXES:-wave}"
 }
 
@@ -314,6 +327,7 @@ CADDY
 _caddy_laravel_sse_handles() {
   local domain="$1" svc="$2" raw tok idx=0 body
   raw="$(_laravel_sse_prefixes_resolve "$domain")"
+  [[ -n "$raw" ]] || return 0
   while IFS= read -r tok || [[ -n "$tok" ]]; do
     [[ -z "$tok" ]] && continue
     body="$(_laravel_sse_caddy_matcher_body "$tok")" || continue
