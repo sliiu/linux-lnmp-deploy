@@ -307,10 +307,29 @@ _ensure_php_container_composer() {
   local cname="${1:-lnmp-php}"
   _docker_name_running "$cname" || return 0
   if docker exec "$cname" sh -c 'test -x /usr/local/bin/composer || command -v composer >/dev/null 2>&1' >/dev/null 2>&1; then
+    docker exec -u root "$cname" sh -c '
+      if [ -f /usr/local/bin/composer ] && [ ! -s /tmp/composer-cache/composer.phar ]; then
+        mkdir -p /tmp/composer-cache && cp -f /usr/local/bin/composer /tmp/composer-cache/composer.phar && chmod 0644 /tmp/composer-cache/composer.phar
+      fi
+    ' >/dev/null 2>&1 || true
     return 0
+  fi
+  if docker exec -u root "$cname" sh -c '
+    [ -s /tmp/composer-cache/composer.phar ] \
+      && COMPOSER_ALLOW_SUPERUSER=1 php /tmp/composer-cache/composer.phar --version >/dev/null 2>&1
+  ' >/dev/null 2>&1; then
+    if docker exec -u root "$cname" install -m 0755 /tmp/composer-cache/composer.phar /usr/local/bin/composer >/dev/null 2>&1; then
+      ok "Composer 已从本地缓存恢复（${cname}）"
+      return 0
+    fi
   fi
   info "检测到 ${cname} 缺少 /usr/local/bin/composer，自动恢复安装 Composer 2.x ..."
   if _install_composer_in_php_container "$cname" 2 "${GH_PROXY:-}"; then
+    docker exec -u root "$cname" sh -c '
+      if [ -f /usr/local/bin/composer ]; then
+        mkdir -p /tmp/composer-cache && cp -f /usr/local/bin/composer /tmp/composer-cache/composer.phar && chmod 0644 /tmp/composer-cache/composer.phar
+      fi
+    ' >/dev/null 2>&1 || true
     ok "Composer 已恢复就绪（${cname}）"
   else
     warn "${cname} 自动恢复 Composer 未完成（可稍后以 root 执行 lnmp-init doctor --fix 或 deploy-site update 重试）"
@@ -393,10 +412,9 @@ _install_php_extensions_one() {
     docker update --memory 1024m --memory-swap -1 "$cname" >/dev/null 2>&1 || true
   fi
 
+  # 先一次性清理所有待装扩展残留的坏 .ini 与无法加载的 .so，再单次批量调用 install-php-extensions，
+  # 彻底消除 "Unable to load dynamic library" / "Unrecognized module name" 刷屏警告并只执行一次 apt 求解
   for e in "${need[@]}"; do
-    info "安装扩展 ${e}（${cname}）"
-    _php_apt_wait "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
-    # 若持久化卷残留了因容器重建丢失系统依赖库而无法 dlopen 的旧 .so/.ini，先清理以便 install-php-extensions 完整补装依赖库
     # shellcheck disable=SC2016
     docker exec -u root "$cname" sh -c '
       ext="$1"
@@ -429,16 +447,18 @@ _install_php_extensions_one() {
         fi
       fi
     ' sh "$e" "$_PHP_EXT_LOADED_PHP_CODE" >/dev/null 2>&1 || true
-
-    if ! docker exec -u root -e IPE_PROCESSOR_COUNT=1 -e MAKEFLAGS=-j1 \
-      "$cname" install-php-extensions "$e" 2>&1 | tee -a "$logfile"; then
-      if (( base_mem < 1024 )); then
-        docker update --memory "${base_mem}m" --memory-swap "$((base_mem * 2))m" "$cname" >/dev/null 2>&1 || true
-      fi
-      _php_ext_show_log_tail "$logfile"
-      die "PHP 扩展安装失败（${e} / ${cname}）。日志：${logfile}"
-    fi
   done
+
+  _php_apt_wait "$cname" || die "${cname} 内 apt/dpkg 锁未释放"
+  info "批量安装 PHP 扩展（${cname}）: ${need[*]}"
+  if ! docker exec -u root -e IPE_PROCESSOR_COUNT=1 -e MAKEFLAGS=-j1 \
+    "$cname" install-php-extensions "${need[@]}" 2>&1 | tee -a "$logfile"; then
+    if (( base_mem < 1024 )); then
+      docker update --memory "${base_mem}m" --memory-swap "$((base_mem * 2))m" "$cname" >/dev/null 2>&1 || true
+    fi
+    _php_ext_show_log_tail "$logfile"
+    die "PHP 扩展安装失败（${need[*]} / ${cname}）。日志：${logfile}"
+  fi
 
   if (( base_mem < 1024 )); then
     docker update --memory "${base_mem}m" --memory-swap "$((base_mem * 2))m" "$cname" >/dev/null 2>&1 || true

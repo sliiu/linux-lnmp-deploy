@@ -43,6 +43,7 @@ PHP_VERSION
 PHP_IMAGE
 EXTRA_PHP_VERSIONS
 PHP_EXTENSIONS
+PHP_MEM_LIMIT_MB
 CADDY_ENABLE_FULL_DUPLEX
 FRANKENPHP_NUM_THREADS
 FRANKENPHP_MAX_THREADS
@@ -83,6 +84,7 @@ _init_config_get_public_val() {
     PHP_IMAGE)            printf '%s' "${PHP_IMAGE:-}" ;;
     EXTRA_PHP_VERSIONS)   printf '%s' "${EXTRA_PHP_VERSIONS:-}" ;;
     PHP_EXTENSIONS)       printf '%s' "${PHP_EXTENSIONS:-}" ;;
+    PHP_MEM_LIMIT_MB)     printf '%s' "${PHP_MEM_LIMIT_MB:-}" ;;
     CADDY_ENABLE_FULL_DUPLEX) printf '%s' "${CADDY_ENABLE_FULL_DUPLEX:-}" ;;
     FRANKENPHP_NUM_THREADS) printf '%s' "${FRANKENPHP_NUM_THREADS:-}" ;;
     FRANKENPHP_MAX_THREADS) printf '%s' "${FRANKENPHP_MAX_THREADS:-}" ;;
@@ -171,6 +173,16 @@ _init_normalize_extra_php_against_default() {
 _init_config_apply_direct_kv() {
   local key="$1" val="$2"
   case "$key" in
+    PHP_MEM_LIMIT_MB)
+      if [[ -z "$val" || "$val" = "-" ]]; then
+        PHP_MEM_LIMIT_MB=""
+      elif [[ "$val" =~ ^[1-9][0-9]*$ ]] && (( val >= 256 && val <= 65536 )); then
+        PHP_MEM_LIMIT_MB="$val"
+      else
+        die "无效 PHP_MEM_LIMIT_MB: ${val}（仅允许 256..65536 正整数，或留空/- 恢复自动计算）"
+      fi
+      return 0
+      ;;
     CADDY_ENABLE_FULL_DUPLEX)
       case "$val" in
         ""|-) CADDY_ENABLE_FULL_DUPLEX="" ;;
@@ -241,6 +253,25 @@ _init_config_list() {
   while IFS= read -r k; do
     [[ -n "$k" ]] || continue
     v="$(_init_config_get_public_val "$k")"
+    if [[ -z "$v" ]]; then
+      case "$k" in
+        PHP_MEM_LIMIT_MB)
+          if declare -F _lnmp_php_mem_limit_mb >/dev/null 2>&1; then
+            v="(auto: $(_lnmp_php_mem_limit_mb) MB)"
+          fi
+          ;;
+        FRANKENPHP_NUM_THREADS)
+          if declare -F _lnmp_auto_php_num_threads >/dev/null 2>&1; then
+            v="(auto: $(_lnmp_auto_php_num_threads))"
+          fi
+          ;;
+        FRANKENPHP_MAX_THREADS)
+          if declare -F _lnmp_auto_php_max_threads >/dev/null 2>&1; then
+            v="(auto: $(_lnmp_auto_php_max_threads "${FRANKENPHP_NUM_THREADS:-}"))"
+          fi
+          ;;
+      esac
+    fi
     printf "  %-24s = %s\n" "$k" "${v:-<空>}"
   done < <(_init_config_public_keys)
   echo ""
@@ -278,6 +309,47 @@ _init_migrate_devops_user() {
   warn "  1) 已部署站点代码树属主：chown -R ${new_u}:${new_g:-${new_u}} ${DATA_DIR:-/data/docker-lnmp}/www/<域名> 后 deploy-site update <域名>"
   warn "  2) ${old_u} 的 crontab（schedule:run）与 PM2 进程：crontab -u ${old_u} -l | crontab -u ${new_u} -，并重新 lnmp-init install pm2"
   warn "  3) 旧用户 ${old_u} 仍保留在 lnmp-deploy/GID 33 组，确认不再使用后执行 gpasswd -d ${old_u} lnmp-deploy"
+}
+
+_init_config_print_set_summary() {
+  local touched="$1"
+  info "本次变更项: ${touched}"
+  if declare -F _lnmp_php_mem_limit_mb >/dev/null 2>&1; then
+    local php_mem mem_desc auto_num auto_max num_desc max_desc fd_desc mercure_desc
+    php_mem="$(_lnmp_php_mem_limit_mb)"
+    if [[ "${PHP_MEM_LIMIT_MB:-}" =~ ^[1-9][0-9]*$ ]]; then
+      mem_desc="${php_mem} MB (manual)"
+    elif declare -F _lnmp_has_local_db >/dev/null 2>&1 && _lnmp_has_local_db; then
+      mem_desc="${php_mem} MB (auto: 含本机 DB 按 20%)"
+    else
+      mem_desc="${php_mem} MB (auto: 无本机 DB 按 50%)"
+    fi
+    auto_num="$(_lnmp_auto_php_num_threads)"
+    auto_max="$(_lnmp_auto_php_max_threads "${FRANKENPHP_NUM_THREADS:-$auto_num}")"
+    if [[ -n "${FRANKENPHP_NUM_THREADS:-}" ]]; then
+      num_desc="${FRANKENPHP_NUM_THREADS} (manual)"
+    else
+      num_desc="auto (建议 ${auto_num})"
+    fi
+    if [[ -n "${FRANKENPHP_MAX_THREADS:-}" ]]; then
+      max_desc="${FRANKENPHP_MAX_THREADS} (manual)"
+    else
+      max_desc="auto (建议 ${auto_max})"
+    fi
+    case "${CADDY_ENABLE_FULL_DUPLEX:-}" in
+      1) fd_desc="已开启 (1)" ;;
+      0) fd_desc="已关闭 (0)" ;;
+      *) fd_desc="默认关闭" ;;
+    esac
+    if [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" && -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]]; then
+      mercure_desc="已就绪"
+    elif [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" || -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]]; then
+      mercure_desc="部分配置"
+    else
+      mercure_desc="未配置"
+    fi
+    info "当前生效值: PHP_MEM_LIMIT_MB=${mem_desc} | num_threads=${num_desc}, max_threads=${max_desc} | enable_full_duplex=${fd_desc} | Mercure=${mercure_desc}"
+  fi
 }
 
 cmd_init_config() {
@@ -333,8 +405,9 @@ cmd_init_config() {
       _init_normalize_extra_php_against_default
       conf_save
       ok "配置已写入 ${CONF_FILE:-/etc/lnmp-env.conf}"
+      _init_config_print_set_summary "$touched"
       if [[ "$touched_mercure_runtime" -eq 1 ]]; then
-        info "请执行 sudo lnmp-init update lnmp --no-pull 使 FrankenPHP/Caddy/Mercure 配置生效"
+        info "请执行 sudo lnmp-init update lnmp --no-pull 使 PHP 内存/FrankenPHP/Caddy/Mercure 配置生效"
       fi
 
       if [[ "${INIT_NO_APPLY:-0}" -eq 1 ]]; then

@@ -1134,15 +1134,17 @@ EOF
               ;;
             install-php-extensions)
               shift
-              local target_ext="${1:-}"
-              printf '%s\n' "$target_ext" >> "$INSTALL_CALLS"
-              case "$target_ext" in
-                opcache) : > "${state_dir}/zend_opcache" ;;
-                redis) : > "${state_dir}/redis" ;;
-                xdebug) : > "${state_dir}/xdebug" ;;
-                zend_test|zend-test) : > "${state_dir}/zend_test" ;;
-                zip) : > "${state_dir}/zip" ;;
-              esac
+              printf '%s\n' "$*" >> "$INSTALL_CALLS"
+              local target_ext
+              for target_ext in "$@"; do
+                case "$target_ext" in
+                  opcache) : > "${state_dir}/zend_opcache" ;;
+                  redis) : > "${state_dir}/redis" ;;
+                  xdebug) : > "${state_dir}/xdebug" ;;
+                  zend_test|zend-test) : > "${state_dir}/zend_test" ;;
+                  zip) : > "${state_dir}/zip" ;;
+                esac
+              done
               return 0
               ;;
           esac
@@ -1482,6 +1484,230 @@ PY
 }
 assert_ok "FrankenPHP threads/full-duplex, isolated mercure.env, config set/get/list & doctor checks" \
   _test_frankenphp_mercure_support
+
+# ── 12. PHP_MEM_LIMIT_MB 智能默认、线程建议、扩展批量安装与预清理、Composer 本地缓存秒恢复与生效摘要 ──
+_test_lnmp_adaptive_mem_batch_ext_composer_summary() {
+  local abox="${TMP_ROOT}/adaptive_box"
+  mkdir -p "${abox}/data" "${abox}/etc"
+  (
+    set -euo pipefail
+    . "${ROOT}/lib/init/config.sh"
+    . "${ROOT}/lib/init/lnmp.sh"
+
+    local conf="${abox}/etc/lnmp-env.conf"
+    local sec="${abox}/etc/lnmp-secrets.conf"
+    DATA_DIR="${abox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    DEVOPS_USER="$(id -un)"
+
+    # 1) _lnmp_php_mem_limit_mb: 无本机 DB 按 50% (512..4096)，有本机 DB 按 20% (512..2048)，显式 PHP_MEM_LIMIT_MB 优先
+    _lnmp_host_mem_mb() { printf '3554'; }
+    _lnmp_host_cpus() { printf '2'; }
+    PHP_MEM_LIMIT_MB=""
+    LNMP_SERVICES="php,redis"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "1777" ]] || exit 11
+    [[ "$(_lnmp_auto_php_num_threads)" = "4" ]] || exit 12
+    [[ "$(_lnmp_auto_php_max_threads)" = "12" ]] || exit 13
+
+    LNMP_SERVICES="php,mysql,redis"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "710" ]] || exit 14
+
+    LNMP_SERVICES="php,postgres"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "710" ]] || exit 15
+
+    # 上下限钳制：无本机 DB 上限 4096，有本机 DB 上限 2048，低配下限 512
+    _lnmp_host_mem_mb() { printf '16384'; }
+    LNMP_SERVICES="php"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "4096" ]] || exit 16
+    LNMP_SERVICES="php,mysql"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "2048" ]] || exit 17
+
+    _lnmp_host_mem_mb() { printf '512'; }
+    LNMP_SERVICES="php"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "512" ]] || exit 18
+    LNMP_SERVICES="php,mysql"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "512" ]] || exit 19
+
+    # 显式 PHP_MEM_LIMIT_MB 优先于自动计算
+    PHP_MEM_LIMIT_MB="2560"
+    LNMP_SERVICES="php,mysql"
+    [[ "$(_lnmp_php_mem_limit_mb)" = "2560" ]] || exit 20
+
+    # 2) _install_php_extensions_one：先清理全部缺失扩展 .ini，再单次批量调用 install-php-extensions ext1 ext2
+    local ext_log="${abox}/ext_ops.log"
+    : > "$ext_log"
+    local ext_done="${abox}/ext_done"
+    mkdir -p "$ext_done"
+    _seed_php_ext_volume() { return 0; }
+    _ensure_php_ext_swap() { return 0; }
+    _php_container_os_mirror() { return 0; }
+    _php_apt_clear() { return 0; }
+    _php_apt_wait() { return 0; }
+    _wait_container() { return 0; }
+    _php_ext_clear_restart_needed() { return 0; }
+    _php_ext_loaded() {
+      local _c="$1" _e="$2"
+      [[ -f "${ext_done}/${_e}" ]]
+    }
+    docker() {
+      case "${1:-}" in
+        restart|update) return 0 ;;
+        exec)
+          shift
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -u|-e|-w) shift 2 ;;
+              -*) shift ;;
+              *) break ;;
+            esac
+          done
+          local ctr="${1:-}"; shift || true
+          [[ "$ctr" = "lnmp-php" ]] || return 1
+          case "${1:-}" in
+            sh)
+              # 预清理调用：sh -c <script> sh <ext> <check_code>
+              if [[ "${2:-}" = "-c" && "${4:-}" = "sh" && -n "${5:-}" ]]; then
+                printf 'CLEAN:%s\n' "${5}" >> "$ext_log"
+              fi
+              return 0
+              ;;
+            install-php-extensions)
+              shift
+              printf 'BATCH:%s\n' "$*" >> "$ext_log"
+              local _x
+              for _x in "$@"; do
+                : > "${ext_done}/${_x}"
+              done
+              return 0
+              ;;
+          esac
+          ;;
+      esac
+      return 0
+    }
+    PHP_EXTENSIONS="gd,zip,redis"
+    : > "${ext_done}/redis"
+    _install_php_extensions_one "lnmp-php" >/dev/null
+    # 必须先清理 gd 和 zip，再单次批量安装 "gd zip"
+    [[ "$(cat "$ext_log")" = $'CLEAN:gd\nCLEAN:zip\nBATCH:gd zip' ]] || exit 21
+
+    # 3) _ensure_php_container_composer：命中本地缓存秒恢复不联网；未命中联网安装后写入缓存
+    local comp_log="${abox}/comp.log"
+    : > "$comp_log"
+    _docker_name_running() { [[ "$1" = "lnmp-php" ]]; }
+    _install_composer_in_php_container() {
+      printf 'ONLINE_INSTALL:%s\n' "$1" >> "$comp_log"
+      return 0
+    }
+    # 3a) 命中 /tmp/composer-cache/composer.phar
+    docker() {
+      if [[ "${1:-}" = "exec" ]]; then
+        if [[ "$*" == *"command -v composer"* ]]; then
+          return 1
+        fi
+        if [[ "$*" == *"composer.phar --version"* ]]; then
+          printf 'CACHE_CHECK\n' >> "$comp_log"
+          return 0
+        fi
+        if [[ "$*" == *"install -m 0755 /tmp/composer-cache/composer.phar /usr/local/bin/composer"* ]]; then
+          printf 'CACHE_RESTORE\n' >> "$comp_log"
+          return 0
+        fi
+      fi
+      return 0
+    }
+    local comp_out
+    comp_out="$(_ensure_php_container_composer "lnmp-php")"
+    [[ "$comp_out" == *"Composer 已从本地缓存恢复（lnmp-php）"* ]] || exit 31
+    grep -qxF "CACHE_CHECK" "$comp_log" || exit 32
+    grep -qxF "CACHE_RESTORE" "$comp_log" || exit 33
+    ! grep -q "ONLINE_INSTALL" "$comp_log" || exit 34
+
+    # 3b) 未命中缓存：走联网安装并回写缓存
+    : > "$comp_log"
+    docker() {
+      if [[ "${1:-}" = "exec" ]]; then
+        if [[ "$*" == *"command -v composer"* ]]; then
+          return 1
+        fi
+        if [[ "$*" == *"composer.phar --version"* ]]; then
+          return 1
+        fi
+        if [[ "$*" == *"cp -f /usr/local/bin/composer /tmp/composer-cache/composer.phar"* ]]; then
+          printf 'CACHE_WRITE\n' >> "$comp_log"
+          return 0
+        fi
+      fi
+      return 0
+    }
+    comp_out="$(_ensure_php_container_composer "lnmp-php")"
+    [[ "$comp_out" == *"Composer 已恢复就绪（lnmp-php）"* ]] || exit 35
+    grep -qxF "ONLINE_INSTALL:lnmp-php" "$comp_log" || exit 36
+    grep -qxF "CACHE_WRITE" "$comp_log" || exit 37
+
+    # 4) _lnmp_print_effective_summary 输出校验（含宿主机规格、内存 auto/manual、线程建议、Mercure 脱敏、扩展与 Composer）
+    _lnmp_host_mem_mb() { printf '3554'; }
+    _lnmp_host_cpus() { printf '2'; }
+    LNMP_SERVICES="php,redis"
+    PHP_VERSION="8.3"
+    EXTRA_PHP_VERSIONS=""
+    PHP_EXTENSIONS="gd,zip,redis"
+    PHP_MEM_LIMIT_MB=""
+    FRANKENPHP_NUM_THREADS=""
+    FRANKENPHP_MAX_THREADS=""
+    CADDY_ENABLE_FULL_DUPLEX="1"
+    MERCURE_PUBLISHER_JWT_KEY="SecretPubKey_0123456789abcdef0123456789abcdef"
+    MERCURE_SUBSCRIBER_JWT_KEY="SecretSubKey_0123456789abcdef0123456789abcdef"
+    docker() {
+      if [[ "${1:-}" = "exec" ]]; then
+        if [[ "$*" == *"command -v composer"* ]]; then return 0; fi
+        if [[ "$*" == *"composer --version"* ]]; then printf 'Composer version 2.8.6\n'; return 0; fi
+      fi
+      return 0
+    }
+    local sum_out
+    sum_out="$(_lnmp_print_effective_summary)"
+    [[ "$sum_out" == *"2 vCPU / 3554 MB"* ]] || exit 41
+    [[ "$sum_out" == *"1777 MB (auto: 无本机 DB 按 50%)"* ]] || exit 42
+    [[ "$sum_out" == *"num_threads=auto (建议 4)"* ]] || exit 43
+    [[ "$sum_out" == *"max_threads=auto (建议 12)"* ]] || exit 44
+    [[ "$sum_out" == *"enable_full_duplex : 已开启 (1)"* ]] || exit 45
+    [[ "$sum_out" == *"Mercure JWT 密钥   : 已就绪"* ]] || exit 46
+    [[ "$sum_out" != *"SecretPubKey"* && "$sum_out" != *"SecretSubKey"* ]] || exit 47
+    [[ "$sum_out" == *"3/3 已就绪"* ]] || exit 48
+    [[ "$sum_out" == *"Composer version 2.8.6"* ]] || exit 49
+
+    # 5) cmd-config.sh set/get/list PHP_MEM_LIMIT_MB 校验、生效汇总与 (auto: ...) 友好标注
+    local set_out list_txt list_json
+    set_out="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" \
+      bash "${ROOT}/init.sh" config set PHP_MEM_LIMIT_MB=2048 --no-apply)"
+    [[ "$set_out" == *"sudo lnmp-init update lnmp --no-pull"* ]] || exit 51
+    [[ "$set_out" == *"PHP_MEM_LIMIT_MB=2048 MB (manual)"* ]] || exit 52
+    [[ "$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config get PHP_MEM_LIMIT_MB)" = "2048" ]] || exit 53
+
+    # 非法范围拦截
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set PHP_MEM_LIMIT_MB=128 --no-apply >/dev/null 2>&1 || exit 54
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set PHP_MEM_LIMIT_MB=99999 --no-apply >/dev/null 2>&1 || exit 55
+
+    # 传 - 恢复自动计算后，config list 显示 (auto: ...)，--json 保持原值 ""
+    set_out="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" \
+      bash "${ROOT}/init.sh" config set PHP_MEM_LIMIT_MB=- --no-apply)"
+    [[ "$set_out" == *"PHP_MEM_LIMIT_MB="* && "$set_out" == *"(auto:"* ]] || exit 56
+    list_txt="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config list)"
+    [[ "$list_txt" == *"PHP_MEM_LIMIT_MB"* && "$list_txt" == *"(auto:"* ]] || exit 57
+    [[ "$list_txt" == *"FRANKENPHP_NUM_THREADS"* && "$list_txt" == *"FRANKENPHP_MAX_THREADS"* ]] || exit 58
+    list_json="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config list --json)"
+    python3 - "$list_json" <<'PY' || exit 59
+import json, sys
+d = json.loads(sys.argv[1])
+assert "PHP_MEM_LIMIT_MB" in d["config"]
+assert d["config"]["PHP_MEM_LIMIT_MB"] == ""
+PY
+  )
+}
+assert_ok "PHP_MEM_LIMIT_MB adaptive defaults, batch ext install, composer local cache & effective summary" \
+  _test_lnmp_adaptive_mem_batch_ext_composer_summary
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

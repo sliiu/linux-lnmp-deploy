@@ -9,6 +9,99 @@ if ! declare -F _lnmp_pull_images >/dev/null 2>&1; then
   . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lnmp-php.sh"
 fi
 
+_lnmp_print_effective_summary() {
+  local cpus host_mem svcs php_mem mem_desc num_desc max_desc fd_desc mercure_desc auto_num auto_max
+  cpus="$(_lnmp_host_cpus)"
+  host_mem="$(_lnmp_host_mem_mb)"
+  svcs="${LNMP_SERVICES:-<无>}"
+
+  php_mem="$(_lnmp_php_mem_limit_mb)"
+  if [[ "${PHP_MEM_LIMIT_MB:-}" =~ ^[1-9][0-9]*$ ]]; then
+    mem_desc="${php_mem} MB (manual)"
+  elif _lnmp_has_local_db; then
+    mem_desc="${php_mem} MB (auto: 含本机 DB 按 20%)"
+  else
+    mem_desc="${php_mem} MB (auto: 无本机 DB 按 50%)"
+  fi
+
+  auto_num="$(_lnmp_auto_php_num_threads)"
+  auto_max="$(_lnmp_auto_php_max_threads "${FRANKENPHP_NUM_THREADS:-$auto_num}")"
+  if [[ -n "${FRANKENPHP_NUM_THREADS:-}" ]]; then
+    num_desc="${FRANKENPHP_NUM_THREADS} (manual)"
+  else
+    num_desc="auto (建议 ${auto_num})"
+  fi
+  if [[ -n "${FRANKENPHP_MAX_THREADS:-}" ]]; then
+    max_desc="${FRANKENPHP_MAX_THREADS} (manual)"
+  else
+    max_desc="auto (建议 ${auto_max})"
+  fi
+  case "${CADDY_ENABLE_FULL_DUPLEX:-}" in
+    1) fd_desc="已开启 (1)" ;;
+    0) fd_desc="已关闭 (0)" ;;
+    *) fd_desc="默认关闭" ;;
+  esac
+
+  if [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" && -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]]; then
+    mercure_desc="已就绪"
+  elif [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" || -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]]; then
+    local _p="未配置" _s="未配置"
+    [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" ]] && _p="已就绪"
+    [[ -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]] && _s="已就绪"
+    mercure_desc="部分配置 (Publisher=${_p}, Subscriber=${_s})"
+  else
+    mercure_desc="未配置"
+  fi
+
+  hr
+  info "生效配置摘要："
+  info "  宿主机规格         : ${cpus} vCPU / ${host_mem} MB | 已启用服务: ${svcs}"
+  if has_service "php"; then
+    info "  lnmp-php 内存上限  : ${mem_desc}"
+    info "  FrankenPHP 线程    : num_threads=${num_desc}, max_threads=${max_desc}"
+    info "  enable_full_duplex : ${fd_desc}"
+    info "  Mercure JWT 密钥   : ${mercure_desc}"
+    local php_ver_desc="${PHP_VERSION:-8.3}"
+    [[ -n "${EXTRA_PHP_VERSIONS:-}" ]] && php_ver_desc+=" (额外: ${EXTRA_PHP_VERSIONS})"
+    info "  PHP 版本           : ${php_ver_desc}"
+    if _docker_name_running "lnmp-php"; then
+      local ext_total=0 ext_ok=0 e
+      local -a _exts=() _missing=()
+      IFS=',' read -ra _exts <<< "${PHP_EXTENSIONS:-}"
+      for e in ${_exts[@]+"${_exts[@]}"}; do
+        e="${e//[[:space:]]/}"
+        [[ -n "$e" ]] || continue
+        ext_total=$((ext_total + 1))
+        if _php_ext_loaded "lnmp-php" "$e"; then
+          ext_ok=$((ext_ok + 1))
+        else
+          _missing+=("$e")
+        fi
+      done
+      if [[ $ext_total -gt 0 ]]; then
+        if [[ ${#_missing[@]} -eq 0 ]]; then
+          info "  PHP 扩展 (lnmp-php): ${ext_ok}/${ext_total} 已就绪"
+        else
+          info "  PHP 扩展 (lnmp-php): ${ext_ok}/${ext_total} 已就绪（缺失: ${_missing[*]}）"
+        fi
+      fi
+      local comp_desc="未就绪" comp_ver=""
+      if docker exec "lnmp-php" sh -c 'test -x /usr/local/bin/composer || command -v composer >/dev/null 2>&1' >/dev/null 2>&1; then
+        comp_ver="$(docker exec "lnmp-php" sh -c 'COMPOSER_ALLOW_SUPERUSER=1 composer --version 2>/dev/null | head -n 1' 2>/dev/null || true)"
+        if [[ -n "$comp_ver" ]]; then
+          comp_desc="已就绪 (${comp_ver})"
+        else
+          comp_desc="已就绪"
+        fi
+      fi
+      info "  Composer (lnmp-php): ${comp_desc}"
+    fi
+  else
+    info "  enable_full_duplex : ${fd_desc}"
+  fi
+  hr
+}
+
 _read_saved_secret() {
   local key="$1" val=""
   if [[ -f /etc/lnmp-secrets.conf ]]; then
@@ -245,6 +338,7 @@ install_lnmp() {
   _setup_logrotate
 
   conf_save
+  _lnmp_print_effective_summary
   ok "LNMP 部署完成"
 }
 
@@ -387,6 +481,7 @@ update_lnmp() {
       _ensure_php_container_composer "$_ecname"
       _LNMP_RUNTIME_IMG_OVERRIDES=""
       conf_save
+      _lnmp_print_effective_summary
       ok "LNMP 已更新"
       return 0
     fi
@@ -425,6 +520,7 @@ update_lnmp() {
   fi
   _LNMP_RUNTIME_IMG_OVERRIDES=""
   conf_save
+  _lnmp_print_effective_summary
   ok "LNMP 已更新"
 }
 

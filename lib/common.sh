@@ -863,7 +863,7 @@ exit(1);'
 _php_ext_loaded() {
   local cname="$1" e="$2"
   [[ "$e" =~ ^[A-Za-z0-9_-]+$ && "$e" != -* ]] || return 1
-  docker exec "$cname" php -r "$_PHP_EXT_LOADED_PHP_CODE" "$e" 2>/dev/null
+  docker exec "$cname" php -r "$_PHP_EXT_LOADED_PHP_CODE" "$e" >/dev/null 2>&1
 }
 
 _php_ext_pending_file() {

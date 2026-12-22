@@ -198,12 +198,84 @@ _lnmp_svc_mem_limit_mb() {
   printf '%s' "$limit"
 }
 
-# PHP 容器需承载 FrankenPHP + Composer 依赖解析与扩展编译，最低给足 512m 防止 256m cgroup OOM
+_lnmp_host_cpus() {
+  local cpus=""
+  if command -v nproc >/dev/null 2>&1; then
+    cpus="$(nproc 2>/dev/null || true)"
+  fi
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]] && command -v getconf >/dev/null 2>&1; then
+    cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+  fi
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]] && [[ -r /proc/cpuinfo ]]; then
+    cpus="$(grep -c '^processor[[:space:]]*:' /proc/cpuinfo 2>/dev/null || true)"
+  fi
+  if [[ "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s' "$cpus"
+  else
+    printf '2'
+  fi
+}
+
+_lnmp_has_local_db() {
+  if declare -F has_service >/dev/null 2>&1; then
+    has_service "mysql" || has_service "postgres"
+    return $?
+  fi
+  case ",${LNMP_SERVICES:-}," in
+    *,mysql,*|*,postgres,*) return 0 ;;
+  esac
+  return 1
+}
+
+# PHP 容器需承载 FrankenPHP + Composer 依赖解析与扩展编译：
+# - 显式配置了有效正整数 PHP_MEM_LIMIT_MB 时优先使用
+# - 未启用本机 mysql/postgres（纯应用机走外部 DB）按宿主机内存 50% 计算（512..4096 MB）
+# - 启用本机 mysql/postgres 时按宿主机内存 20% 计算（512..2048 MB）
 _lnmp_php_mem_limit_mb() {
-  local limit
-  limit="$(_lnmp_svc_mem_limit_mb)"
-  (( limit < 512 )) && limit=512
+  if [[ "${PHP_MEM_LIMIT_MB:-}" =~ ^[1-9][0-9]*$ ]]; then
+    printf '%s' "${PHP_MEM_LIMIT_MB}"
+    return 0
+  fi
+  local mb limit
+  mb="$(_lnmp_host_mem_mb)"
+  if _lnmp_has_local_db; then
+    limit=$(( mb * 20 / 100 ))
+    (( limit < 512 )) && limit=512
+    (( limit > 2048 )) && limit=2048
+  else
+    limit=$(( mb * 50 / 100 ))
+    (( limit < 512 )) && limit=512
+    (( limit > 4096 )) && limit=4096
+  fi
   printf '%s' "$limit"
+}
+
+_lnmp_auto_php_num_threads() {
+  local cpus mem_mb cap num
+  cpus="$(_lnmp_host_cpus)"
+  mem_mb="$(_lnmp_php_mem_limit_mb)"
+  cap=$(( mem_mb / 128 ))
+  (( cap > 16 )) && cap=16
+  (( cap < 2 )) && cap=2
+  num=$(( cpus * 2 ))
+  (( num < 2 )) && num=2
+  (( num > cap )) && num=$cap
+  printf '%s' "$num"
+}
+
+_lnmp_auto_php_max_threads() {
+  local num="${1:-}" mem_mb cap max_t
+  if [[ ! "$num" =~ ^[1-9][0-9]*$ ]]; then
+    num="$(_lnmp_auto_php_num_threads)"
+  fi
+  mem_mb="$(_lnmp_php_mem_limit_mb)"
+  cap=$(( mem_mb / 96 ))
+  (( cap > 64 )) && cap=64
+  (( cap < num )) && cap=$num
+  max_t=$(( num * 3 ))
+  (( max_t < num )) && max_t=$num
+  (( max_t > cap )) && max_t=$cap
+  printf '%s' "$max_t"
 }
 
 _compose_env_quote() {
