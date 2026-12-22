@@ -67,13 +67,30 @@ PHPUMASK
 _write_caddy_global() {
   mkdir -p "${DATA_DIR}/caddy/sites" "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config"
   chmod 0755 "${DATA_DIR}/caddy" "${DATA_DIR}/caddy/sites" 2>/dev/null || true
-  local _email=""
+  local _email="" _servers="" _frankenphp=""
   [[ -n "${ACME_EMAIL:-}" ]] && _email="	email ${ACME_EMAIL}
 "
+  if [[ "${CADDY_ENABLE_FULL_DUPLEX:-}" = "1" ]]; then
+    _servers="	servers {
+		enable_full_duplex
+	}
+"
+  fi
   if has_service "php"; then
+    if [[ -n "${FRANKENPHP_NUM_THREADS:-}" || -n "${FRANKENPHP_MAX_THREADS:-}" ]]; then
+      _frankenphp="	frankenphp {
+"
+      [[ -n "${FRANKENPHP_NUM_THREADS:-}" ]] && _frankenphp+="		num_threads ${FRANKENPHP_NUM_THREADS}
+"
+      [[ -n "${FRANKENPHP_MAX_THREADS:-}" ]] && _frankenphp+="		max_threads ${FRANKENPHP_MAX_THREADS}
+"
+      _frankenphp+="	}"
+    else
+      _frankenphp="	frankenphp"
+    fi
     cat > "${DATA_DIR}/caddy/Caddyfile" <<CADDY
 {
-${_email}	frankenphp
+${_email}${_servers}${_frankenphp}
 }
 
 import /etc/caddy/sites/*.caddy
@@ -81,7 +98,7 @@ CADDY
   else
     cat > "${DATA_DIR}/caddy/Caddyfile" <<CADDY
 {
-${_email}}
+${_email}${_servers}}
 
 import /etc/caddy/sites/*.caddy
 CADDY
@@ -225,6 +242,34 @@ _write_compose_env() {
       if has_service "redis"; then
         printf 'REDIS_PASSWORD=%s\n' "$q_redis"
         printf 'REDISCLI_AUTH=%s\n' "$q_redis"
+      fi
+    } > "$f"
+    chmod 0600 "$f"
+  )
+}
+
+_mercure_has_keys() {
+  [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" || -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]]
+}
+
+# 独立 mercure.env：仅含 Mercure JWT 密钥，严禁将 compose.env（含 DB/Redis 根密码）挂给 lnmp-php
+_write_mercure_env() {
+  local f="${DATA_DIR}/mercure.env"
+  if ! _mercure_has_keys; then
+    rm -f "$f"
+    return 0
+  fi
+  [[ "${MERCURE_PUBLISHER_JWT_KEY:-}" != *$'\n'* && "${MERCURE_PUBLISHER_JWT_KEY:-}" != *$'\r'* ]] || die "MERCURE_PUBLISHER_JWT_KEY 不能包含换行符"
+  [[ "${MERCURE_SUBSCRIBER_JWT_KEY:-}" != *$'\n'* && "${MERCURE_SUBSCRIBER_JWT_KEY:-}" != *$'\r'* ]] || die "MERCURE_SUBSCRIBER_JWT_KEY 不能包含换行符"
+  mkdir -p "${DATA_DIR}"
+  (
+    umask 077
+    {
+      if [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" ]]; then
+        printf 'MERCURE_PUBLISHER_JWT_KEY=%s\n' "${MERCURE_PUBLISHER_JWT_KEY}"
+      fi
+      if [[ -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]]; then
+        printf 'MERCURE_SUBSCRIBER_JWT_KEY=%s\n' "${MERCURE_SUBSCRIBER_JWT_KEY}"
       fi
     } > "$f"
     chmod 0600 "$f"
@@ -524,6 +569,10 @@ _lnmp_restore_special_perms() {
   fi
 
   [[ -f "${DATA_DIR}/compose.env" ]] && chmod 0600 "${DATA_DIR}/compose.env"
+  if [[ -f "${DATA_DIR}/mercure.env" ]]; then
+    chown root:root "${DATA_DIR}/mercure.env" 2>/dev/null || true
+    chmod 0600 "${DATA_DIR}/mercure.env"
+  fi
   [[ -f "${DATA_DIR}/redis-docker/lnmp-redis.conf" ]] && chmod 0600 "${DATA_DIR}/redis-docker/lnmp-redis.conf"
 
   if [[ -d "${DATA_DIR}/postgres" ]]; then
@@ -647,7 +696,7 @@ _php_service_yaml() {
   cname="$(_php_container_name "$ver")"
   volname="$(_php_ext_vol_local "$ver")"
   confd_vol="$(_php_confd_vol_local "$ver")"
-  local vol_caddy="" ports="" cap="" php_mem group_add="" dgid
+  local vol_caddy="" ports="" cap="" php_mem group_add="" dgid php_env_file=""
   php_mem="$(_lnmp_php_mem_limit_mb)"
   dgid="$(_lnmp_devops_gid)"
   if [[ -n "$dgid" && "$dgid" != "33" ]]; then
@@ -668,6 +717,11 @@ ${php_env}"
       - ${DATA_DIR}/ssl:/ssl:ro"
     php_env+="      - ACME_EMAIL=${ACME_EMAIL}
 "
+    if _mercure_has_keys; then
+      php_env_file="
+    env_file:
+      - ${DATA_DIR}/mercure.env"
+    fi
   else
     vol_caddy="      - ${DATA_DIR}/caddy/Caddyfile.internal:/etc/caddy/Caddyfile:ro
       - ${DATA_DIR}/${sub}/caddy-data:/data
@@ -689,7 +743,7 @@ ${php_env}"
       - ${DATA_DIR}/${sub}/conf.d/lnmp-umask.php:/usr/local/etc/php/lnmp-umask.php:ro
       - ${DATA_DIR}/${sub}/composer-cache:/tmp/composer-cache
       - ${volname}:/usr/local/lib/php/extensions
-${vol_caddy}"
+${vol_caddy}${php_env_file}"
   if [[ -n "$php_env" ]]; then out+="
     environment:
 ${php_env}"; fi
@@ -729,6 +783,7 @@ lnmp_gen_compose() {
   fi
   _write_mysql_low_memory_conf
   _write_compose_env
+  _write_mercure_env
   _write_redis_conf
 
   local yaml="services:"

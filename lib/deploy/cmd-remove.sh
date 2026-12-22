@@ -29,6 +29,7 @@ cmd_remove() {
   remove_site_horizon "$DOMAIN"
 
   rm -f "${NGINX_CONF}/${DOMAIN}.sse-prefixes" 2>/dev/null || true
+  rm -f "${NGINX_CONF}/${DOMAIN}.mercure" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.php-version" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.site-type" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.frontend-root" 2>/dev/null || true

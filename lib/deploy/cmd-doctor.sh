@@ -1234,6 +1234,70 @@ _doctor_check_site_env_secret_perms() {
   fi
 }
 
+_doctor_check_laravel_mercure() {
+  local dom="$1" site_dir="${WWW_ROOT}/${1}"
+  declare -F _site_mercure_enabled >/dev/null 2>&1 || return 0
+  _site_mercure_enabled "$dom" || return 0
+
+  local cf envfile has_caddy=0 host_pub="" host_sub="" site_pub="" site_sub="" did_fix=0
+  cf="$(site_caddy_file "$dom")"
+  envfile="${site_dir}/.env"
+  [[ -f "$cf" ]] && grep -Fq "handle /.well-known/mercure" "$cf" 2>/dev/null && has_caddy=1
+
+  host_pub="$(_laravel_mercure_read_host_key "MERCURE_PUBLISHER_JWT_KEY")"
+  host_sub="$(_laravel_mercure_read_host_key "MERCURE_SUBSCRIBER_JWT_KEY")"
+
+  if [[ -f "$envfile" && -r "$envfile" ]]; then
+    site_pub="$(_env_get_key "$envfile" "MERCURE_PUBLISHER_JWT_KEY")"
+    site_sub="$(_env_get_key "$envfile" "MERCURE_SUBSCRIBER_JWT_KEY")"
+  fi
+
+  if [[ "${DOCTOR_FIX:-0}" = "1" && -n "$host_pub" && -n "$host_sub" && -f "$envfile" ]]; then
+    if [[ -z "$site_pub" || -z "$site_sub" ]]; then
+      _doctor_run_quiet _laravel_sync_mercure_env "$dom"
+      site_pub="$(_env_get_key "$envfile" "MERCURE_PUBLISHER_JWT_KEY")"
+      site_sub="$(_env_get_key "$envfile" "MERCURE_SUBSCRIBER_JWT_KEY")"
+      if [[ -n "$site_pub" && -n "$site_sub" ]]; then
+        did_fix=1
+      fi
+    fi
+  fi
+
+  local -a issues=()
+  local hint=""
+  if [[ "$has_caddy" -ne 1 ]]; then
+    issues+=("${cf} 缺少 handle /.well-known/mercure")
+    hint="deploy-site.sh config --domain=${dom} --mercure=y"
+  fi
+  if [[ -z "$host_pub" || -z "$host_sub" ]]; then
+    issues+=("宿主机未配置 MERCURE_PUBLISHER_JWT_KEY / MERCURE_SUBSCRIBER_JWT_KEY（或 ${DATA_DIR}/mercure.env 未就绪）")
+    hint="sudo lnmp-init config set MERCURE_PUBLISHER_JWT_KEY=auto && sudo lnmp-init config set MERCURE_SUBSCRIBER_JWT_KEY=auto && sudo lnmp-init update lnmp --no-pull"
+  fi
+  if [[ ! -f "$envfile" ]]; then
+    issues+=("站点缺少 ${envfile}")
+  elif [[ -z "$site_pub" || -z "$site_sub" ]]; then
+    issues+=("站点 .env 缺少 MERCURE_PUBLISHER_JWT_KEY / MERCURE_SUBSCRIBER_JWT_KEY")
+    [[ -n "$hint" ]] || hint="deploy-site.sh doctor --domain=${dom} --fix"
+  fi
+
+  if [[ ${#issues[@]} -eq 0 ]]; then
+    if [[ "$did_fix" -eq 1 ]]; then
+      doctor_record fixed "laravel_mercure:${dom}" "Laravel Mercure 配置 (${dom})" \
+        "已自动将宿主机 Mercure 密钥与 URL 补齐写入 ${envfile}"
+    else
+      doctor_record ok "laravel_mercure:${dom}" "Laravel Mercure 配置 (${dom})" \
+        "Caddy 路由、宿主机密钥与站点 .env 均已就绪"
+    fi
+  else
+    local msg="" _it
+    for _it in "${issues[@]}"; do
+      msg="${msg:+${msg}; }${_it}"
+    done
+    doctor_record warn "laravel_mercure:${dom}" "Laravel Mercure 配置不完整 (${dom})" \
+      "$msg" "${hint:-deploy-site.sh doctor --domain=${dom} --fix}"
+  fi
+}
+
 _doctor_check_site_runtime() {
   local dom="$1" docker_up="${2:-0}"
   local site_dir="${WWW_ROOT}/${dom}" st
@@ -1251,6 +1315,7 @@ _doctor_check_site_runtime() {
           "缺少 ${site_dir}/.env" "deploy-site.sh update --domain=${dom}"
       fi
       _doctor_check_site_env_secret_perms "$dom" "laravel"
+      _doctor_check_laravel_mercure "$dom"
 
       if _doctor_laravel_dir_web_writable "${site_dir}/storage" \
         && _doctor_laravel_dir_web_writable "${site_dir}/bootstrap/cache"; then

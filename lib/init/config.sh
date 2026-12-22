@@ -26,6 +26,9 @@ conf_load() {
   PHP_IMAGE="${PHP_IMAGE:-}"
   EXTRA_PHP_VERSIONS="${EXTRA_PHP_VERSIONS:-}"
   PHP_EXTENSIONS="${PHP_EXTENSIONS:-pdo_mysql,opcache,mysqli,curl,gd,xml,dom,pcntl,bcmath,sockets,mbstring,zip,exif,intl,fileinfo,redis}"
+  CADDY_ENABLE_FULL_DUPLEX="${CADDY_ENABLE_FULL_DUPLEX:-}"
+  FRANKENPHP_NUM_THREADS="${FRANKENPHP_NUM_THREADS:-}"
+  FRANKENPHP_MAX_THREADS="${FRANKENPHP_MAX_THREADS:-}"
   ACME_EMAIL="${ACME_EMAIL:-}"
   SSH_PORT="${SSH_PORT:-22}"
   ROOT_LOGIN="${ROOT_LOGIN:-prohibit-password}"
@@ -47,6 +50,8 @@ conf_load() {
   MYSQL_ROOT_PWD="${MYSQL_ROOT_PWD:-}"
   POSTGRES_PWD="${POSTGRES_PWD:-}"
   REDIS_PASSWORD="${REDIS_PASSWORD:-}"
+  MERCURE_PUBLISHER_JWT_KEY="${MERCURE_PUBLISHER_JWT_KEY:-}"
+  MERCURE_SUBSCRIBER_JWT_KEY="${MERCURE_SUBSCRIBER_JWT_KEY:-}"
   if [[ -f "$_conf" ]]; then
     if [[ -r "$_conf" ]]; then
       # shellcheck disable=SC1090
@@ -165,6 +170,9 @@ conf_save() {
       _conf_assign PHP_IMAGE "${PHP_IMAGE:-}"
       _conf_assign EXTRA_PHP_VERSIONS "${EXTRA_PHP_VERSIONS}"
       _conf_assign PHP_EXTENSIONS "${PHP_EXTENSIONS}"
+      _conf_assign CADDY_ENABLE_FULL_DUPLEX "${CADDY_ENABLE_FULL_DUPLEX:-}"
+      _conf_assign FRANKENPHP_NUM_THREADS "${FRANKENPHP_NUM_THREADS:-}"
+      _conf_assign FRANKENPHP_MAX_THREADS "${FRANKENPHP_MAX_THREADS:-}"
       _conf_assign ACME_EMAIL "${ACME_EMAIL}"
       _conf_assign ACME_SSL_DNS_DEFAULT "${ACME_SSL_DNS_DEFAULT}"
       _conf_assign SSH_PORT "${SSH_PORT}"
@@ -209,6 +217,8 @@ secrets_save() {
       _conf_assign MYSQL_ROOT_PWD "${MYSQL_ROOT_PWD:-}"
       _conf_assign POSTGRES_PWD "${POSTGRES_PWD:-}"
       _conf_assign REDIS_PASSWORD "${REDIS_PASSWORD:-}"
+      _conf_assign MERCURE_PUBLISHER_JWT_KEY "${MERCURE_PUBLISHER_JWT_KEY:-}"
+      _conf_assign MERCURE_SUBSCRIBER_JWT_KEY "${MERCURE_SUBSCRIBER_JWT_KEY:-}"
     } > "$tmp"
   )
   chown root:root "$tmp" 2>/dev/null || true

@@ -17,7 +17,7 @@ _deploy_log_safe_slug() {
 
 _redact_cli_secret_flag() {
   case "$1" in
-    --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--db-pwd|--db-password|--webhook-secret|--webhook-notify-url|--github-token|--gitee-token|--ssl-dns-token|--cf-token|--ali-key|--ali-secret|--aws-secret-key|--tencent-secret-key|--gd-secret|--dp-key|--webhook-github-token|--webhook-gitee-token|--aws-access-key|--tencent-secret-id|--gd-key|--env)
+    --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--db-pwd|--db-password|--webhook-secret|--webhook-notify-url|--github-token|--gitee-token|--ssl-dns-token|--cf-token|--ali-key|--ali-secret|--aws-secret-key|--tencent-secret-key|--gd-secret|--dp-key|--webhook-github-token|--webhook-gitee-token|--aws-access-key|--tencent-secret-id|--gd-key|--mercure-publisher-key|--mercure-subscriber-key|--env)
       return 0
       ;;
   esac
@@ -39,6 +39,11 @@ _redact_cli_argv() {
       continue
     fi
     case "$tok" in
+      MERCURE_PUBLISHER_JWT_KEY=*|MERCURE_SUBSCRIBER_JWT_KEY=*)
+        key="${tok%%=*}"
+        out+="${key}=*** "
+        continue
+        ;;
       --*=*)
         key="${tok%%=*}"
         if _redact_cli_secret_flag "$key"; then
@@ -98,6 +103,12 @@ _redact_cli_args() {
       esac
     fi
     case "$tok" in
+      MERCURE_PUBLISHER_JWT_KEY=*|MERCURE_SUBSCRIBER_JWT_KEY=*)
+        key="${tok%%=*}"
+        out+="${key}=*** "
+        swallow_cont=1
+        continue
+        ;;
       --*=*)
         key="${tok%%=*}"
         if _redact_cli_secret_flag "$key"; then

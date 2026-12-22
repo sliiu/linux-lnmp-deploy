@@ -13,6 +13,44 @@ _redis_queue_available() {
   container_ok "lnmp-redis"
 }
 
+_laravel_mercure_read_host_key() {
+  local key_name="$1" val="" menv="${DATA_DIR}/mercure.env"
+  case "$key_name" in
+    MERCURE_PUBLISHER_JWT_KEY) val="${MERCURE_PUBLISHER_JWT_KEY:-}" ;;
+    MERCURE_SUBSCRIBER_JWT_KEY) val="${MERCURE_SUBSCRIBER_JWT_KEY:-}" ;;
+    *) return 1 ;;
+  esac
+  if [[ -z "$val" && -f "$menv" && -r "$menv" ]]; then
+    val="$(_env_get_key "$menv" "$key_name" 2>/dev/null || true)"
+  fi
+  printf '%s' "$val"
+}
+
+_laravel_sync_mercure_env() {
+  local domain="$1"
+  declare -F _site_mercure_enabled >/dev/null 2>&1 || return 0
+  _site_mercure_enabled "$domain" || return 0
+  local envfile="${WWW_ROOT}/${domain}/.env"
+  [[ -f "$envfile" ]] || return 0
+
+  env_set "MERCURE_URL" "https://${domain}/.well-known/mercure" "$envfile"
+  env_set "MERCURE_PUBLIC_URL" "https://${domain}/.well-known/mercure" "$envfile"
+
+  local pub_key sub_key
+  pub_key="$(_laravel_mercure_read_host_key "MERCURE_PUBLISHER_JWT_KEY")"
+  sub_key="$(_laravel_mercure_read_host_key "MERCURE_SUBSCRIBER_JWT_KEY")"
+  [[ -n "$pub_key" ]] && env_set "MERCURE_PUBLISHER_JWT_KEY" "$pub_key" "$envfile"
+  [[ -n "$sub_key" ]] && env_set "MERCURE_SUBSCRIBER_JWT_KEY" "$sub_key" "$envfile"
+
+  chown "${DEVOPS_USER}:${PHP_C_GID}" "$envfile" 2>/dev/null || chown "${DEVOPS_USER}:$(_devops_primary_group)" "$envfile" 2>/dev/null || true
+  chmod 640 "$envfile" 2>/dev/null || true
+  _laravel_acl_usable "$envfile" r || true
+
+  if [[ -z "$pub_key" || -z "$sub_key" ]]; then
+    warn "宿主机尚未配置 Mercure JWT 密钥，站点 ${domain} 的 .env 缺少 MERCURE_*_JWT_KEY；请执行: sudo lnmp-init config set MERCURE_PUBLISHER_JWT_KEY=auto && sudo lnmp-init config set MERCURE_SUBSCRIBER_JWT_KEY=auto && sudo lnmp-init update lnmp --no-pull"
+  fi
+}
+
 setup_laravel() {
   local domain="$1"
   local site_dir="${WWW_ROOT}/${domain}"
@@ -119,6 +157,9 @@ setup_laravel() {
   # 写 public/storage 软链：以 devops 运行，public/ 对 Web 33 保持只读
   docker_php_artisan_devops "$domain" storage:link --force 2>/dev/null \
     || docker_php_artisan_devops "$domain" storage:link 2>/dev/null || true
+
+  # 同步 Mercure .env（在 optimize 之前写入，确保 config:cache 生效）
+  _laravel_sync_mercure_env "$domain"
 
   # 运行期 artisan（33:33）之前：代码树与 .env 对 33 可读，storage / bootstrap/cache 对 33 可写
   fix_site_readable_for_nginx "$domain" "laravel" ""

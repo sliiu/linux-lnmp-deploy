@@ -36,7 +36,7 @@ _site_conf_format_val() {
 _site_conf_is_secret_key() {
   local k="${1:-}"
   case "$k" in
-    DB_PWD|DB_PASSWORD|REDIS_PWD|REDIS_PASSWORD|MYSQL_ROOT_PWD|POSTGRES_PWD|WEBHOOK_SECRET|WEBHOOK_GITHUB_TOKEN|WEBHOOK_GITEE_TOKEN|WEBHOOK_SITE_GITHUB_TOKEN|WEBHOOK_SITE_GITEE_TOKEN|CF_TOKEN|ALI_KEY|ALI_SECRET|DP_ID|DP_KEY|GD_KEY|GD_SECRET|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|TENCENT_SECRET_ID|TENCENT_SECRET_KEY|APP_KEY|*PASSWORD*|*SECRET*|*TOKEN*)
+    DB_PWD|DB_PASSWORD|REDIS_PWD|REDIS_PASSWORD|MYSQL_ROOT_PWD|POSTGRES_PWD|MERCURE_PUBLISHER_JWT_KEY|MERCURE_SUBSCRIBER_JWT_KEY|*_JWT_KEY|WEBHOOK_SECRET|WEBHOOK_GITHUB_TOKEN|WEBHOOK_GITEE_TOKEN|WEBHOOK_SITE_GITHUB_TOKEN|WEBHOOK_SITE_GITEE_TOKEN|CF_TOKEN|ALI_KEY|ALI_SECRET|DP_ID|DP_KEY|GD_KEY|GD_SECRET|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|TENCENT_SECRET_ID|TENCENT_SECRET_KEY|APP_KEY|*PASSWORD*|*SECRET*|*TOKEN*)
       return 0
       ;;
   esac
@@ -169,6 +169,17 @@ site_conf_render() {
       printf 'PHP_VERSION=%s\n' "$(_site_conf_format_val "$phpv")"
       printf 'APP_NAME=%s\n' "$(_site_conf_format_val "${app_n:-Laravel}")"
       printf 'SSE_PREFIXES=%s\n' "$(_site_conf_format_val "$sse_raw")"
+      local mercure_yn="n" mercure_cors="" mercure_compat="8"
+      if declare -F _site_mercure_enabled >/dev/null 2>&1 && _site_mercure_enabled "$domain"; then
+        mercure_yn="y"
+        mercure_cors="$(_site_mercure_cors_origins "$domain")"
+        mercure_compat="$(_site_mercure_compat "$domain")"
+      fi
+      printf 'MERCURE=%s\n' "$(_site_conf_format_val "$mercure_yn")"
+      if [[ "$mercure_yn" = "y" ]]; then
+        printf 'MERCURE_CORS=%s\n' "$(_site_conf_format_val "$mercure_cors")"
+        printf 'MERCURE_COMPAT=%s\n' "$(_site_conf_format_val "$mercure_compat")"
+      fi
       printf 'ADD_CRONTAB=%s\n' "$(_site_conf_format_val "$cron_yn")"
       printf 'NEED_HORIZON=%s\n' "$(_site_conf_format_val "$hz_yn")"
       printf 'REDIS_HOST=%s\n' "$(_site_conf_format_val "${r_host:-redis}")"
@@ -365,7 +376,19 @@ site_conf_parse_file() {
         ;;
       SSE_PREFIXES)
         ;;
-      ADD_CRONTAB|NEED_HORIZON|NEED_DB|CREATE_DB|RUN_MIGRATE|RUN_SEED|FRONTEND_BUILD|PM2_BUILD|SPRING_BUILD|WEBHOOK_INCREMENTAL)
+      MERCURE_CORS)
+        if [[ -n "$val" && "$val" != "-" ]] && ! _validate_mercure_cors_origins "$val"; then
+          _SITE_CONF_PARSE_ERR="第 ${lno} 行 MERCURE_CORS 无效: ${val}"
+          return 1
+        fi
+        ;;
+      MERCURE_COMPAT)
+        if [[ -n "$val" && "$val" != "-" && ! "$val" =~ ^[1-9][0-9]?$ ]]; then
+          _SITE_CONF_PARSE_ERR="第 ${lno} 行 MERCURE_COMPAT 无效: ${val}（须为 1..99 的正整数）"
+          return 1
+        fi
+        ;;
+      MERCURE|ADD_CRONTAB|NEED_HORIZON|NEED_DB|CREATE_DB|RUN_MIGRATE|RUN_SEED|FRONTEND_BUILD|PM2_BUILD|SPRING_BUILD|WEBHOOK_INCREMENTAL)
         case "$val" in
           y|n) ;;
           *) _SITE_CONF_PARSE_ERR="第 ${lno} 行 ${raw_k} 仅支持 y|n（当前: ${val}）"; return 1 ;;
@@ -484,6 +507,9 @@ site_conf_load_into_cli_defaults() {
       PHP_VERSION)          SITE_PHP_VERSION="$v"; SITE_PHP_VERSION_CLI=1 ;;
       APP_NAME)             APP_NAME="$v"; APP_NAME_CLI=1 ;;
       SSE_PREFIXES)         SITE_SSE_PREFIXES="$v"; SITE_SSE_PREFIXES_CLI=1 ;;
+      MERCURE)              SITE_MERCURE="$v"; SITE_MERCURE_CLI=1 ;;
+      MERCURE_CORS)         SITE_MERCURE_CORS="$v"; SITE_MERCURE_CORS_CLI=1 ;;
+      MERCURE_COMPAT)       SITE_MERCURE_COMPAT="$v"; SITE_MERCURE_COMPAT_CLI=1 ;;
       ADD_CRONTAB)          ADD_CRONTAB="$v"; ADD_CRONTAB_CLI=1 ;;
       NEED_HORIZON)         NEED_HORIZON="$v"; NEED_HORIZON_CLI=1 ;;
       NEED_DB)              NEED_DB="$v" ;;

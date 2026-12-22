@@ -9,6 +9,9 @@ _site_config_has_mutating_flags() {
   [[ -n "${FROM_FILE:-}" \
     || "${SITE_PHP_VERSION_CLI:-0}" -eq 1 \
     || "${SITE_SSE_PREFIXES_CLI:-0}" -eq 1 \
+    || "${SITE_MERCURE_CLI:-0}" -eq 1 \
+    || "${SITE_MERCURE_CORS_CLI:-0}" -eq 1 \
+    || "${SITE_MERCURE_COMPAT_CLI:-0}" -eq 1 \
     || "${APP_NAME_CLI:-0}" -eq 1 \
     || "${REDIS_HOST_FROM_CLI:-0}" -eq 1 \
     || "${REDIS_PORT_FROM_CLI:-0}" -eq 1 \
@@ -110,14 +113,20 @@ _site_config_show() {
   local runtime_json=""
   case "$st" in
     laravel)
-      local phpv phpc sse cron_b="false" hz_b="false"
+      local phpv phpc sse cron_b="false" hz_b="false" merc_b="false" merc_cors="" merc_compat="8"
       phpv="$(_php_ver_resolved_for_site "$domain")"
       phpc="$(_php_container_for_site "$domain")"
       sse="$(_laravel_sse_prefixes_resolve "$domain" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
       site_has_crontab "$domain" && cron_b="true"
       site_has_horizon "$domain" && hz_b="true"
-      runtime_json="$(printf '{"php_version":"%s","php_container":"%s","sse_prefixes":"%s","crontab":%s,"horizon":%s}' \
-        "$(_json_escape "$phpv")" "$(_json_escape "$phpc")" "$(_json_escape "$sse")" "$cron_b" "$hz_b")"
+      if _site_mercure_enabled "$domain"; then
+        merc_b="true"
+        merc_cors="$(_site_mercure_cors_origins "$domain")"
+        merc_compat="$(_site_mercure_compat "$domain")"
+      fi
+      runtime_json="$(printf '{"php_version":"%s","php_container":"%s","sse_prefixes":"%s","crontab":%s,"horizon":%s,"mercure":%s,"mercure_cors":"%s","mercure_compat":"%s"}' \
+        "$(_json_escape "$phpv")" "$(_json_escape "$phpc")" "$(_json_escape "$sse")" "$cron_b" "$hz_b" \
+        "$merc_b" "$(_json_escape "$merc_cors")" "$(_json_escape "$merc_compat")")"
       ;;
     frontend)
       local fe_sub fe_b fe_bcmd
@@ -210,6 +219,14 @@ _site_config_show() {
     laravel)
       printf "  %-20s %s (%s)\n" "PHP 版本/容器" "$(_php_ver_resolved_for_site "$domain")" "$(_php_container_for_site "$domain")"
       printf "  %-20s %s\n" "SSE 前缀" "$(_laravel_sse_prefixes_resolve "$domain" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+      if _site_mercure_enabled "$domain"; then
+        local _mc_cors _mc_compat
+        _mc_cors="$(_site_mercure_cors_origins "$domain")"
+        _mc_compat="$(_site_mercure_compat "$domain")"
+        printf "  %-20s %s\n" "Mercure Hub" "已启用 (y, compat=${_mc_compat}${_mc_cors:+, cors=${_mc_cors}})"
+      else
+        printf "  %-20s %s\n" "Mercure Hub" "未启用 (n)"
+      fi
       printf "  %-20s %s\n" "定时任务 (cron)" "$(site_has_crontab "$domain" && printf '已启用 (y)' || printf '未启用 (n)')"
       printf "  %-20s %s\n" "Horizon 队列守护" "$(site_has_horizon "$domain" && printf '已启用 (y)' || printf '未启用 (n)')"
       ;;
@@ -280,6 +297,7 @@ _apply_site_config_tx() {
       prev_php="$(_php_ver_for_site "$domain")"
       apply_site_php_version_cli "$domain"
       apply_site_sse_prefixes_cli "$domain"
+      persist_site_mercure_config "$domain"
       cname="$(_php_container_for_site "$domain")"
 
       if [[ "${APP_NAME_CLI:-0}" -eq 1 || "${REDIS_HOST_FROM_CLI:-0}" -eq 1 \
@@ -340,6 +358,13 @@ _apply_site_config_tx() {
         chmod 640 "$envfile" 2>/dev/null || true
         _laravel_acl_usable "$envfile" r || true
         ok "已更新 Laravel .env (${envfile})"
+      fi
+
+      if _site_mercure_enabled "$domain" && [[ -f "$envfile" ]]; then
+        if [[ "${SITE_MERCURE_CLI:-0}" -eq 1 || "${SITE_MERCURE_CORS_CLI:-0}" -eq 1 || "${SITE_MERCURE_COMPAT_CLI:-0}" -eq 1 || "$env_changed" -eq 1 ]]; then
+          _laravel_sync_mercure_env "$domain"
+          env_changed=1
+        fi
       fi
 
       if [[ "$env_changed" -eq 1 ]]; then

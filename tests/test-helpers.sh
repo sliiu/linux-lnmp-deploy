@@ -90,6 +90,24 @@ redacted="$(_redact_cli_argv --mysql-pwd "secret with space" --domain=example.co
 [[ "$redacted" == *mykey123* ]] && { echo "FAIL: webhook notify url leaked in argv redact" >&2; fail=1; }
 [[ "$redacted" == *example.com* ]] || { echo "FAIL: domain missing after argv redact" >&2; fail=1; }
 
+redacted_mercure_args="$(_redact_cli_args "--mercure-publisher-key=pubSecretKey123456789012345678901234 --mercure-subscriber-key subSecretKey123456789012345678901234 MERCURE_PUBLISHER_JWT_KEY=pubJwtKey123456789012345678901234 MERCURE_SUBSCRIBER_JWT_KEY=subJwtKey123456789012345678901234 --domain=mercure.example.com")"
+for leaked in pubSecretKey subSecretKey pubJwtKey subJwtKey; do
+  if [[ "$redacted_mercure_args" == *"$leaked"* ]]; then
+    echo "FAIL: mercure secret leaked in _redact_cli_args: ${redacted_mercure_args}" >&2
+    fail=1
+  fi
+done
+[[ "$redacted_mercure_args" == *"--domain=mercure.example.com"* ]] || { echo "FAIL: domain missing after mercure args redact" >&2; fail=1; }
+
+redacted_mercure_argv="$(_redact_cli_argv --mercure-publisher-key "pubArgvKey123456789012345678901234" --mercure-subscriber-key=subArgvKey123456789012345678901234 "MERCURE_PUBLISHER_JWT_KEY=pubJwtArgv123456789012345678901234" "MERCURE_SUBSCRIBER_JWT_KEY=subJwtArgv123456789012345678901234" --domain=mercure.example.com)"
+for leaked in pubArgvKey subArgvKey pubJwtArgv subJwtArgv; do
+  if [[ "$redacted_mercure_argv" == *"$leaked"* ]]; then
+    echo "FAIL: mercure secret leaked in _redact_cli_argv: ${redacted_mercure_argv}" >&2
+    fail=1
+  fi
+done
+[[ "$redacted_mercure_argv" == *"--domain=mercure.example.com"* ]] || { echo "FAIL: domain missing after mercure argv redact" >&2; fail=1; }
+
 log_redacted="$(printf '%s\n' \
   'Authorization: Bearer ghp_SUPERSECRETTOKEN123' \
   'authorization: basic dXNlcjpwYXNz' \

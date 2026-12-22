@@ -1305,6 +1305,184 @@ MOCK
 assert_ok "P0-1/P1-1/P1-3/P1-5/P2-2/P2-3/P2-9/P2-17/P2-18 LNMP compose, SSL, logrotate & PM2 regressions" \
   _test_perm_audit_lnmp_and_pm2
 
+# ── 11. FrankenPHP 线程池 / enable_full_duplex / 独立 mercure.env / config set 与 doctor 检查 ──
+_test_frankenphp_mercure_support() {
+  local mbox="${TMP_ROOT}/mercure_box"
+  mkdir -p "${mbox}/data" "${mbox}/etc"
+  (
+    set -euo pipefail
+    . "${ROOT}/lib/init/config.sh"
+    . "${ROOT}/lib/init/lnmp.sh"
+    . "${ROOT}/lib/init/doctor.sh"
+
+    local conf="${mbox}/etc/lnmp-env.conf"
+    local sec="${mbox}/etc/lnmp-secrets.conf"
+    DATA_DIR="${mbox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    CONTAINER_WWW="${DATA_DIR}/www"
+    DEVOPS_USER="$(id -un)"
+    LNMP_SERVICES="php,mysql,redis"
+    PHP_VERSION="8.3"
+    EXTRA_PHP_VERSIONS="8.4"
+    PHP_EXTENSIONS="pdo_mysql,opcache,redis"
+    MYSQL_IMAGE="mysql:8.0.40"
+    REDIS_IMAGE="redis:7.4.2-alpine"
+    CADDY_IMAGE="caddy:2.9.1-alpine"
+    ACME_EMAIL="ops@example.com"
+    MYSQL_ROOT_PWD="MysqlRootSecret123"
+    REDIS_PASSWORD="RedisRootSecret123"
+    CADDY_ENABLE_FULL_DUPLEX=""
+    FRANKENPHP_NUM_THREADS=""
+    FRANKENPHP_MAX_THREADS=""
+    MERCURE_PUBLISHER_JWT_KEY=""
+    MERCURE_SUBSCRIBER_JWT_KEY=""
+
+    # 1) 默认空配置：Caddyfile 仅含裸 frankenphp，无 servers/threads 块；无 mercure.env；php 不挂 env_file
+    lnmp_gen_compose
+    grep -q $'^\tfrankenphp$' "${DATA_DIR}/caddy/Caddyfile" || exit 11
+    ! grep -q 'enable_full_duplex' "${DATA_DIR}/caddy/Caddyfile" || exit 12
+    ! grep -q 'num_threads' "${DATA_DIR}/caddy/Caddyfile" || exit 13
+    ! grep -q 'max_threads' "${DATA_DIR}/caddy/Caddyfile" || exit 14
+    [[ ! -e "${DATA_DIR}/mercure.env" ]] || exit 15
+
+    # 2) 开启 full_duplex + 线程池 + 独立 mercure.env：校验 Caddyfile、0600 权限与主/副 php 容器隔离
+    CADDY_ENABLE_FULL_DUPLEX="1"
+    FRANKENPHP_NUM_THREADS="16"
+    FRANKENPHP_MAX_THREADS="64"
+    MERCURE_PUBLISHER_JWT_KEY="PubJwtKey_0123456789abcdef0123456789abcdef"
+    MERCURE_SUBSCRIBER_JWT_KEY="SubJwtKey_0123456789abcdef0123456789abcdef"
+    lnmp_gen_compose
+
+    grep -q $'^\tservers {$' "${DATA_DIR}/caddy/Caddyfile" || exit 21
+    grep -q $'^\t\tenable_full_duplex$' "${DATA_DIR}/caddy/Caddyfile" || exit 22
+    grep -q $'^\tfrankenphp {$' "${DATA_DIR}/caddy/Caddyfile" || exit 23
+    grep -q $'^\t\tnum_threads 16$' "${DATA_DIR}/caddy/Caddyfile" || exit 24
+    grep -q $'^\t\tmax_threads 64$' "${DATA_DIR}/caddy/Caddyfile" || exit 25
+
+    [[ -f "${DATA_DIR}/mercure.env" ]] || exit 26
+    [[ "$(file_mode "${DATA_DIR}/mercure.env")" = "600" ]] || exit 27
+    grep -qxF "MERCURE_PUBLISHER_JWT_KEY=${MERCURE_PUBLISHER_JWT_KEY}" "${DATA_DIR}/mercure.env" || exit 28
+    grep -qxF "MERCURE_SUBSCRIBER_JWT_KEY=${MERCURE_SUBSCRIBER_JWT_KEY}" "${DATA_DIR}/mercure.env" || exit 29
+    ! grep -q 'MYSQL_ROOT_PASSWORD' "${DATA_DIR}/mercure.env" || exit 30
+    ! grep -q 'REDIS_PASSWORD' "${DATA_DIR}/mercure.env" || exit 31
+
+    # 校验 docker-compose.yml：主 php 仅挂 mercure.env 绝不挂 compose.env；额外 php84 不挂任何 env_file
+    python3 - "$COMPOSE_FILE" "${DATA_DIR}/mercure.env" <<'PY' || exit 32
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+mercure_path = sys.argv[2]
+
+def extract_block(svc):
+    m = re.search(rf'(?m)^  {svc}:\n(.*?)(?=^  \S|^networks:|\Z)', text, re.S)
+    assert m, f"missing service {svc}"
+    return m.group(1)
+
+php_blk = extract_block("php")
+php84_blk = extract_block("php84")
+assert f"- {mercure_path}" in php_blk, php_blk
+assert "env_file:" in php_blk, php_blk
+assert "compose.env" not in php_blk, php_blk
+assert "env_file:" not in php84_blk, php84_blk
+assert "mercure.env" not in php84_blk, php84_blk
+assert "compose.env" not in php84_blk, php84_blk
+PY
+
+    # 3) _lnmp_restore_special_perms 与 doctor 检查 mercure.env 权限漂移并自动收紧为 0600
+    chmod 0644 "${DATA_DIR}/mercure.env"
+    _lnmp_restore_special_perms
+    [[ "$(file_mode "${DATA_DIR}/mercure.env")" = "600" ]] || exit 33
+
+    chmod 0644 "${DATA_DIR}/mercure.env"
+    DOCTOR_JSON=1
+    DOCTOR_FIX=0
+    doctor_reset
+    _doctor_check_lnmp_perms "$DATA_DIR" "${mbox}/etc" 1
+    [[ "${DOCTOR_FAIL_COUNT:-0}" -ge 1 ]] || exit 34
+
+    DOCTOR_JSON=1
+    DOCTOR_FIX=1
+    doctor_reset
+    _doctor_check_lnmp_perms "$DATA_DIR" "${mbox}/etc" 1
+    [[ "$(file_mode "${DATA_DIR}/mercure.env")" = "600" ]] || exit 35
+    [[ "${DOCTOR_FIXED_COUNT:-0}" -ge 1 ]] || exit 36
+
+    # 4) 清空 Mercure 密钥后重生成编排自动清理 mercure.env
+    MERCURE_PUBLISHER_JWT_KEY=""
+    MERCURE_SUBSCRIBER_JWT_KEY=""
+    lnmp_gen_compose
+    [[ ! -e "${DATA_DIR}/mercure.env" ]] || exit 37
+
+    # 5) lnmp-init config set/get/list 校验、auto 48 位密钥生成、脱敏与生效提示
+    local set_out list_txt list_json
+    set_out="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" \
+      bash "${ROOT}/init.sh" config set \
+        CADDY_ENABLE_FULL_DUPLEX=1 \
+        FRANKENPHP_NUM_THREADS=16 \
+        FRANKENPHP_MAX_THREADS=64 \
+        MERCURE_PUBLISHER_JWT_KEY=auto \
+        MERCURE_SUBSCRIBER_JWT_KEY=auto \
+        --no-apply)"
+    [[ "$set_out" == *"sudo lnmp-init update lnmp --no-pull"* ]] || exit 41
+
+    local saved_pub saved_sub
+    saved_pub="$(_conf_get "$sec" MERCURE_PUBLISHER_JWT_KEY)"
+    saved_sub="$(_conf_get "$sec" MERCURE_SUBSCRIBER_JWT_KEY)"
+    [[ ${#saved_pub} -eq 48 && "$saved_pub" =~ ^[A-Za-z0-9]{48}$ ]] || exit 42
+    [[ ${#saved_sub} -eq 48 && "$saved_sub" =~ ^[A-Za-z0-9]{48}$ ]] || exit 43
+    ! grep -q "$saved_pub" "$conf" || exit 44
+    ! grep -q "$saved_sub" "$conf" || exit 45
+
+    [[ "$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config get CADDY_ENABLE_FULL_DUPLEX)" = "1" ]] || exit 46
+    [[ "$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config get FRANKENPHP_NUM_THREADS)" = "16" ]] || exit 47
+    [[ "$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config get FRANKENPHP_MAX_THREADS)" = "64" ]] || exit 48
+
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config get MERCURE_PUBLISHER_JWT_KEY >/dev/null 2>&1 || exit 49
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config get MERCURE_SUBSCRIBER_JWT_KEY >/dev/null 2>&1 || exit 50
+
+    list_txt="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config list)"
+    [[ "$list_txt" == *"MERCURE_PUBLISHER_JWT_KEY"* && "$list_txt" == *"<已设置>"* ]] || exit 51
+    [[ "$list_txt" != *"$saved_pub"* && "$list_txt" != *"$saved_sub"* ]] || exit 52
+
+    list_json="$(LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config list --json)"
+    python3 - "$list_json" "$saved_pub" "$saved_sub" <<'PY' || exit 53
+import json, sys
+raw, pub, sub = sys.argv[1:4]
+assert pub not in raw and sub not in raw
+d = json.loads(raw)
+assert d["config"]["CADDY_ENABLE_FULL_DUPLEX"] == "1"
+assert d["config"]["FRANKENPHP_NUM_THREADS"] == "16"
+assert d["config"]["FRANKENPHP_MAX_THREADS"] == "64"
+assert d["secrets_configured"]["MERCURE_PUBLISHER_JWT_KEY"] is True
+assert d["secrets_configured"]["MERCURE_SUBSCRIBER_JWT_KEY"] is True
+PY
+
+    # 参数校验拦截：非法值、max < num、短密钥、含引号密钥
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set CADDY_ENABLE_FULL_DUPLEX=2 --no-apply >/dev/null 2>&1 || exit 54
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set FRANKENPHP_NUM_THREADS=0 --no-apply >/dev/null 2>&1 || exit 55
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set FRANKENPHP_MAX_THREADS=2048 --no-apply >/dev/null 2>&1 || exit 56
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set FRANKENPHP_NUM_THREADS=32 FRANKENPHP_MAX_THREADS=16 --no-apply >/dev/null 2>&1 || exit 57
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set MERCURE_PUBLISHER_JWT_KEY=too_short_key --no-apply >/dev/null 2>&1 || exit 58
+    ! LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" bash "${ROOT}/init.sh" config set "MERCURE_SUBSCRIBER_JWT_KEY=bad'quote_012345678901234567890123456789" --no-apply >/dev/null 2>&1 || exit 59
+
+    # 通过 - 清空配置并验证落盘
+    LNMP_CONF_FILE="$conf" LNMP_SECRETS_FILE="$sec" LNMP_DATA_DIR="$DATA_DIR" \
+      bash "${ROOT}/init.sh" config set \
+        CADDY_ENABLE_FULL_DUPLEX=0 \
+        FRANKENPHP_NUM_THREADS=- \
+        FRANKENPHP_MAX_THREADS=- \
+        MERCURE_PUBLISHER_JWT_KEY=- \
+        MERCURE_SUBSCRIBER_JWT_KEY=- \
+        --no-apply >/dev/null
+    [[ "$(_conf_get "$conf" CADDY_ENABLE_FULL_DUPLEX)" = "0" ]] || exit 60
+    [[ -z "$(_conf_get "$conf" FRANKENPHP_NUM_THREADS)" ]] || exit 61
+    [[ -z "$(_conf_get "$conf" FRANKENPHP_MAX_THREADS)" ]] || exit 62
+    [[ -z "$(_conf_get "$sec" MERCURE_PUBLISHER_JWT_KEY)" ]] || exit 63
+    [[ -z "$(_conf_get "$sec" MERCURE_SUBSCRIBER_JWT_KEY)" ]] || exit 64
+  )
+}
+assert_ok "FrankenPHP threads/full-duplex, isolated mercure.env, config set/get/list & doctor checks" \
+  _test_frankenphp_mercure_support
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

@@ -26,7 +26,7 @@ print("".join(secrets.choice(alphabet) for _ in range(n)), end="")
 
 _init_config_is_secret_key() {
   case "${1:-}" in
-    MYSQL_ROOT_PWD|POSTGRES_PWD|REDIS_PASSWORD|REDIS_PWD|DEVOPS_PWD|WHEEL_PWD|*_PWD|*PASSWORD*|*SECRET*)
+    MYSQL_ROOT_PWD|POSTGRES_PWD|REDIS_PASSWORD|REDIS_PWD|DEVOPS_PWD|WHEEL_PWD|MERCURE_PUBLISHER_JWT_KEY|MERCURE_SUBSCRIBER_JWT_KEY|*_PWD|*PASSWORD*|*SECRET*|*_JWT_KEY)
       return 0
       ;;
   esac
@@ -43,6 +43,9 @@ PHP_VERSION
 PHP_IMAGE
 EXTRA_PHP_VERSIONS
 PHP_EXTENSIONS
+CADDY_ENABLE_FULL_DUPLEX
+FRANKENPHP_NUM_THREADS
+FRANKENPHP_MAX_THREADS
 ALPINE_MIRROR
 CADDY_IMAGE
 MYSQL_IMAGE
@@ -80,6 +83,9 @@ _init_config_get_public_val() {
     PHP_IMAGE)            printf '%s' "${PHP_IMAGE:-}" ;;
     EXTRA_PHP_VERSIONS)   printf '%s' "${EXTRA_PHP_VERSIONS:-}" ;;
     PHP_EXTENSIONS)       printf '%s' "${PHP_EXTENSIONS:-}" ;;
+    CADDY_ENABLE_FULL_DUPLEX) printf '%s' "${CADDY_ENABLE_FULL_DUPLEX:-}" ;;
+    FRANKENPHP_NUM_THREADS) printf '%s' "${FRANKENPHP_NUM_THREADS:-}" ;;
+    FRANKENPHP_MAX_THREADS) printf '%s' "${FRANKENPHP_MAX_THREADS:-}" ;;
     ALPINE_MIRROR)        printf '%s' "${ALPINE_MIRROR:-}" ;;
     CADDY_IMAGE)          printf '%s' "${CADDY_IMAGE:-}" ;;
     MYSQL_IMAGE)          printf '%s' "${MYSQL_IMAGE:-}" ;;
@@ -162,12 +168,55 @@ _init_normalize_extra_php_against_default() {
   EXTRA_PHP_VERSIONS="$out"
 }
 
+_init_config_apply_direct_kv() {
+  local key="$1" val="$2"
+  case "$key" in
+    CADDY_ENABLE_FULL_DUPLEX)
+      case "$val" in
+        ""|-) CADDY_ENABLE_FULL_DUPLEX="" ;;
+        0|1)  CADDY_ENABLE_FULL_DUPLEX="$val" ;;
+        *)    die "无效 CADDY_ENABLE_FULL_DUPLEX: ${val}（仅允许 0|1 或留空）" ;;
+      esac
+      return 0
+      ;;
+    FRANKENPHP_NUM_THREADS|FRANKENPHP_MAX_THREADS)
+      if [[ -z "$val" || "$val" = "-" ]]; then
+        printf -v "$key" '%s' ""
+      elif [[ "$val" =~ ^[1-9][0-9]*$ ]] && (( val >= 1 && val <= 1024 )); then
+        printf -v "$key" '%s' "$val"
+      else
+        die "无效 ${key}: ${val}（仅允许 1..1024 正整数，或留空/- 清空）"
+      fi
+      return 0
+      ;;
+    MERCURE_PUBLISHER_JWT_KEY|MERCURE_SUBSCRIBER_JWT_KEY)
+      if [[ -z "$val" || "$val" = "-" ]]; then
+        printf -v "$key" '%s' ""
+      elif [[ "$val" = "auto" ]]; then
+        local gen
+        gen="$(_init_generate_random_secret 48)"
+        printf -v "$key" '%s' "$gen"
+        ok "已自动生成 48 位随机 ${key}（值已隐藏，写入 ${LNMP_SECRETS_FILE:-/etc/lnmp-secrets.conf}）"
+      else
+        if [[ ${#val} -lt 32 || "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *"'"* || "$val" == *'"'* ]]; then
+          die "无效 ${key}（需为 auto、-、空，或长度 >= 32 且不含换行与引号的密钥）"
+        fi
+        printf -v "$key" '%s' "$val"
+      fi
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 _init_config_list() {
   local k v json_items=""
-  local mysql_set="false" pg_set="false" redis_set="false"
+  local mysql_set="false" pg_set="false" redis_set="false" mercure_pub_set="false" mercure_sub_set="false"
   [[ -n "${MYSQL_ROOT_PWD:-}" ]] && mysql_set="true"
   [[ -n "${POSTGRES_PWD:-}" ]] && pg_set="true"
   [[ -n "${REDIS_PASSWORD:-}" ]] && redis_set="true"
+  [[ -n "${MERCURE_PUBLISHER_JWT_KEY:-}" ]] && mercure_pub_set="true"
+  [[ -n "${MERCURE_SUBSCRIBER_JWT_KEY:-}" ]] && mercure_sub_set="true"
 
   if [[ "${INIT_JSON:-0}" -eq 1 ]]; then
     while IFS= read -r k; do
@@ -178,10 +227,10 @@ _init_config_list() {
       [[ -n "$json_items" ]] && json_items+=","
       json_items+="$pair"
     done < <(_init_config_public_keys)
-    printf '{"conf_file":"%s","config":{%s},"secrets_configured":{"MYSQL_ROOT_PWD":%s,"POSTGRES_PWD":%s,"REDIS_PASSWORD":%s}}\n' \
+    printf '{"conf_file":"%s","config":{%s},"secrets_configured":{"MYSQL_ROOT_PWD":%s,"POSTGRES_PWD":%s,"REDIS_PASSWORD":%s,"MERCURE_PUBLISHER_JWT_KEY":%s,"MERCURE_SUBSCRIBER_JWT_KEY":%s}}\n' \
       "$(_json_escape "${CONF_FILE:-/etc/lnmp-env.conf}")" \
       "$json_items" \
-      "$mysql_set" "$pg_set" "$redis_set"
+      "$mysql_set" "$pg_set" "$redis_set" "$mercure_pub_set" "$mercure_sub_set"
     return 0
   fi
 
@@ -196,9 +245,11 @@ _init_config_list() {
   done < <(_init_config_public_keys)
   echo ""
   info "密钥状态 (${LNMP_SECRETS_FILE:-/etc/lnmp-secrets.conf}，值已隐藏):"
-  printf "  %-24s = %s\n" "MYSQL_ROOT_PWD" "$([[ "$mysql_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
-  printf "  %-24s = %s\n" "POSTGRES_PWD" "$([[ "$pg_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
-  printf "  %-24s = %s\n" "REDIS_PASSWORD" "$([[ "$redis_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
+  printf "  %-26s = %s\n" "MYSQL_ROOT_PWD" "$([[ "$mysql_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
+  printf "  %-26s = %s\n" "POSTGRES_PWD" "$([[ "$pg_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
+  printf "  %-26s = %s\n" "REDIS_PASSWORD" "$([[ "$redis_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
+  printf "  %-26s = %s\n" "MERCURE_PUBLISHER_JWT_KEY" "$([[ "$mercure_pub_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
+  printf "  %-26s = %s\n" "MERCURE_SUBSCRIBER_JWT_KEY" "$([[ "$mercure_sub_set" = "true" ]] && printf '<已设置>' || printf '<未设置>')"
   hr
 }
 
@@ -257,11 +308,16 @@ cmd_init_config() {
       if [[ "$(id -u)" -ne 0 && ( -z "${LNMP_CONF_FILE:-}" || -z "${LNMP_SECRETS_FILE:-}" ) ]]; then
         die "请使用 root 执行 config set"
       fi
-      local tok k v mapped_flag touched="${INIT_SET_FLAGS:-}" _old_devops_user="${_INIT_CONF_DEVOPS_USER:-${DEVOPS_USER:-devops}}"
+      local tok k v mapped_flag touched="${INIT_SET_FLAGS:-}" touched_mercure_runtime=0 _old_devops_user="${_INIT_CONF_DEVOPS_USER:-${DEVOPS_USER:-devops}}"
       for tok in "$@"; do
         [[ "$tok" == *=* ]] || die "无效 config set 参数: ${tok}（格式应为 KEY=VALUE 或 --flag=VALUE）"
         k="${tok%%=*}"
         v="${tok#*=}"
+        if _init_config_apply_direct_kv "$k" "$v"; then
+          touched+=" ${k}"
+          touched_mercure_runtime=1
+          continue
+        fi
         mapped_flag="$(_init_config_map_key_to_flag "$k")" || die "不支持通过 config set 修改的配置项: ${k}"
         _init_apply_kv_flag "$mapped_flag" "$v" || die "无效配置键值: ${k}"
         touched+=" ${mapped_flag#--}"
@@ -269,9 +325,17 @@ cmd_init_config() {
       touched="${touched#"${touched%%[![:space:]]*}"}"
       [[ -n "$touched" ]] || die "用法: $0 config set <KEY=VALUE ...> [--no-apply]"
 
+      if [[ -n "${FRANKENPHP_NUM_THREADS:-}" && -n "${FRANKENPHP_MAX_THREADS:-}" ]] \
+        && (( FRANKENPHP_MAX_THREADS < FRANKENPHP_NUM_THREADS )); then
+        die "无效 FrankenPHP 线程配置：FRANKENPHP_MAX_THREADS (${FRANKENPHP_MAX_THREADS}) 不能小于 FRANKENPHP_NUM_THREADS (${FRANKENPHP_NUM_THREADS})"
+      fi
+
       _init_normalize_extra_php_against_default
       conf_save
       ok "配置已写入 ${CONF_FILE:-/etc/lnmp-env.conf}"
+      if [[ "$touched_mercure_runtime" -eq 1 ]]; then
+        info "请执行 sudo lnmp-init update lnmp --no-pull 使 FrankenPHP/Caddy/Mercure 配置生效"
+      fi
 
       if [[ "${INIT_NO_APPLY:-0}" -eq 1 ]]; then
         info "已指定 --no-apply，跳过运行中组件热应用"

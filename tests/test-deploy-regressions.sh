@@ -2105,6 +2105,197 @@ if (
   fail_msg "dump_site_database must still fail when local postgres container is not running"
 fi
 
+# ─── 21. FrankenPHP native Mercure support (Caddy, CORS injection, .env sync, config, site-conf, doctor, remove) ───
+mkdir -p "${WWW_ROOT}/merc.example.com/public" "${WWW_ROOT}/merc.example.com/storage/logs" "${WWW_ROOT}/merc.example.com/bootstrap/cache"
+printf '<?php\n' > "${WWW_ROOT}/merc.example.com/artisan"
+printf 'APP_NAME=MercApp\nAPP_KEY=base64:testkey\n' > "${WWW_ROOT}/merc.example.com/.env"
+chmod 640 "${WWW_ROOT}/merc.example.com/.env"
+write_site_type_file "merc.example.com" "laravel"
+
+# 21a. CORS injection & invalid flag rejection
+_validate_mercure_cors_origins "https://console.pay.sliiu.cn,http://localhost:5173" \
+  || fail_msg "_validate_mercure_cors_origins rejected valid origins"
+if _validate_mercure_cors_origins "https://evil.com; respond 200"; then
+  fail_msg "_validate_mercure_cors_origins must reject semicolon injection"
+fi
+if _validate_mercure_cors_origins "https://evil.com { respond 200 }"; then
+  fail_msg "_validate_mercure_cors_origins must reject brace injection"
+fi
+if _validate_mercure_cors_origins "https://evil.com/subpath"; then
+  fail_msg "_validate_mercure_cors_origins must reject path in origin"
+fi
+if _validate_mercure_cors_origins "https://evil.com:70000"; then
+  fail_msg "_validate_mercure_cors_origins must reject out-of-range port"
+fi
+if ( reset_menu_deploy_state; parse_args --domain=merc.example.com --mercure=yes >/dev/null 2>&1 ); then
+  fail_msg "parse_args must reject --mercure=yes"
+fi
+if ( reset_menu_deploy_state; parse_args --domain=merc.example.com --mercure-compat=0 >/dev/null 2>&1 ); then
+  fail_msg "parse_args must reject --mercure-compat=0"
+fi
+if ( reset_menu_deploy_state; parse_args --domain=merc.example.com --mercure-compat=100 >/dev/null 2>&1 ); then
+  fail_msg "parse_args must reject --mercure-compat=100"
+fi
+if ( reset_menu_deploy_state; parse_args --domain=merc.example.com --mercure-cors='https://a.com { }' >/dev/null 2>&1 ); then
+  fail_msg "parse_args must reject malicious --mercure-cors"
+fi
+
+# 21b. deploy-site config --mercure=y + mercure.env sync + Caddy rendering order
+cat > "${DATA_DIR}/mercure.env" <<'EOF'
+MERCURE_PUBLISHER_JWT_KEY=pub_secret_from_mercure_env_123456
+MERCURE_SUBSCRIBER_JWT_KEY=sub_secret_from_mercure_env_654321
+EOF
+chmod 600 "${DATA_DIR}/mercure.env"
+
+(
+  reset_menu_deploy_state
+  MERCURE_PUBLISHER_JWT_KEY=""
+  MERCURE_SUBSCRIBER_JWT_KEY=""
+  container_ok() { return 1; }
+  parse_args --domain=merc.example.com --mercure=y --mercure-cors=https://console.pay.sliiu.cn,https://admin.pay.sliiu.cn:8443 --mercure-compat=10 --no-restart
+  _apply_site_config_tx "merc.example.com" >/dev/null
+) || fail_msg "_apply_site_config_tx --mercure=y failed"
+
+merc_meta="$(site_mercure_file "merc.example.com")"
+[[ -f "$merc_meta" ]] || fail_msg "mercure metadata file not created"
+assert_eq "664" "$(_doctor_mode_octal "$merc_meta")" "mercure metadata file must be 0664"
+if grep -Fq "pub_secret_from_mercure_env_123456" "$merc_meta"; then
+  fail_msg "mercure metadata file must NEVER store JWT secrets"
+fi
+
+merc_caddy="$(site_caddy_file "merc.example.com")"
+grep -Fq "handle /.well-known/mercure {" "$merc_caddy" || fail_msg "Caddy config missing handle /.well-known/mercure"
+grep -Fq "protocol_version_compatibility 10" "$merc_caddy" || fail_msg "Caddy config missing protocol_version_compatibility 10"
+grep -Fq "publisher_jwt {env.MERCURE_PUBLISHER_JWT_KEY} HS256" "$merc_caddy" || fail_msg "Caddy config missing publisher_jwt"
+grep -Fq "subscriber_jwt {env.MERCURE_SUBSCRIBER_JWT_KEY} HS256" "$merc_caddy" || fail_msg "Caddy config missing subscriber_jwt"
+grep -Fq "cors_origins https://console.pay.sliiu.cn https://admin.pay.sliiu.cn:8443" "$merc_caddy" || fail_msg "Caddy config missing normalized cors_origins"
+
+merc_line="$(grep -n 'handle /.well-known/mercure {' "$merc_caddy" | head -n1 | cut -d: -f1)"
+fallback_line="$(grep -n '^[[:space:]]*handle {$' "$merc_caddy" | head -n1 | cut -d: -f1)"
+[[ -n "$merc_line" && -n "$fallback_line" && "$merc_line" -lt "$fallback_line" ]] \
+  || fail_msg "handle /.well-known/mercure (line ${merc_line}) must appear BEFORE fallback handle { (line ${fallback_line})"
+
+assert_eq "https://merc.example.com/.well-known/mercure" "$(_env_get_key "${WWW_ROOT}/merc.example.com/.env" "MERCURE_URL")" \
+  "Laravel .env MERCURE_URL synced"
+assert_eq "https://merc.example.com/.well-known/mercure" "$(_env_get_key "${WWW_ROOT}/merc.example.com/.env" "MERCURE_PUBLIC_URL")" \
+  "Laravel .env MERCURE_PUBLIC_URL synced"
+assert_eq "pub_secret_from_mercure_env_123456" "$(_env_get_key "${WWW_ROOT}/merc.example.com/.env" "MERCURE_PUBLISHER_JWT_KEY")" \
+  "Laravel .env MERCURE_PUBLISHER_JWT_KEY synced from mercure.env"
+assert_eq "sub_secret_from_mercure_env_654321" "$(_env_get_key "${WWW_ROOT}/merc.example.com/.env" "MERCURE_SUBSCRIBER_JWT_KEY")" \
+  "Laravel .env MERCURE_SUBSCRIBER_JWT_KEY synced from mercure.env"
+
+# 21c. Partial update (--mercure-cors=- clears cors_origins while preserving enabled=1)
+(
+  reset_menu_deploy_state
+  container_ok() { return 1; }
+  parse_args --domain=merc.example.com --mercure-cors=- --no-restart
+  _apply_site_config_tx "merc.example.com" >/dev/null
+) || fail_msg "_apply_site_config_tx --mercure-cors=- failed"
+_site_mercure_enabled "merc.example.com" || fail_msg "partial --mercure-cors=- must preserve enabled=1"
+if grep -Fq "cors_origins" "$merc_caddy"; then
+  fail_msg "cors_origins must be omitted from Caddy when cleared"
+fi
+
+# 21d. site-conf export & import round-trip + invalid site-conf rejection
+(
+  reset_menu_deploy_state
+  container_ok() { return 1; }
+  parse_args --domain=merc.example.com --mercure-cors=https://console.pay.sliiu.cn --mercure-compat=9 --no-restart
+  _apply_site_config_tx "merc.example.com" >/dev/null
+) || fail_msg "re-setting mercure cors/compat failed"
+merc_export="$(site_conf_export "merc.example.com")"
+[[ "$merc_export" == *"MERCURE=y"* ]] || fail_msg "site_conf_export missing MERCURE=y"
+[[ "$merc_export" == *"MERCURE_CORS=https://console.pay.sliiu.cn"* ]] || fail_msg "site_conf_export missing MERCURE_CORS"
+[[ "$merc_export" == *"MERCURE_COMPAT=9"* ]] || fail_msg "site_conf_export missing MERCURE_COMPAT=9"
+
+printf '%s\n' "$merc_export" > "${TEST_BASE}/merc.conf"
+merc_loaded="$(
+  reset_menu_deploy_state
+  site_conf_load_into_cli_defaults "${TEST_BASE}/merc.conf"
+  printf '%s|%s|%s' "$SITE_MERCURE" "$SITE_MERCURE_CORS" "$SITE_MERCURE_COMPAT"
+)"
+assert_eq "y|https://console.pay.sliiu.cn|9" "$merc_loaded" "site_conf_load_into_cli_defaults round-trip for Mercure"
+
+printf 'DOMAIN=merc.example.com\nSITE_TYPE=laravel\nMERCURE=y\nMERCURE_CORS="https://evil.com {}"\n' > "${TEST_BASE}/merc-bad.conf"
+if site_conf_parse_file "${TEST_BASE}/merc-bad.conf" >/dev/null 2>&1; then
+  fail_msg "site_conf_parse_file must reject invalid MERCURE_CORS"
+fi
+
+# 21e. doctor laravel_mercure check & --fix auto-fill
+env_unset "MERCURE_PUBLISHER_JWT_KEY" "${WWW_ROOT}/merc.example.com/.env"
+merc_doc_warn="$(
+  MERCURE_PUBLISHER_JWT_KEY=""
+  MERCURE_SUBSCRIBER_JWT_KEY=""
+  DOCTOR_FIX=0
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_laravel_mercure "merc.example.com"
+  printf '%s' "${_DOCTOR_STATUSES[0]:-}"
+)"
+assert_eq "warn" "$merc_doc_warn" "doctor laravel_mercure must warn when site .env lacks MERCURE_PUBLISHER_JWT_KEY"
+
+merc_doc_fix="$(
+  MERCURE_PUBLISHER_JWT_KEY=""
+  MERCURE_SUBSCRIBER_JWT_KEY=""
+  DOCTOR_FIX=1
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_laravel_mercure "merc.example.com"
+  printf '%s' "${_DOCTOR_STATUSES[0]:-}"
+)"
+assert_eq "fixed" "$merc_doc_fix" "doctor --fix laravel_mercure must auto-fill site .env from host mercure.env"
+assert_eq "pub_secret_from_mercure_env_123456" "$(_env_get_key "${WWW_ROOT}/merc.example.com/.env" "MERCURE_PUBLISHER_JWT_KEY")" \
+  "doctor --fix restored MERCURE_PUBLISHER_JWT_KEY in site .env"
+
+merc_doc_ok="$(
+  MERCURE_PUBLISHER_JWT_KEY=""
+  MERCURE_SUBSCRIBER_JWT_KEY=""
+  DOCTOR_FIX=0
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_laravel_mercure "merc.example.com"
+  printf '%s' "${_DOCTOR_STATUSES[0]:-}"
+)"
+assert_eq "ok" "$merc_doc_ok" "doctor laravel_mercure must pass after fix"
+
+# 21f. Host keys missing warns without failing
+merc_warn_out="$(
+  rm -f "${DATA_DIR}/mercure.env"
+  MERCURE_PUBLISHER_JWT_KEY=""
+  MERCURE_SUBSCRIBER_JWT_KEY=""
+  _laravel_sync_mercure_env "merc.example.com" 2>&1
+)" || fail_msg "_laravel_sync_mercure_env must not fail when host keys are missing"
+[[ "$merc_warn_out" == *"lnmp-init config set MERCURE_PUBLISHER_JWT_KEY=auto"* ]] \
+  || fail_msg "_laravel_sync_mercure_env must guide user to configure host Mercure keys"
+
+# 21g. --mercure=n disables Mercure & cmd_remove cleans .mercure
+(
+  reset_menu_deploy_state
+  container_ok() { return 1; }
+  parse_args --domain=merc.example.com --mercure=n --no-restart
+  _apply_site_config_tx "merc.example.com" >/dev/null
+) || fail_msg "_apply_site_config_tx --mercure=n failed"
+[[ ! -f "$merc_meta" ]] || fail_msg "--mercure=n must delete .mercure metadata file"
+if grep -Fq "handle /.well-known/mercure" "$merc_caddy"; then
+  fail_msg "--mercure=n must remove handle /.well-known/mercure from Caddy config"
+fi
+
+# Re-create .mercure and verify cmd_remove cleans it up
+(
+  reset_menu_deploy_state
+  container_ok() { return 1; }
+  parse_args --domain=merc.example.com --mercure=y --no-restart
+  _apply_site_config_tx "merc.example.com" >/dev/null
+) || fail_msg "re-enable mercure before remove failed"
+[[ -f "$merc_meta" ]] || fail_msg ".mercure should exist before cmd_remove"
+(
+  reset_menu_deploy_state
+  container_ok() { return 1; }
+  parse_args --domain=merc.example.com --yes
+  cmd_remove >/dev/null
+) || fail_msg "cmd_remove merc.example.com failed"
+[[ ! -f "$merc_meta" ]] || fail_msg "cmd_remove must delete .mercure metadata file"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

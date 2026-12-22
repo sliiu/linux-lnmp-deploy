@@ -757,6 +757,7 @@ cmd_add() {
       printf "  %-18s %s\n" "Redis"   "${REDIS_HOST:-redis}:${REDIS_PORT:-6379}${REDIS_PASSWORD:+ (有密码)}"
       printf "  %-18s %s\n" "cron / Horizon" "${ADD_CRONTAB:-y} / ${NEED_HORIZON:-y}"
       printf "  %-18s %s\n" "APP_NAME" "${APP_NAME:-Laravel}"
+      [[ "${SITE_MERCURE:-n}" = "y" ]] && printf "  %-18s %s\n" "Mercure" "已启用 (compat=${SITE_MERCURE_COMPAT:-8}${SITE_MERCURE_CORS:+, cors=${SITE_MERCURE_CORS}})"
       [[ ${#CUSTOM_ENV[@]} -gt 0 ]] && printf "  %-18s %s\n" "自定义 ENV" "${#CUSTOM_ENV[@]} 项"
     elif [[ "$SITE_TYPE" = "pm2" ]]; then
       printf "  %-18s %s\n" "PM2 端口" "${SITE_PM2_PORT:-自动分配}"
@@ -799,6 +800,7 @@ cmd_add() {
     apply_site_php_version_cli "$DOMAIN"
     ensure_site_php_container "$DOMAIN"
     apply_site_sse_prefixes_cli "$DOMAIN"
+    persist_site_mercure_config "$DOMAIN"
     info "Laravel 站点：Caddy 配置在代码、数据库与 .env 就绪后生成"
     write_site_type_file "$DOMAIN" "laravel"
   elif [[ "$SITE_TYPE" = "pm2" ]]; then

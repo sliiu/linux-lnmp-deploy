@@ -55,3 +55,7 @@ _Avoid_: 重装修复
 **维护模式**:
 由 `deploy-site.sh maintenance <on|off|status>` 切换的网关级原子 `503` 响应状态（状态持久化在 `nginx/conf.d/<域名>.maintenance`），对普通请求返回 JSON 或 HTML `503`，同时放行 `@deploy_site_webhook` 自动部署路径并在后续 `update` 时自动保持。
 _Avoid_: 停站删配置
+
+**Mercure**:
+FrankenPHP 内置的实时推送协议（基于 SSE），通过 `deploy-site --mercure=y` 在站点 `.caddy` 中注入 `handle /.well-known/mercure` 路由，元数据存放在 `nginx/conf.d/<域名>.mercure`（`0664`，不含密钥），JWT 密钥由宿主机 `mercure.env` 与站点 `.env` 同步管理。
+_Avoid_: 在 `.mercure` 或 `.caddy` 中明文硬编码 JWT 密钥

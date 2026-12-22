@@ -1830,6 +1830,36 @@ _doctor_check_lnmp_perms() {
         "执行 lnmp-init doctor --fix，并视情况轮换 DNS API Token"
     fi
   fi
+  # mercure.env 含 Mercure JWT 密钥，存在时必须为 root:root 0600
+  local mercure_env="${data_dir}/mercure.env"
+  if [[ -f "$mercure_env" ]]; then
+    local mmode mowner bad_m=0 is_root=0
+    [[ "$(id -u)" -eq 0 ]] && is_root=1
+    mmode="$(_doctor_file_mode "$mercure_env")"
+    mowner="$(_doctor_file_uid_gid "$mercure_env")"
+    [[ "$mmode" = "600" ]] || bad_m=1
+    if [[ "$is_root" -eq 1 && "$mowner" != "0:0" ]]; then
+      bad_m=1
+    fi
+    if [[ "$bad_m" -eq 0 ]]; then
+      doctor_record ok "mercure_env_perms" "Mercure 密钥文件权限" "${mercure_env} 权限合规 (${mowner} 0${mmode})"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      chown 0:0 "$mercure_env" 2>/dev/null || true
+      chmod 0600 "$mercure_env"
+      local after_mmode after_mowner
+      after_mmode="$(_doctor_file_mode "$mercure_env")"
+      after_mowner="$(_doctor_file_uid_gid "$mercure_env")"
+      if [[ "$after_mmode" = "600" ]] && { [[ "$is_root" -eq 0 ]] || [[ "$after_mowner" = "0:0" ]]; }; then
+        doctor_record fixed "mercure_env_perms" "Mercure 密钥文件权限" "已修复 ${mercure_env} 为 0600（原 ${mowner} 0${mmode}）"
+      else
+        doctor_record fail "mercure_env_perms" "Mercure 密钥文件权限" "无法修复 ${mercure_env}（当前 ${after_mowner} 0${after_mmode}）" \
+          "使用 root 执行 chown root:root ${mercure_env} && chmod 0600 ${mercure_env}"
+      fi
+    else
+      doctor_record fail "mercure_env_perms" "Mercure 密钥文件权限" "${mercure_env} 权限漂移为 ${mowner} 0${mmode}（必须为 root:root 0600）" \
+        "执行 lnmp-init doctor --fix 或 chmod 0600 ${mercure_env}"
+    fi
+  fi
   : "$is_sandbox"
 }
 

@@ -109,11 +109,11 @@ _redact_boot_args() {
       continue
     fi
     case "$tok" in
-      --mysql-pwd=*|--postgres-pwd=*|--redis-pwd=*|--redis-password=*|--devops-pwd=*|--wheel-pwd=*)
+      --mysql-pwd=*|--postgres-pwd=*|--redis-pwd=*|--redis-password=*|--devops-pwd=*|--wheel-pwd=*|--mercure-publisher-key=*|--mercure-subscriber-key=*|MERCURE_PUBLISHER_JWT_KEY=*|MERCURE_SUBSCRIBER_JWT_KEY=*)
         key="${tok%%=*}"
         out+="${key}=*** "
         ;;
-      --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--devops-pwd|--wheel-pwd)
+      --mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--devops-pwd|--wheel-pwd|--mercure-publisher-key|--mercure-subscriber-key)
         out+="${tok} "
         skip_next=1
         ;;

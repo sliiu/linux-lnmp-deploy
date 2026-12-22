@@ -568,6 +568,16 @@ comp_probe="$(
     _deploy_site_completions
     [[ "${COMPREPLY[*]}" = "--domain=alpha.example.com" ]] || { echo "DOM_COMP_FAIL:${COMPREPLY[*]}"; exit 1; }
 
+    COMP_WORDS=(deploy-site config "--mercure=")
+    COMP_CWORD=2
+    _deploy_site_completions
+    [[ " ${COMPREPLY[*]} " == *" --mercure=y "* && " ${COMPREPLY[*]} " == *" --mercure=n "* ]] || { echo "MERC_COMP_FAIL:${COMPREPLY[*]}"; exit 1; }
+
+    COMP_WORDS=(deploy-site config "--mercure-c")
+    COMP_CWORD=2
+    _deploy_site_completions
+    [[ " ${COMPREPLY[*]} " == *" --mercure-cors= "* && " ${COMPREPLY[*]} " == *" --mercure-compat= "* ]] || { echo "MERC_FLAG_COMP_FAIL:${COMPREPLY[*]}"; exit 1; }
+
     COMP_WORDS=(lnmp-init install "docker,devops,pr")
     COMP_CWORD=2
     _lnmp_init_completions

@@ -99,7 +99,7 @@ if [[ "$DEPLOY_HELP_ONLY" -ne 1 ]]; then
       exit 1
     fi
   fi
-  export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD 2>/dev/null || true
+  export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD MERCURE_PUBLISHER_JWT_KEY MERCURE_SUBSCRIBER_JWT_KEY 2>/dev/null || true
 fi
 
 if [[ -n "$_CALLER_LNMP_DATA_DIR" ]]; then

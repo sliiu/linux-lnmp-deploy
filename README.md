@@ -395,6 +395,7 @@ sudo ./init.sh account resync-allow  # 按 lnmp-env 重建 AllowUsers（覆盖�
 - **数据库类型**：`**--db-connection=mysql|pgsql**`（默认按运行中的 `lnmp-mysql` / `lnmp-postgres` 自动检测；两者并存时交互可选）。PostgreSQL 默认 `DB_HOST=postgres`、`DB_PORT=5432`；MySQL 默认 `mysql` / `3306`。Laravel 使用按站点创建的数据库用户，不再默认用 `root` / `postgres` 超级用户连接。`init.sh install postgres` 后可用 `pgsql`；建库通过 `psql` / `mysql` 自动执行。
 - **PHP 版本（每站点）**：`**--php-version=`**（如 `8.2`、`8.4`）须为 **8.2–8.5**，且在 `**init.sh**` 所写配置里的 `**EXTRA_PHP_VERSIONS**` 中已声明（或即为默认 `**PHP_VERSION**`）；会写入 `**nginx/conf.d/<域名>.php-version**`，Caddy 与 **composer / artisan / cron / Horizon** 路由到对应 `**lnmp-php`** + **无点号主版本** 容器（如 **8.2 → `lnmp-php82`**）。`**update**` 时可改该项以切换站点所用 PHP 镜像。
 - **Laravel SSE（长连接）**：环境变量 `**LARAVEL_SSE_PREFIXES`** 为全局默认前缀列表（空格或逗号分隔，默认 `**wave**`）；`**--sse-prefixes=**` 写入 `**nginx/conf.d/<域名>.sse-prefixes**`；亦可事后编辑该文件。`**update**` 交互只展示当前规则，不追问修改。
+- **FrankenPHP 原生 Mercure**：`**--mercure=y|n**` 为 Laravel 站点启用/关闭内置 Mercure Hub（`/.well-known/mercure` 位于兜底 `handle` 之前），支持 `**--mercure-cors=**`（允许的跨域 Origin，逗号或空格分隔）与 `**--mercure-compat=**`（`protocol_version_compatibility`，正整数默认 `8`）。站点元数据落在 `**nginx/conf.d/<域名>.mercure**`（`0664`，**不含 JWT 密钥**）；部署/改配时自动将 `MERCURE_URL`、`MERCURE_PUBLIC_URL` 及宿主机 `MERCURE_PUBLISHER_JWT_KEY` / `MERCURE_SUBSCRIBER_JWT_KEY`（来自 `/etc/lnmp-env.conf` 或 `${DATA_DIR}/mercure.env`）同步写入站点 `.env`，并支持 `sites/<域名>.conf` 声明式导出/导入与 `deploy-site doctor [--fix]` 巡检自愈。
 - **frontend**：Caddy 站点配置在 **代码就绪后**生成。未指定 `**--frontend-root`** 时：若站点目录下存在
 `**dist/**` 则用 `dist`，否则 **站点根目录**即静态根。默认不要求宿主机安装 Node；若源码仓需在服务器编译，可加 `**--frontend-build=y**`（可选 `**--frontend-build-cmd=...**`）以 `DEVOPS_USER` 自动识别 `pnpm`/`yarn`/`npm` 构建后再生成 Caddy 配置。
 - **pm2**：Node.js 应用在 **宿主机**由 `**DEVOPS_USER**` 的 PM2 管理，当前 Web 容器（`lnmp-php` 或 `lnmp-caddy`）通过 Docker 网关 IP **反代**到宿主机监听端口（支持 WebSocket）。部署流程：Git clone/pull → 检测包管理器（pnpm / yarn / npm）→ `install` → 可选 `build` → PM2 启动/reload → 生成 Caddy 站点配置与 SSL。
@@ -613,6 +614,7 @@ Spring 容器和 Caddy、MySQL、Postgres、Redis 在同一个 Docker 网络上�
 - **Spring**：`**--spring-port**`（容器内端口，留空或 `-` = 8080，不映射宿主机）、`**--spring-jar**`、`**--spring-build=y|n**`、`**--spring-profiles**`（默认 prod，`-` = 不设置）、`**--spring-java-opts**`
 - `**--php-version**`：仅当 init 已为该主版本配置 `**EXTRA_PHP_VERSIONS**`（或该版本即为默认 `**lnmp-php**`）时有效（见上文）。
 - **SSE**：`**--sse-prefixes=**`、环境变量 `**LARAVEL_SSE_PREFIXES**`
+- **Mercure**：`**--mercure=y|n**`、`**--mercure-cors=**`（逗号或空格分隔 Origin，`-` 清空）、`**--mercure-compat=N**`（1..99 正整数，默认 `8`）
 - `**status**`：`**--all**` 或 `**--domain**`，可选 `**--json**`（`list` 与 `doctor` 同样支持 `**--json**`）
 - `**doctor**`：可选 `**--domain**`（省略则巡检全部站点与全局目录）、`**--fix**`（自动修复安全权限/元数据漂移）、`**--json**`
 - `**backup**`：`**--domain**`、可选 `**--note=<备注>**`

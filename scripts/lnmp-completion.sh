@@ -192,7 +192,7 @@ _deploy_site_completions() {
     break
   done
 
-  local flags="--domain= --type= --git= --git-branch= --git-ref= --php-version= --sse-prefixes= --app-name= --redis-host= --redis-port= --need-db= --db-connection= --db-host= --db-port= --db-user= --db-name= --create-db= --run-migrate= --run-seed= --add-crontab= --need-horizon= --frontend-root= --frontend-build= --frontend-build-cmd= --pm2-port= --pm2-cmd= --pm2-build= --spring-port= --spring-jar= --spring-build= --spring-profiles= --spring-java-opts= --proxy-pass= --env= --unset-env= --from-file= --export --config-only --no-restart --auto-init --webhook= --webhook-only --webhook-release-name= --webhook-asset-name= --webhook-incremental= --webhook-proxy-domain= --webhook-public-mode= --webhook-bind= --webhook-port= --webhook-path= --webhook-notify-url= --dns= --force-ssl --ssl-staging --skip-dns-check --yes --all --json --fix --drop-db --purge-code --note= --source= --lines= --follow --help"
+  local flags="--domain= --type= --git= --git-branch= --git-ref= --php-version= --sse-prefixes= --mercure= --mercure-cors= --mercure-compat= --app-name= --redis-host= --redis-port= --need-db= --db-connection= --db-host= --db-port= --db-user= --db-name= --create-db= --run-migrate= --run-seed= --add-crontab= --need-horizon= --frontend-root= --frontend-build= --frontend-build-cmd= --pm2-port= --pm2-cmd= --pm2-build= --spring-port= --spring-jar= --spring-build= --spring-profiles= --spring-java-opts= --proxy-pass= --env= --unset-env= --from-file= --export --config-only --no-restart --auto-init --webhook= --webhook-only --webhook-release-name= --webhook-asset-name= --webhook-incremental= --webhook-proxy-domain= --webhook-public-mode= --webhook-bind= --webhook-port= --webhook-path= --webhook-notify-url= --dns= --force-ssl --ssl-staging --skip-dns-check --yes --all --json --fix --drop-db --purge-code --note= --source= --lines= --follow --help"
 
   case "$cur" in
     --domain=*|--webhook-proxy-domain=*)
@@ -226,7 +226,7 @@ _deploy_site_completions() {
       COMPREPLY=( $(compgen -P "--db-connection=" -W "mysql pgsql" -- "$v" || true) )
       return 0
       ;;
-    --add-crontab=*|--need-horizon=*|--need-db=*|--create-db=*|--run-migrate=*|--run-seed=*|--frontend-build=*|--pm2-build=*|--spring-build=*|--webhook-incremental=*)
+    --mercure=*|--add-crontab=*|--need-horizon=*|--need-db=*|--create-db=*|--run-migrate=*|--run-seed=*|--frontend-build=*|--pm2-build=*|--spring-build=*|--webhook-incremental=*)
       local opt="${cur%%=*}=" v="${cur#*=}"
       # shellcheck disable=SC2207
       COMPREPLY=( $(compgen -P "$opt" -W "y n" -- "$v" || true) )
@@ -260,6 +260,11 @@ _deploy_site_completions() {
     --source|--source=)
       # shellcheck disable=SC2207
       COMPREPLY=( $(compgen -W "all deploy caddy app webhook" -- "$cur" || true) )
+      return 0
+      ;;
+    --mercure|--mercure=)
+      # shellcheck disable=SC2207
+      COMPREPLY=( $(compgen -W "y n" -- "$cur" || true) )
       return 0
       ;;
     --from-file|--from-file=)

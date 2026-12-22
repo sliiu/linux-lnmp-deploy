@@ -171,6 +171,11 @@ _cmd_update_single_site() {
       done
     fi
 
+    persist_site_mercure_config "$DOMAIN"
+    if _site_mercure_enabled "$DOMAIN" && [[ -f "${site_dir}/.env" ]]; then
+      _laravel_sync_mercure_env "$DOMAIN"
+    fi
+
     info "composer install..."
     local cname; cname="$(_php_container_for_site "$DOMAIN")"
     local _db_conn="mysql"

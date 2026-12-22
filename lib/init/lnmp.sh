@@ -203,6 +203,7 @@ install_lnmp() {
   _postgres_init_dir_perms
   _lnmp_restore_special_perms
   _write_compose_env
+  _write_mercure_env
   _write_redis_conf
 
   _seed_all_php_ext_volumes
@@ -583,7 +584,7 @@ uninstall_lnmp() {
     /bin/rm -f /etc/logrotate.d/lnmp "${LNMP_LOG_RETENTION_CRON:-/etc/cron.d/lnmp-log-retention}"
     LNMP_SERVICES=""
     EXTRA_PHP_VERSIONS=""
-    /bin/rm -f "$COMPOSE_FILE" "${DATA_DIR}/compose.env"
+    /bin/rm -f "$COMPOSE_FILE" "${DATA_DIR}/compose.env" "${DATA_DIR}/mercure.env"
     if confirm "是否删除数据目录 ${DATA_DIR}？" "n"; then
       /bin/rm -rf "${DATA_DIR:?}"
     fi
@@ -648,6 +649,7 @@ uninstall_lnmp() {
       done < <(_php_extra_list)
       # shellcheck disable=SC2034
       EXTRA_PHP_VERSIONS=""
+      /bin/rm -f "${DATA_DIR}/mercure.env"
     fi
 
     if [[ -n "$LNMP_SERVICES" ]]; then

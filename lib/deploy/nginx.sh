@@ -347,6 +347,155 @@ CADDY
   done < <(_laravel_sse_tokens "$raw")
 }
 
+site_mercure_file() {
+  printf '%s/%s.mercure' "$NGINX_CONF" "$1"
+}
+
+_mercure_read_kv() {
+  local f="$1" key="$2" line
+  [[ -f "$f" && -r "$f" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" == "${key}="* ]] || continue
+    printf '%s' "${line#*=}"
+    return 0
+  done < "$f"
+  return 1
+}
+
+_validate_mercure_cors_origins() {
+  local raw="${1:-}" norm tok
+  [[ -z "$raw" || "$raw" = "-" ]] && return 0
+  [[ "$raw" != *$'\n'* && "$raw" != *$'\r'* ]] || return 1
+  norm="$(printf '%s' "$raw" | tr ',' ' ')"
+  local -a parts=()
+  read -ra parts <<< "$norm"
+  local _origin_re='^https?://[A-Za-z0-9._-]+(:([0-9]{1,5}))?$'
+  for tok in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "$tok" ]] || continue
+    [[ "$tok" =~ $_origin_re ]] || return 1
+    if [[ -n "${BASH_REMATCH[2]:-}" ]]; then
+      (( 10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 65535 )) || return 1
+    fi
+  done
+  return 0
+}
+
+_normalize_mercure_cors_origins() {
+  local raw="${1:-}" norm tok seen=" " out=""
+  [[ -z "$raw" || "$raw" = "-" ]] && return 0
+  _validate_mercure_cors_origins "$raw" || return 1
+  norm="$(printf '%s' "$raw" | tr ',' ' ')"
+  local -a parts=()
+  read -ra parts <<< "$norm"
+  for tok in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "$tok" ]] || continue
+    case "$seen" in *"|${tok}|"*) continue ;; esac
+    seen+="|${tok}| "
+    out="${out:+${out} }${tok}"
+  done
+  printf '%s' "$out"
+}
+
+_site_mercure_enabled() {
+  local f v
+  f="$(site_mercure_file "$1")"
+  [[ -f "$f" ]] || return 1
+  v="$(_mercure_read_kv "$f" enabled 2>/dev/null || true)"
+  [[ "$v" = "1" ]]
+}
+
+_site_mercure_cors_origins() {
+  local f raw=""
+  f="$(site_mercure_file "$1")"
+  [[ -f "$f" ]] || return 0
+  raw="$(_mercure_read_kv "$f" cors_origins 2>/dev/null || true)"
+  [[ -n "$raw" ]] || return 0
+  _normalize_mercure_cors_origins "$raw" 2>/dev/null || true
+}
+
+_site_mercure_compat() {
+  local f v=""
+  f="$(site_mercure_file "$1")"
+  if [[ -f "$f" ]]; then
+    v="$(_mercure_read_kv "$f" compat 2>/dev/null || true)"
+  fi
+  if [[ "$v" =~ ^[1-9][0-9]?$ ]]; then
+    printf '%s' "$v"
+  else
+    printf '8'
+  fi
+}
+
+persist_site_mercure_config() {
+  local domain="$1"
+  [[ "${SITE_MERCURE_CLI:-0}" -eq 1 || "${SITE_MERCURE_CORS_CLI:-0}" -eq 1 || "${SITE_MERCURE_COMPAT_CLI:-0}" -eq 1 ]] || return 0
+  local f was_enabled=0 cors="" compat="" content=""
+  f="$(site_mercure_file "$domain")"
+  _site_mercure_enabled "$domain" && was_enabled=1
+
+  if [[ "${SITE_MERCURE_CLI:-0}" -eq 1 ]]; then
+    case "${SITE_MERCURE:-}" in
+      n)
+        rm -f "$f" 2>/dev/null || true
+        return 0
+        ;;
+      y) ;;
+      *) die "无效 --mercure: ${SITE_MERCURE:-}（仅支持 y|n）" ;;
+    esac
+  fi
+
+  if [[ "${SITE_MERCURE_CORS_CLI:-0}" -eq 1 ]]; then
+    if [[ -z "${SITE_MERCURE_CORS:-}" || "${SITE_MERCURE_CORS}" = "-" ]]; then
+      cors=""
+    else
+      cors="$(_normalize_mercure_cors_origins "$SITE_MERCURE_CORS")" \
+        || die "无效 --mercure-cors: ${SITE_MERCURE_CORS}（须为 http(s)://host[:port]，逗号或空格分隔）"
+    fi
+  else
+    cors="$(_site_mercure_cors_origins "$domain")"
+  fi
+
+  if [[ "${SITE_MERCURE_COMPAT_CLI:-0}" -eq 1 ]]; then
+    if [[ -z "${SITE_MERCURE_COMPAT:-}" || "${SITE_MERCURE_COMPAT}" = "-" ]]; then
+      compat="8"
+    else
+      [[ "${SITE_MERCURE_COMPAT}" =~ ^[1-9][0-9]?$ ]] \
+        || die "无效 --mercure-compat: ${SITE_MERCURE_COMPAT}（须为 1..99 的正整数）"
+      compat="${SITE_MERCURE_COMPAT}"
+    fi
+  else
+    compat="$(_site_mercure_compat "$domain")"
+  fi
+
+  if [[ "${SITE_MERCURE_CLI:-0}" -ne 1 && "$was_enabled" -ne 1 ]]; then
+    warn "站点 ${domain} 尚未启用 Mercure；如需启用请同时指定 --mercure=y"
+    return 0
+  fi
+
+  _ensure_shared_conf_dir "${NGINX_CONF}"
+  content="$(printf 'enabled=1\ncors_origins=%s\ncompat=%s' "$cors" "$compat")"
+  _write_site_meta_atomic "$f" "$content" 664
+}
+
+_caddy_laravel_mercure_handle() {
+  local domain="$1"
+  _site_mercure_enabled "$domain" || return 0
+  local compat cors
+  compat="$(_site_mercure_compat "$domain")"
+  cors="$(_site_mercure_cors_origins "$domain")"
+  printf '\thandle /.well-known/mercure {\n'
+  printf '\t\tmercure {\n'
+  printf '\t\t\tprotocol_version_compatibility %s\n' "$compat"
+  printf '\t\t\tpublisher_jwt {env.MERCURE_PUBLISHER_JWT_KEY} HS256\n'
+  printf '\t\t\tsubscriber_jwt {env.MERCURE_SUBSCRIBER_JWT_KEY} HS256\n'
+  if [[ -n "$cors" ]]; then
+    printf '\t\t\tcors_origins %s\n' "$cors"
+  fi
+  printf '\t\t}\n'
+  printf '\t}\n'
+}
+
 _caddy_reverse_proxy_body() {
   local upstream="$1" max_size="${2:-110MB}" with_host="${3:-1}"
   cat <<CADDY
@@ -666,9 +815,11 @@ _caddy_write_site() {
 gen_caddy_laravel() {
   local domain="$1"
   local svc; svc="$(_php_service_for_site "$domain")"
-  local body sse
+  local body="" sse mercure_blk
   sse="$(_caddy_laravel_sse_handles "$domain" "$svc")"
-  body="${sse}"$'\n'
+  mercure_blk="$(_caddy_laravel_mercure_handle "$domain")"
+  [[ -n "$sse" ]] && body+="${sse}"$'\n'
+  [[ -n "$mercure_blk" ]] && body+="${mercure_blk}"$'\n'
   body+="	handle {"$'\n'
   body+="$(_caddy_indent_block "$(_caddy_laravel_app_handler "$domain" "$svc" 1)")"$'\n'
   body+=$'\t}\n'

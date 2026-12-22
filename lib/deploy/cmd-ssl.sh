@@ -64,6 +64,9 @@ usage() {
   --domain=域名         站点域名
   --sse-prefixes=列表   Laravel SSE：写入 ${NGINX_CONF}/<域名>.sse-prefixes，生成 Caddy 时对匹配路径关闭压缩并立即 flush（update 只展示当前规则，改用本参数）。路径可含 {id} 自动生成正则；或 wave、~^/… 等。留空=删站点文件用全局
   环境变量 LARAVEL_SSE_PREFIXES  无 per-site 文件时的默认（空格/逗号分隔，规则同上）[默认: wave]
+  --mercure=y|n         Laravel 原生 Mercure Hub：启用/关闭 /.well-known/mercure 路由（元数据落盘 ${NGINX_CONF}/<域名>.mercure，不含密钥）
+  --mercure-cors=列表   Mercure 允许的跨域 Origin（http(s)://host[:port]，逗号或空格分隔；- 或留空清空）
+  --mercure-compat=N    Mercure protocol_version_compatibility 版本号（1..99 正整数）[默认: 8]
   --git=地址            Git 仓库地址（留空或省略=跳过 clone/pull）
   --git-branch=名称     clone/pull 使用的分支或标签（留空=默认分支；无 --git 时忽略）
   --git-ref=名称        update 时 checkout 指定 tag/commit（不 pull）

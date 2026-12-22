@@ -9,6 +9,9 @@ _DEPLOY_REDIS_PASSWORD="${REDIS_PASSWORD:-}"
 DOMAIN="" GIT_REPO="" GIT_BRANCH="" GIT_REF="" SITE_TYPE="" SITE_TYPE_CLI=0
 SITE_PHP_VERSION="" SITE_PHP_VERSION_CLI=0
 SITE_SSE_PREFIXES="" SITE_SSE_PREFIXES_CLI=0
+SITE_MERCURE="" SITE_MERCURE_CLI=0
+SITE_MERCURE_CORS="" SITE_MERCURE_CORS_CLI=0
+SITE_MERCURE_COMPAT="" SITE_MERCURE_COMPAT_CLI=0
 APP_NAME="" APP_NAME_CLI=0 REDIS_HOST="" REDIS_PORT="" REDIS_PORT_FROM_CLI=0 REDIS_PASSWORD="${_DEPLOY_REDIS_PASSWORD}"
 REDIS_HOST_FROM_CLI=0
 REDIS_PASSWORD_FROM_CLI=0
@@ -74,6 +77,12 @@ reset_menu_deploy_state() {
   SITE_PHP_VERSION_CLI=0
   SITE_SSE_PREFIXES=""
   SITE_SSE_PREFIXES_CLI=0
+  SITE_MERCURE=""
+  SITE_MERCURE_CLI=0
+  SITE_MERCURE_CORS=""
+  SITE_MERCURE_CORS_CLI=0
+  SITE_MERCURE_COMPAT=""
+  SITE_MERCURE_COMPAT_CLI=0
   APP_NAME=""
   APP_NAME_CLI=0
   REDIS_HOST=""
@@ -181,6 +190,10 @@ _validate_positive_int() {
   [[ "${1:-}" =~ ^[1-9][0-9]{0,5}$ ]]
 }
 
+_validate_mercure_compat() {
+  [[ "${1:-}" =~ ^[1-9][0-9]?$ ]]
+}
+
 _validate_yn_flag() {
   local flag="$1" val="$2"
   case "$val" in
@@ -198,7 +211,7 @@ _is_known_deploy_cli_flag() {
   [[ "$f" == --* || "$f" == "-f" ]] || return 1
   local k="${f%%=*}"
   case "$k" in
-    -f|--|--domain|--sse-prefixes|--git|--git-branch|--git-ref|--git-tag|--type|--php-version|--app-name|--redis-host|--redis-port|--redis-password|--need-db|--db-connection|--db-host|--db-port|--db-user|--db-name|--db-password|--create-db|--run-migrate|--run-seed|--add-crontab|--need-horizon|--frontend-root|--frontend-build|--frontend-build-cmd|--pm2-port|--pm2-cmd|--pm2-build|--spring-port|--spring-jar|--spring-build|--spring-profiles|--spring-java-opts|--proxy-pass|--webhook|--webhook-release-name|--webhook-secret|--webhook-github-token|--webhook-gitee-token|--webhook-asset-name|--webhook-incremental|--webhook-no-incremental|--webhook-only|--webhook-bind|--webhook-port|--webhook-path|--webhook-proxy-domain|--webhook-public-mode|--webhook-notify-url|--rollback-to|--rollback-index|--body-file|--headers-file|--event|--github-signature|--gitee-token|--env|--unset-env|--dns|--cf-token|--ali-key|--ali-secret|--dp-id|--dp-key|--gd-key|--gd-secret|--aws-access-key|--aws-secret-key|--tencent-secret-id|--tencent-secret-key|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--yes|--all|--json|--fix|--note|--source|--lines|--follow|--config-only|--export|--from-file|--auto-init|--no-restart)
+    -f|--|--domain|--sse-prefixes|--mercure|--mercure-cors|--mercure-compat|--git|--git-branch|--git-ref|--git-tag|--type|--php-version|--app-name|--redis-host|--redis-port|--redis-password|--need-db|--db-connection|--db-host|--db-port|--db-user|--db-name|--db-password|--create-db|--run-migrate|--run-seed|--add-crontab|--need-horizon|--frontend-root|--frontend-build|--frontend-build-cmd|--pm2-port|--pm2-cmd|--pm2-build|--spring-port|--spring-jar|--spring-build|--spring-profiles|--spring-java-opts|--proxy-pass|--webhook|--webhook-release-name|--webhook-secret|--webhook-github-token|--webhook-gitee-token|--webhook-asset-name|--webhook-incremental|--webhook-no-incremental|--webhook-only|--webhook-bind|--webhook-port|--webhook-path|--webhook-proxy-domain|--webhook-public-mode|--webhook-notify-url|--rollback-to|--rollback-index|--body-file|--headers-file|--event|--github-signature|--gitee-token|--env|--unset-env|--dns|--cf-token|--ali-key|--ali-secret|--dp-id|--dp-key|--gd-key|--gd-secret|--aws-access-key|--aws-secret-key|--tencent-secret-id|--tencent-secret-key|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--yes|--all|--json|--fix|--note|--source|--lines|--follow|--config-only|--export|--from-file|--auto-init|--no-restart)
       return 0
       ;;
   esac
@@ -209,7 +222,7 @@ _parse_flag_needs_value() {
   case "$1" in
     --*=*) return 1 ;;
     -f|--follow|--json|--fix|--yes|--all|--force-ssl|--ssl-staging|--skip-dns-check|--drop-db|--purge-code|--webhook-no-incremental|--webhook-only|--config-only|--export|--auto-init|--no-restart) return 1 ;;
-    --sse-prefixes|--php-version|--redis-password|--db-password|--frontend-root|--frontend-build-cmd|--pm2-port|--pm2-cmd|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts|--event|--github-signature|--gitee-token) return 1 ;;
+    --sse-prefixes|--mercure-cors|--mercure-compat|--php-version|--redis-password|--db-password|--frontend-root|--frontend-build-cmd|--pm2-port|--pm2-cmd|--spring-port|--spring-jar|--spring-profiles|--spring-java-opts|--event|--github-signature|--gitee-token) return 1 ;;
     --*) return 0 ;;
     *) return 1 ;;
   esac
@@ -261,6 +274,46 @@ parse_args() {
           SITE_SSE_PREFIXES="$1"
         else
           SITE_SSE_PREFIXES=""
+        fi
+        ;;
+      --mercure=*)       SITE_MERCURE="${1#*=}"; _validate_yn_flag "--mercure" "$SITE_MERCURE"; SITE_MERCURE_CLI=1 ;;
+      --mercure)         shift; SITE_MERCURE="$1"; _validate_yn_flag "--mercure" "$SITE_MERCURE"; SITE_MERCURE_CLI=1 ;;
+      --mercure-cors=*)
+        SITE_MERCURE_CORS="${1#*=}"
+        SITE_MERCURE_CORS_CLI=1
+        if [[ -n "$SITE_MERCURE_CORS" && "$SITE_MERCURE_CORS" != "-" ]] && declare -F _validate_mercure_cors_origins >/dev/null 2>&1; then
+          _validate_mercure_cors_origins "$SITE_MERCURE_CORS" || die "无效 --mercure-cors: ${SITE_MERCURE_CORS}（须为 http(s)://host[:port]，逗号或空格分隔）"
+        fi
+        ;;
+      --mercure-cors)
+        SITE_MERCURE_CORS_CLI=1
+        if [[ $# -ge 2 && "$2" != --* ]]; then
+          shift
+          SITE_MERCURE_CORS="$1"
+          if [[ -n "$SITE_MERCURE_CORS" && "$SITE_MERCURE_CORS" != "-" ]] && declare -F _validate_mercure_cors_origins >/dev/null 2>&1; then
+            _validate_mercure_cors_origins "$SITE_MERCURE_CORS" || die "无效 --mercure-cors: ${SITE_MERCURE_CORS}（须为 http(s)://host[:port]，逗号或空格分隔）"
+          fi
+        else
+          SITE_MERCURE_CORS=""
+        fi
+        ;;
+      --mercure-compat=*)
+        SITE_MERCURE_COMPAT="${1#*=}"
+        SITE_MERCURE_COMPAT_CLI=1
+        if [[ -n "$SITE_MERCURE_COMPAT" && "$SITE_MERCURE_COMPAT" != "-" ]]; then
+          _validate_mercure_compat "$SITE_MERCURE_COMPAT" || die "无效 --mercure-compat: ${SITE_MERCURE_COMPAT}（须为 1..99 的正整数）"
+        fi
+        ;;
+      --mercure-compat)
+        SITE_MERCURE_COMPAT_CLI=1
+        if [[ $# -ge 2 && "$2" != --* ]]; then
+          shift
+          SITE_MERCURE_COMPAT="$1"
+          if [[ -n "$SITE_MERCURE_COMPAT" && "$SITE_MERCURE_COMPAT" != "-" ]]; then
+            _validate_mercure_compat "$SITE_MERCURE_COMPAT" || die "无效 --mercure-compat: ${SITE_MERCURE_COMPAT}（须为 1..99 的正整数）"
+          fi
+        else
+          SITE_MERCURE_COMPAT=""
         fi
         ;;
       --git=*)           GIT_REPO="${1#*=}" ;;
