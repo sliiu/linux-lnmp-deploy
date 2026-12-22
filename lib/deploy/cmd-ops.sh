@@ -14,7 +14,7 @@ _ops_require_or_pick_domain() {
 
 _ops_assert_site_exists() {
   local dom="$1"
-  if [[ ! -d "${WWW_ROOT}/${dom}" && ! -f "$(site_caddy_file "$dom")" && ! -f "${NGINX_CONF}/${dom}.conf" ]]; then
+  if [[ ! -d "${WWW_ROOT}/${dom}" && ! -f "$(site_caddy_file "$dom")" && ! -f "$(site_type_file "$dom")" && ! -f "${NGINX_CONF}/${dom}.conf" ]]; then
     die "站点 ${dom} 不存在"
   fi
 }
@@ -587,6 +587,7 @@ cmd_maintenance() {
         die "Caddy 配置校验或重载失败，已原子回滚站点 ${DOMAIN} 的维护模式变更"
       fi
       _caddy_backup_commit
+      declare -F site_conf_sync >/dev/null 2>&1 && site_conf_sync "$DOMAIN"
       [[ "$own_lock" -eq 1 ]] && _webhook_release_lock "$DOMAIN"
       ok "站点 ${DOMAIN} 已进入 [维护中]（HTTP 503，Retry-After: 60，Webhook 自动部署通道保持畅通）"
       ;;
@@ -612,6 +613,7 @@ cmd_maintenance() {
         die "Caddy 配置校验或重载失败，已原子回滚站点 ${DOMAIN} 的维护模式变更"
       fi
       _caddy_backup_commit
+      declare -F site_conf_sync >/dev/null 2>&1 && site_conf_sync "$DOMAIN"
       [[ "$own_lock" -eq 1 ]] && _webhook_release_lock "$DOMAIN"
       ok "站点 ${DOMAIN} 已退出维护模式，正常恢复访问"
       ;;

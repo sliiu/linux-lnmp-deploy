@@ -43,6 +43,38 @@ _db_short_hash() {
   printf '%s' "${h:-000000}"
 }
 
+_default_db_name_for_domain() {
+  local d="${1:-}" slug=""
+  slug="$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/_/g; s/^_+//; s/_+$//')"
+  if [[ -z "$slug" || "$slug" =~ ^[0-9] || "$slug" = "mysql" || "$slug" = "postgres" ]]; then
+    slug="db_${slug:-app}"
+  fi
+  if [[ ${#slug} -gt 48 ]]; then
+    slug="${slug:0:40}_$(_db_short_hash "$d")"
+  fi
+  printf '%s' "$slug"
+}
+
+_generate_random_secret() {
+  local len="${1:-24}" raw=""
+  [[ "$len" =~ ^[0-9]+$ && "$len" -ge 8 ]] || len=24
+  if command -v python3 >/dev/null 2>&1; then
+    raw="$(python3 -c 'import secrets, string, sys
+n = int(sys.argv[1])
+alphabet = string.ascii_letters + string.digits
+print("".join(secrets.choice(alphabet) for _ in range(n)), end="")
+' "$len" 2>/dev/null || true)"
+  fi
+  while [[ ${#raw} -lt $len ]]; do
+    if command -v openssl >/dev/null 2>&1; then
+      raw+="$(openssl rand -base64 48 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' || true)"
+    else
+      raw+="$(dd if=/dev/urandom bs=128 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' || true)"
+    fi
+  done
+  printf '%s' "${raw:0:$len}"
+}
+
 _db_user_for_connection() {
   local name="${1:-}" h
   if [[ -n "${DB_USERNAME:-}" && "${DB_USERNAME}" != "root" && "${DB_USERNAME}" != "postgres" ]]; then

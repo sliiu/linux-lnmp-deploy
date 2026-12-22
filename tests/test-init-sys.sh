@@ -1077,7 +1077,7 @@ EOF
     grep -qxF "ubuntu ALL=(ALL) NOPASSWD:ALL" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 41
     ! grep -q "ecs-user" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 42
     ! grep -q "wheeladmin" "${MBOX}/etc/sudoers.d/zz-cloud-nopasswd" || exit 43
-    grep -qxF "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh" "${MBOX}/etc/sudoers.d/devops-deploy" || exit 52
+    grep -qxF "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh, /usr/local/bin/deploy-site" "${MBOX}/etc/sudoers.d/devops-deploy" || exit 52
     ! grep -qE "^[[:space:]]*Port[[:space:]]+22" "${MBOX}/etc/ssh/sshd_config" || exit 44
     ! grep -qE "^[[:space:]]*AllowUsers[[:space:]]+" "${MBOX}/etc/ssh/sshd_config" || exit 45
     [[ -f "${MBOX}/etc/ssh/sshd_config.d/00-lnmp-hardening.conf" && ! -f "${MBOX}/etc/ssh/sshd_config.d/99-lnmp-hardening.conf" ]] || exit 46
@@ -1415,6 +1415,246 @@ PY
 )"
 assert_eq "init.sh doctor warns on missing container composer and doctor --fix auto-installs cleanly" \
   "$doctor_composer_probe" "DOCTOR_COMPOSER_FIX_OK"
+
+# ── 14. P1-6 / P2-20：.ssh 属主按主组 chown、失败不吞、_ssh_user_has_key 校验属主/权限、deploy sudoers 双入口 ──
+ssh_owner_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2"
+    . "${ROOT}/lib/common.sh"
+    . "${ROOT}/lib/init/ssh.sh"
+    . "${ROOT}/lib/init/accounts.sh"
+    REAL_UID="$(command id -u)"
+    OTHER_UID=0
+    [[ "$REAL_UID" -ne 0 ]] || OTHER_UID=99999
+    H="${TMP}/owner_box/home/alice"
+    mkdir -p "${H}/.ssh"
+    chmod 700 "${H}/.ssh"
+    printf "ssh-ed25519 AAAAC3Nza alice@test\n" > "${H}/.ssh/authorized_keys"
+    chmod 600 "${H}/.ssh/authorized_keys"
+
+    getent() {
+      if [[ "${1:-}" = "passwd" && "${2:-}" = "alice" ]]; then
+        printf "alice:x:%s:4242::%s:/bin/bash\n" "$REAL_UID" "$H"; return 0
+      fi
+      command getent "$@" 2>/dev/null
+    }
+    GN_FAIL=0
+    id() {
+      if [[ "${*: -1}" = "alice" ]]; then
+        case "${1:-}" in
+          -gn) [[ "$GN_FAIL" -eq 0 ]] || return 1; printf "staffgrp\n" ;;
+          -g)  printf "4242\n" ;;
+          -u)  printf "%s\n" "$REAL_UID" ;;
+          *)   printf "uid=%s(alice)\n" "$REAL_UID" ;;
+        esac
+        return 0
+      fi
+      command id "$@"
+    }
+    CHOWN_ARGS="" CHOWN_RC=0
+    chown() { CHOWN_ARGS="$*"; return "$CHOWN_RC"; }
+    STAT_FAKE_PATH=""
+    stat() {
+      local fmt="${2:-}" p="${3:-}"
+      if [[ "$fmt" = "%u" && -n "$STAT_FAKE_PATH" && "$p" = "$STAT_FAKE_PATH" ]]; then
+        printf "%s\n" "$OTHER_UID"; return 0
+      fi
+      command stat "$@"
+    }
+
+    # 14a. 主组 != 用户名：chown 目标必须是 alice:staffgrp，而非 alice:alice
+    ensure_user_ssh_access alice skip || exit 11
+    [[ "$CHOWN_ARGS" = "-R alice:staffgrp ${H}/.ssh" ]] || { echo "14a:${CHOWN_ARGS}"; exit 12; }
+    _user_ssh_append_pubkey_line alice "ssh-ed25519 AAAAC3Nzb alice2@test" >/dev/null || exit 13
+    [[ "$CHOWN_ARGS" = "-R alice:staffgrp ${H}/.ssh" ]] || exit 14
+
+    # 14b. id -gn 取不到组名时回退数字 gid
+    GN_FAIL=1
+    ensure_user_ssh_access alice skip || exit 15
+    [[ "$CHOWN_ARGS" = "-R alice:4242 ${H}/.ssh" ]] || exit 16
+    GN_FAIL=0
+
+    # 14c. chown 失败绝不吞掉：返回非零
+    CHOWN_RC=1
+    if ensure_user_ssh_access alice skip >/dev/null 2>&1; then exit 17; fi
+    if _user_ssh_append_pubkey_line alice "ssh-ed25519 AAAAC3Nzc x@test" >/dev/null 2>&1; then exit 18; fi
+    if _ssh_chown_user_ssh alice "${H}/.ssh" >/dev/null 2>&1; then exit 19; fi
+    CHOWN_RC=0
+
+    # 14d. _ssh_user_has_key：属主正确且非组/其他可写才算就绪
+    _ssh_user_has_key alice || exit 21
+    STAT_FAKE_PATH="${H}/.ssh/authorized_keys"
+    if _ssh_user_has_key alice; then exit 22; fi
+    STAT_FAKE_PATH="${H}/.ssh"
+    if _ssh_user_has_key alice; then exit 23; fi
+    STAT_FAKE_PATH=""
+    chmod 0770 "${H}/.ssh"
+    if _ssh_user_has_key alice; then exit 24; fi
+    chmod 0700 "${H}/.ssh"
+    chmod 0666 "${H}/.ssh/authorized_keys"
+    if _ssh_user_has_key alice; then exit 25; fi
+    chmod 0600 "${H}/.ssh/authorized_keys"
+    _ssh_user_has_key alice || exit 26
+    : > "${H}/.ssh/authorized_keys"
+    if _ssh_user_has_key alice; then exit 27; fi
+
+    # 14e. setup_devops_user 写入的 %lnmp-deploy sudoers 同时包含 deploy-site.sh 与 deploy-site
+    SUDOERS_DEST="" SUDOERS_CAPTURED=""
+    _write_sudoers_file() { SUDOERS_DEST="$1"; SUDOERS_CAPTURED="$2"; }
+    groupadd() { return 0; }
+    gpasswd() { return 0; }
+    chage() { return 0; }
+    _account_maybe_docker_group() { return 0; }
+    ensure_user_ssh_access() { return 0; }
+    _ssh_allowusers_add_user() { return 0; }
+    _sudo_keep_cloud_nopasswd() { return 0; }
+    mkdir() { return 0; }
+    DEVOPS_USER=alice DEVOPS_PWD="" DATA_DIR="" YES=1
+    setup_devops_user >/dev/null
+    [[ "$SUDOERS_DEST" = "/etc/sudoers.d/devops-deploy" ]] || exit 31
+    [[ "$SUDOERS_CAPTURED" = "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh, /usr/local/bin/deploy-site" ]] || { echo "14e:${SUDOERS_CAPTURED}"; exit 32; }
+    [[ "$SUDOERS_CAPTURED" == *"/usr/local/bin/deploy-site.sh"* && "$SUDOERS_CAPTURED" == *"/usr/local/bin/deploy-site" ]] || exit 33
+    declare -f _write_sudoers_file >/dev/null || exit 34
+    echo SSH_OWNER_OK
+  ' _ "$ROOT" "$TMP_ROOT" 2>&1 | tail -n 1 || true
+)"
+assert_eq "ssh chown uses primary group, failures surface, has_key checks owner/perms, deploy sudoers has both paths" \
+  "$ssh_owner_probe" "SSH_OWNER_OK"
+
+# 14f. _write_sudoers_file 在 mv 后调用 restorecon（P2-18）
+assert_ok "_write_sudoers_file runs restorecon after mv" \
+  grep -qE 'restorecon -F "\$dest"' "${ROOT}/lib/init/ssh.sh"
+
+# ── 15. P0-1 / P1-1 / P1-3 / P2-20 / P2-21 doctor 自愈、非 root 配置降级与 DEVOPS_USER 改名迁移 ──
+perm_doctor_probe="$(
+  "$BASH_BIN" -c '
+    set -euo pipefail
+    ROOT="$1" TMP="$2"
+    SCRIPT_DIR="$ROOT"
+    . "${ROOT}/lib/common.sh"
+    . "${ROOT}/lib/init/config.sh"
+    . "${ROOT}/lib/init/detect.sh"
+    . "${ROOT}/lib/init/docker.sh"
+    . "${ROOT}/lib/init/ssh.sh"
+    . "${ROOT}/lib/init/firewall.sh"
+    . "${ROOT}/lib/init/lnmp.sh"
+    . "${ROOT}/lib/init/cmd-config.sh"
+    . "${ROOT}/lib/init/doctor.sh"
+
+    # P2-20: 非 root 下 CONF_FILE 不可读时 conf_load 优雅降级而非 die
+    UNR="${TMP}/unreadable_env.conf"
+    printf "SSH_PORT=22999\n" > "$UNR"
+    chmod 0000 "$UNR"
+    if [[ "$(id -u)" -ne 0 ]]; then
+      LNMP_CONF_UNREADABLE=0
+      CONF_FILE="$UNR" LNMP_SECRETS_FILE="${TMP}/no_sec.conf" conf_load 2>/dev/null
+      [[ "${LNMP_CONF_UNREADABLE:-0}" = "1" ]] || { chmod 0600 "$UNR"; exit 11; }
+    fi
+    chmod 0600 "$UNR"
+
+    # P0-1 / P1-1 / P1-3: doctor 检出并 --fix 修复挂载穿透、旧版 logrotate、acme.sh 凭据与旧版 acme-renew.sh
+    PBOX="${TMP}/perm_doc_box"
+    DD="${PBOX}/data/docker-lnmp"
+    mkdir -p "${PBOX}/etc/logrotate.d" "${PBOX}/etc/cron.d" "${PBOX}/etc/sudoers.d" \
+      "${PBOX}/usr/local/bin" "${PBOX}/usr/local/libexec" \
+      "${DD}/caddy/data/docker-lnmp" "${DD}/caddy/data/caddy" \
+      "${DD}/php-82/caddy-data/docker-lnmp" "${DD}/php-82/caddy-data/caddy" \
+      "${DD}/ssl/ca" "${DD}/ssl/app.example.com_ecc" "${DD}/ssl/app.example.com" "${DD}/www"
+    cp "${ROOT}/scripts/lnmp-docker" "${PBOX}/usr/local/libexec/lnmp-docker"
+    cp "${ROOT}/scripts/lnmp-horizon" "${PBOX}/usr/local/libexec/lnmp-horizon"
+    chmod 0755 "${PBOX}/usr/local/libexec/lnmp-docker" "${PBOX}/usr/local/libexec/lnmp-horizon"
+    LNMP_BIN_DIR="${PBOX}/usr/local/bin" lnmp_install_cli_links "$ROOT" install >/dev/null
+
+    # 制造 P0-1 故障：顶层与 docker-lnmp 中间层被锁成 0700
+    chmod 0700 "${DD}/caddy/data" "${DD}/caddy/data/docker-lnmp" "${DD}/caddy/data/caddy" \
+      "${DD}/php-82/caddy-data" "${DD}/php-82/caddy-data/docker-lnmp" "${DD}/php-82/caddy-data/caddy"
+
+    # 制造 P1-1 故障：旧版含重复 logs/_global/*.log 且无 su 的 logrotate，且缺 cron.d/lnmp-log-retention
+    cat > "${PBOX}/etc/logrotate.d/lnmp" <<LR
+${DD}/logs/*/*.log
+${DD}/logs/_global/*.log
+/var/log/acme-renew.log {
+    daily
+    copytruncate
+}
+LR
+
+    # 制造 P1-3 故障：account.conf / ca / *_ecc 泄露为 0644/0755，且 acme-renew.sh 为旧版宽泛 _fix_ssl_perms
+    printf "SAVED_CF_Token=secret\n" > "${DD}/ssl/account.conf"
+    printf "CA_KEY\n" > "${DD}/ssl/ca/ca.key"
+    printf "ECC_CONF\n" > "${DD}/ssl/app.example.com_ecc/app.example.com.conf"
+    printf "CERT\n" > "${DD}/ssl/app.example.com/fullchain.cer"
+    printf "PRIVKEY\n" > "${DD}/ssl/app.example.com/app.example.com.key"
+    chmod 0644 "${DD}/ssl/account.conf" "${DD}/ssl/ca/ca.key" "${DD}/ssl/app.example.com_ecc/app.example.com.conf" \
+      "${DD}/ssl/app.example.com/fullchain.cer" "${DD}/ssl/app.example.com/app.example.com.key"
+    chmod 0755 "${DD}/ssl/ca" "${DD}/ssl/app.example.com_ecc" "${DD}/ssl/app.example.com"
+    cat > "${PBOX}/usr/local/bin/acme-renew.sh" <<ACME
+#!/bin/bash
+_fix_ssl_perms() {
+  find "${DD}/ssl" -type f ! -name "*.key" -exec chmod 0644 {} +
+}
+ACME
+    chmod 0755 "${PBOX}/usr/local/bin/acme-renew.sh"
+
+    # 旧版单路径 sudoers 也要被 legacy_migration 升级为双路径
+    printf "%%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh\n" > "${PBOX}/etc/sudoers.d/devops-deploy"
+    chmod 0440 "${PBOX}/etc/sudoers.d/devops-deploy"
+
+    cat > "${PBOX}/etc/lnmp-env.conf" <<CONF
+DEVOPS_USER=$(id -un)
+LNMP_DATA_DIR=${DD}
+CONTAINER_WWW=/data/docker-lnmp/www
+LNMP_SERVICES=php,acme
+EXTRA_PHP_VERSIONS=8.2
+CONF
+    chmod 0640 "${PBOX}/etc/lnmp-env.conf"
+    : > "${PBOX}/etc/lnmp-secrets.conf"
+    chmod 0600 "${PBOX}/etc/lnmp-secrets.conf"
+
+    LNMP_DOCTOR_ROOT="$PBOX" LNMP_ACME_SKIP_CRONTAB=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=0 run_init_doctor > "${PBOX}/p1.json" || true
+    grep -q "\"id\":\"caddy_mount_traverse\",\"status\":\"fail\"" "${PBOX}/p1.json" || exit 21
+    grep -q "\"id\":\"log_retention\",\"status\":\"fail\"" "${PBOX}/p1.json" || exit 22
+    grep -q "\"id\":\"ssl_secret_perms\",\"status\":\"fail\"" "${PBOX}/p1.json" || exit 23
+    grep -q "\"id\":\"acme_cron\",\"status\":\"warn\"" "${PBOX}/p1.json" || exit 24
+
+    LNMP_DOCTOR_ROOT="$PBOX" LNMP_ACME_SKIP_CRONTAB=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=1 run_init_doctor > "${PBOX}/p2.json"
+
+    m_of() { stat -c "%a" "$1" 2>/dev/null || stat -f "%Lp" "$1"; }
+    [[ "$(m_of "${DD}/caddy/data")" = "711" && "$(m_of "${DD}/caddy/data/docker-lnmp")" = "711" ]] || exit 25
+    [[ "$(m_of "${DD}/caddy/data/caddy")" = "700" ]] || exit 26
+    [[ "$(m_of "${DD}/php-82/caddy-data")" = "711" && "$(m_of "${DD}/php-82/caddy-data/docker-lnmp")" = "711" ]] || exit 27
+    [[ "$(m_of "${DD}/php-82/caddy-data/caddy")" = "700" ]] || exit 28
+    grep -q "^[[:space:]]*su root root" "${PBOX}/etc/logrotate.d/lnmp" || exit 29
+    ! grep -q "/logs/_global/" "${PBOX}/etc/logrotate.d/lnmp" || exit 30
+    [[ -f "${PBOX}/etc/cron.d/lnmp-log-retention" ]] && grep -q -- "-mtime +14 -delete" "${PBOX}/etc/cron.d/lnmp-log-retention" || exit 31
+    [[ "$(m_of "${DD}/ssl/account.conf")" = "600" ]] || exit 32
+    [[ "$(m_of "${DD}/ssl/ca")" = "700" && "$(m_of "${DD}/ssl/ca/ca.key")" = "600" ]] || exit 33
+    [[ "$(m_of "${DD}/ssl/app.example.com_ecc")" = "700" && "$(m_of "${DD}/ssl/app.example.com_ecc/app.example.com.conf")" = "600" ]] || exit 34
+    [[ "$(m_of "${DD}/ssl/app.example.com/fullchain.cer")" = "644" ]] || exit 35
+    grep -q "_lnmp_ssl_perms_apply" "${PBOX}/usr/local/bin/acme-renew.sh" || exit 36
+    grep -qxF "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh, /usr/local/bin/deploy-site" "${PBOX}/etc/sudoers.d/devops-deploy" || exit 37
+
+    # 二次复检全绿
+    LNMP_DOCTOR_ROOT="$PBOX" LNMP_ACME_SKIP_CRONTAB=1 \
+      LNMP_DOCTOR_DISK_FREE_PCT=60 LNMP_DOCTOR_INODE_FREE_PCT=80 \
+      DOCTOR_JSON=1 DOCTOR_FIX=0 run_init_doctor > "${PBOX}/p3.json"
+    grep -q "\"id\":\"caddy_mount_traverse\",\"status\":\"ok\"" "${PBOX}/p3.json" || exit 38
+    grep -q "\"id\":\"log_retention\",\"status\":\"ok\"" "${PBOX}/p3.json" || exit 39
+    grep -q "\"id\":\"ssl_secret_perms\",\"status\":\"ok\"" "${PBOX}/p3.json" || exit 40
+
+    # P2-21: _init_migrate_devops_user 给出清晰迁移清单提示
+    mig_out="$(_init_migrate_devops_user oldops newops 2>&1)"
+    [[ "$mig_out" == *"DEVOPS_USER 已由 oldops 改为 newops"* ]] || exit 41
+    echo PERM_DOCTOR_OK
+  ' _ "$ROOT" "$TMP_ROOT" 2>&1 | tail -n 1 || true
+)"
+assert_eq "doctor heals P0-1 mount traverse, P1-1 logrotate, P1-3 ssl creds & legacy acme-renew, P2-20/21 degrade & migrate" \
+  "$perm_doctor_probe" "PERM_DOCTOR_OK"
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

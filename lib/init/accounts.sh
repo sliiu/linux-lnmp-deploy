@@ -373,11 +373,12 @@ account_user_add_interactive() {
   chmod 750 "$_home" 2>/dev/null || true
   mkdir -p "${_home}/.ssh"
   chmod 700 "${_home}/.ssh"
-  chown -R "${name}:${name}" "${_home}/.ssh"
   ok "用户 ${name} 已创建"
+  _ssh_chown_user_ssh "$name" "${_home}/.ssh" \
+    || { warn "${name} 的 ~/.ssh 属主修正失败，已跳过 SSH 公钥与 AllowUsers 配置"; return 1; }
 
   if confirm "配置 SSH 公钥？" "y"; then
-    ensure_user_ssh_access "$name"
+    ensure_user_ssh_access "$name" || { warn "${name} 的 SSH 公钥配置失败，已跳过 AllowUsers"; return 1; }
   fi
   _ssh_allowusers_add_user "$name"
 }
@@ -484,7 +485,7 @@ _user_ssh_append_pubkey_line() {
     ok "已追加公钥"
   fi
   chmod 600 "$ak" 2>/dev/null || true
-  chown -R "${u}:${u}" "${home}/.ssh" 2>/dev/null || true
+  _ssh_chown_user_ssh "$u" "${home}/.ssh" || return 1
 }
 
 account_sshkey_menu_interactive() {
@@ -517,12 +518,12 @@ account_sshkey_menu_interactive() {
         if [[ -n "$fp" && -f "$fp" ]]; then
           while IFS= read -r pk || [[ -n "$pk" ]]; do
             [[ -z "$pk" || "$pk" =~ ^# ]] && continue
-            _user_ssh_append_pubkey_line "$name" "$pk"
+            _user_ssh_append_pubkey_line "$name" "$pk" || warn "${name} 公钥目录属主异常，sshd 可能拒绝该用户的公钥登录"
           done < "$fp"
         elif interactive_tty_ok; then
           read -rp "  粘贴公钥整行: " pk </dev/tty || pk=""
           printf '\n' >/dev/tty 2>/dev/null || true
-          _user_ssh_append_pubkey_line "$name" "$pk"
+          _user_ssh_append_pubkey_line "$name" "$pk" || warn "${name} 公钥目录属主异常，sshd 可能拒绝该用户的公钥登录"
         else
           die "缺少交互终端，无法手动粘贴公钥"
         fi
@@ -534,7 +535,7 @@ account_sshkey_menu_interactive() {
         chmod 700 "${home}/.ssh"
         cp /root/.ssh/authorized_keys "$ak"
         chmod 600 "$ak"
-        chown -R "${name}:${name}" "${home}/.ssh"
+        _ssh_chown_user_ssh "$name" "${home}/.ssh" || { warn "已覆盖但属主修正失败，sshd 可能拒绝 ${name} 的公钥登录"; continue; }
         ok "已覆盖"
         ;;
       3)
@@ -547,7 +548,7 @@ account_sshkey_menu_interactive() {
         fi
         : >"$ak"
         chmod 600 "$ak" 2>/dev/null || true
-        chown "${name}:${name}" "$ak" 2>/dev/null || true
+        _ssh_chown_user_ssh "$name" "$ak" || { warn "已清空但属主修正失败"; continue; }
         ok "已清空"
         ;;
       *) return 0 ;;

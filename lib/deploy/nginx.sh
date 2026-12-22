@@ -4,6 +4,42 @@ site_caddy_file() {
   printf '%s/%s.caddy' "${CADDY_SITES:-${DATA_DIR}/caddy/sites}" "$1"
 }
 
+site_custom_caddy_dir() {
+  printf '%s/custom' "${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
+}
+
+site_custom_caddy_file() {
+  printf '%s/custom/%s.caddy' "${CADDY_SITES:-${DATA_DIR}/caddy/sites}" "$1"
+}
+
+_caddy_custom_import_line() {
+  local domain="$1" cf
+  cf="$(site_custom_caddy_file "$domain")"
+  if [[ -f "$cf" && -s "$cf" ]]; then
+    printf '\timport /etc/caddy/sites/custom/%s.caddy' "$domain"
+  fi
+}
+
+_caddy_extract_inline_custom() {
+  local src="$1"
+  [[ -f "$src" ]] || return 0
+  awk '
+    /^[[:space:]]*#[[:space:]]*USER CUSTOM BEGIN([[:space:]]|$)/ {
+      in_blk = 1
+      buf = $0 ORS
+      next
+    }
+    in_blk {
+      buf = buf $0 ORS
+      if ($0 ~ /^[[:space:]]*#[[:space:]]*USER CUSTOM END([[:space:]]|$)/) {
+        printf "%s", buf
+        buf = ""
+        in_blk = 0
+      }
+    }
+  ' "$src" 2>/dev/null || true
+}
+
 site_maintenance_file() {
   printf '%s/%s.maintenance' "$NGINX_CONF" "$1"
 }
@@ -592,21 +628,30 @@ _caddy_validate_and_reload_soft() {
 
 _caddy_write_site() {
   local domain="$1" body="$2" headers="${3:-}"
-  local dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}" tmp dest
+  local dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}" tmp dest custom_imp="" inline_blk=""
   _caddy_backup_begin "$domain"
   _ensure_shared_conf_dir "$dir"
   local tls
   tls="$(_caddy_tls_block "$domain")"
   [[ -n "$headers" ]] || headers="$(_caddy_security_headers)"
   dest="$(site_caddy_file "$domain")"
+  custom_imp="$(_caddy_custom_import_line "$domain")"
+  if [[ -f "$dest" ]]; then
+    inline_blk="$(_caddy_extract_inline_custom "$dest")"
+  fi
+  if [[ -z "$inline_blk" && "${_CADDY_BAK_DOMAIN:-}" = "$domain" && "${_CADDY_BAK_HAD_ORIG:-0}" -eq 1 && -n "${_CADDY_BAK_FILE:-}" && -f "$_CADDY_BAK_FILE" ]]; then
+    inline_blk="$(_caddy_extract_inline_custom "$_CADDY_BAK_FILE")"
+  fi
   tmp="$(mktemp "${dir}/.${domain}.caddy.tmp.XXXXXX")"
-  cat > "$tmp" <<CADDY
-${domain} {
-${tls}
-${headers}
-${body}
-}
-CADDY
+  {
+    printf '%s {\n' "$domain"
+    printf '%s\n' "$tls"
+    printf '%s\n' "$headers"
+    [[ -n "$custom_imp" ]] && printf '%s\n' "$custom_imp"
+    [[ -n "$inline_blk" ]] && printf '%s\n' "$inline_blk"
+    printf '%s\n' "$body"
+    printf '}\n'
+  } > "$tmp"
   fix_nginx_conf_d_file "$tmp"
   mv "$tmp" "$dest"
   fix_nginx_conf_d_file "$dest"
@@ -767,6 +812,12 @@ gen_caddy_frontend() {
 	handle {
 		root * ${root_path}
 		encode zstd gzip
+		# 拦截隐藏敏感路径（.git / .env* / 其他点文件），放行 ACME HTTP-01 的 /.well-known/*
+		@lnmp_hidden {
+			path /.git /.git/* /.env /.env.* */.*
+			not path /.well-known/*
+		}
+		respond @lnmp_hidden 404
 		try_files {path} {path}.html {path}/index.html /index.html
 		file_server
 		@html path /index.html
@@ -893,4 +944,109 @@ effective_frontend_subdir() {
     return
   fi
   printf '%s\n' ""
+}
+
+site_frontend_build_file() {
+  printf '%s/%s.frontend-build' "$NGINX_CONF" "$1"
+}
+
+site_frontend_build_cmd_file() {
+  printf '%s/%s.frontend-build-cmd' "$NGINX_CONF" "$1"
+}
+
+apply_site_frontend_build_cli() {
+  local domain="$1" bf cf
+  bf="$(site_frontend_build_file "$domain")"
+  cf="$(site_frontend_build_cmd_file "$domain")"
+  if [[ "${FRONTEND_BUILD_CLI:-0}" -eq 1 || -n "${FRONTEND_BUILD:-}" ]]; then
+    if [[ -z "${FRONTEND_BUILD:-}" || "${FRONTEND_BUILD}" = "-" ]]; then
+      rm -f "$bf" 2>/dev/null || true
+    else
+      case "${FRONTEND_BUILD}" in
+        y|n) _write_site_meta_atomic "$bf" "${FRONTEND_BUILD}" 664 ;;
+        *) die "无效 --frontend-build: ${FRONTEND_BUILD}（y|n）" ;;
+      esac
+    fi
+  fi
+  if [[ "${FRONTEND_BUILD_CMD_CLI:-0}" -eq 1 ]]; then
+    if [[ -z "${FRONTEND_BUILD_CMD:-}" || "${FRONTEND_BUILD_CMD}" = "-" ]]; then
+      rm -f "$cf" 2>/dev/null || true
+    else
+      _pm2_cmd_ok "${FRONTEND_BUILD_CMD}" || die "无效 --frontend-build-cmd"
+      _write_site_meta_atomic "$cf" "${FRONTEND_BUILD_CMD}" 664
+    fi
+  fi
+}
+
+effective_frontend_build() {
+  local domain="$1" f v
+  if [[ "${FRONTEND_BUILD_CLI:-0}" -eq 1 || -n "${FRONTEND_BUILD:-}" ]]; then
+    case "${FRONTEND_BUILD:-}" in
+      y|n) printf '%s' "$FRONTEND_BUILD"; return 0 ;;
+    esac
+  fi
+  f="$(site_frontend_build_file "$domain")"
+  if [[ -f "$f" ]]; then
+    v="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
+    case "$v" in
+      y|n) printf '%s' "$v"; return 0 ;;
+    esac
+  fi
+  printf 'n'
+}
+
+effective_frontend_build_cmd() {
+  local domain="$1" f v
+  if [[ "${FRONTEND_BUILD_CMD_CLI:-0}" -eq 1 ]]; then
+    v="${FRONTEND_BUILD_CMD:-}"
+    [[ "$v" = "-" ]] && v=""
+    printf '%s' "$v"
+    return 0
+  fi
+  f="$(site_frontend_build_cmd_file "$domain")"
+  if [[ -f "$f" ]]; then
+    v="$(head -n1 "$f" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+    [[ "$v" = "-" ]] && v=""
+    printf '%s' "$v"
+    return 0
+  fi
+  printf ''
+}
+
+run_frontend_build_if_enabled() {
+  local domain="$1"
+  local site_dir="${WWW_ROOT}/${domain}" build_flag custom_cmd pm node_v
+  build_flag="$(effective_frontend_build "$domain")"
+  [[ "$build_flag" = "y" ]] || return 0
+  [[ -d "$site_dir" ]] || die "前端站点目录不存在: ${site_dir}"
+  node_v="$(devops_bash_c 'node -v' 2>/dev/null || true)"
+  if [[ -z "$node_v" ]] && declare -F _ensure_or_auto_install_component >/dev/null 2>&1; then
+    _ensure_or_auto_install_component "node" "前端服务端构建需要 Node 运行时（用户 ${DEVOPS_USER}）" || true
+    node_v="$(devops_bash_c 'node -v' 2>/dev/null || true)"
+  fi
+  [[ -n "$node_v" ]] || die "前端服务端构建需要 Node 运行时（用户 ${DEVOPS_USER}）；请先执行 init.sh install node"
+  custom_cmd="$(effective_frontend_build_cmd "$domain")"
+  if [[ -f "${site_dir}/package.json" ]]; then
+    pm="$(_pm2_detect_pkg_manager "$site_dir")" || die "无法检测前端包管理器"
+    info "前端构建依赖安装 (${pm})..."
+    case "$pm" in
+      pnpm) _pm2_run_as_devops "$site_dir" "pnpm install --frozen-lockfile || pnpm install" ;;
+      yarn) _pm2_run_as_devops "$site_dir" "yarn install --frozen-lockfile || yarn install" ;;
+      npm)  _pm2_run_as_devops "$site_dir" "npm ci || npm install" ;;
+    esac
+  fi
+  if [[ -n "$custom_cmd" ]]; then
+    _pm2_cmd_ok "$custom_cmd" || die "无效前端构建命令: ${custom_cmd}"
+    info "执行前端自定义构建: ${custom_cmd}..."
+    _pm2_run_as_devops "$site_dir" "$custom_cmd"
+    ok "前端自定义构建完成"
+  else
+    [[ -f "${site_dir}/package.json" ]] || die "前端站点启用了服务端构建，但缺少 ${site_dir}/package.json 且未指定 --frontend-build-cmd"
+    grep -q '"build"' "${site_dir}/package.json" 2>/dev/null \
+      || die "前端 ${site_dir}/package.json 缺少 scripts.build，请添加 build 脚本或指定 --frontend-build-cmd"
+    pm="$(_pm2_detect_pkg_manager "$site_dir")"
+    info "执行前端构建 (${pm} run build)..."
+    _pm2_run_as_devops "$site_dir" "${pm} run build"
+    ok "前端构建完成"
+  fi
 }

@@ -21,12 +21,20 @@ _Avoid_: 框架, 模板
 _Avoid_: Nginx, lnmp-nginx
 
 **FrankenPHP**:
-默认 PHP Web 运行时。容器名 `lnmp-php`，镜像 `dunglas/frankenphp:1.14.2-php<版本>`，PHP 仅 8.2–8.5。Caddy 跑在这个容器里。
+默认 PHP Web 运行时。容器名 `lnmp-php`，镜像 `dunglas/frankenphp:1.14.2-php<版本>`，PHP 仅 8.2–8.5。Caddy 跑在这个容器里（UID/GID `33:33`）；Laravel 运行期 CLI（`migrate`、`optimize`、`schedule:run`、Horizon）同样以 `-u 33:33` 在该容器内执行，`composer` 及修改代码树的 `key:generate`/`storage:link` 则以 `DEVOPS_USER` 执行。
 _Avoid_: php-fpm, Nginx + PHP
 
 **Caddy 站点配置**:
 写在数据目录 `caddy/sites` 的站点文件。`nginx/conf.d` 只存放端口、PHP 版本、TLS 模式等元数据。
 _Avoid_: Nginx 配置, conf.d 站点配置
+
+**Caddy 自定义片段**:
+写在数据目录 `caddy/sites/custom/<域名>.caddy`（或站点 `.caddy` 文件内 `# USER CUSTOM BEGIN` 与 `# USER CUSTOM END` 标记块之间）的用户自定义 Caddy 指令。`deploy-site` 重生成 Caddy 站点配置时会自动保留内联块并按需注入 `import /etc/caddy/sites/custom/<域名>.caddy`。
+_Avoid_: 直接手改 `.caddy` 托管区
+
+**声明式站点配置**:
+写在数据目录 `sites/<域名>.conf`（权限 `0664`）的非敏感 `KEY=VALUE` 站点清单，与 `nginx/conf.d` 元数据双向同步，供 `deploy-site config --export`、`deploy-site edit` 及 `--from-file` 使用；数据库密码、Webhook Secret 与自定义敏感变量仍保存在 `0640` 密钥文件中。
+_Avoid_: 在 `.conf` 清单中明文写入密码
 
 **Java 运行时**:
 用来构建和运行 Spring 站点的容器镜像。

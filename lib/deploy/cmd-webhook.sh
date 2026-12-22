@@ -376,6 +376,7 @@ cmd_webhook_enable() {
   [[ -n "$DOMAIN" ]] || { menu_fail "域名不能为空" || return 0; }
   require_domain "$DOMAIN"
   _webhook_configure_site || return 0
+  declare -F site_conf_sync >/dev/null 2>&1 && site_conf_sync "$DOMAIN"
 }
 
 cmd_webhook_disable() {
@@ -383,6 +384,7 @@ cmd_webhook_disable() {
   [[ -n "$DOMAIN" ]] || { menu_fail "域名不能为空" || return 0; }
   require_domain "$DOMAIN"
   rm -f "$(site_webhook_file "$DOMAIN")" 2>/dev/null || true
+  declare -F site_conf_sync >/dev/null 2>&1 && site_conf_sync "$DOMAIN"
   ok "已禁用 ${DOMAIN} 的 webhook"
 }
 
@@ -519,11 +521,23 @@ cmd_webhook_handle() {
   _webhook_assert_incoming_file "$WEBHOOK_BODY_FILE"
   [[ -z "${WEBHOOK_HEADERS_FILE:-}" ]] || _webhook_assert_incoming_file "$WEBHOOK_HEADERS_FILE"
   local nbytes delivery_id gh_sig="" gitee_token=""
+  # trap 在 EXIT 时执行，勿引用 local（函数返回后 set -u 会报 unbound variable）
+  # shellcheck disable=SC2034
   _WEBHOOK_BODY_CLEAN="$WEBHOOK_BODY_FILE"
+  # shellcheck disable=SC2034
   _WEBHOOK_HEADERS_CLEAN="${WEBHOOK_HEADERS_FILE:-}"
+  # shellcheck disable=SC2034
+  _WEBHOOK_SNAP_BODY=""
+  # shellcheck disable=SC2034
+  _WEBHOOK_SNAP_HEADERS=""
+  _lib_cleanup_register
   WEBHOOK_BODY_FILE="$(_webhook_snapshot_incoming "$WEBHOOK_BODY_FILE")" || die "无法安全读取 webhook body"
+  # shellcheck disable=SC2034
+  _WEBHOOK_SNAP_BODY="$WEBHOOK_BODY_FILE"
   if [[ -n "${WEBHOOK_HEADERS_FILE:-}" ]]; then
     WEBHOOK_HEADERS_FILE="$(_webhook_snapshot_incoming "$WEBHOOK_HEADERS_FILE")" || die "无法安全读取 webhook headers"
+    # shellcheck disable=SC2034
+    _WEBHOOK_SNAP_HEADERS="$WEBHOOK_HEADERS_FILE"
   fi
   nbytes="$(_webhook_file_size "$WEBHOOK_BODY_FILE")"
   if [[ "$nbytes" -gt "${WEBHOOK_MAX_BODY_BYTES:-5242880}" ]]; then
@@ -538,10 +552,6 @@ cmd_webhook_handle() {
     fi
   fi
   delivery_id="$(_webhook_delivery_id_from_headers "${WEBHOOK_HEADERS_FILE:-}" "$WEBHOOK_BODY_FILE")"
-  # trap 在 EXIT 时执行，勿引用 local（函数返回后 set -u 会报 unbound variable）
-  _WEBHOOK_SNAP_BODY="$WEBHOOK_BODY_FILE"
-  _WEBHOOK_SNAP_HEADERS="${WEBHOOK_HEADERS_FILE:-}"
-  _lib_cleanup_register
   _webhook_acquire_delivery_lock "$delivery_id" || die "无法锁定 webhook delivery"
   if _webhook_delivery_done "$delivery_id"; then
     _webhook_release_delivery_lock

@@ -211,11 +211,66 @@ _webhook_extract_archive "${arch_dir}/wrapped.tar.gz" "${arch_dir}/wrapped-out"
 [[ -f "${arch_dir}/wrapped-out/index.html" ]] \
   || { echo "FAIL: single release wrapper directory should be flattened" >&2; fail=1; }
 
+# P2-12: delivery lock file tightened to 0600 (and handed to _webhook_chown_devops) so root replay never blocks devops redelivery
+chown_seen="${DATA_DIR}/delivery-chown.log"
+: > "$chown_seen"
+(
+  _webhook_chown_devops() { printf '%s\n' "$*" >> "$chown_seen"; }
+  _webhook_acquire_delivery_lock "guid-p2-12-test"
+  _webhook_release_delivery_lock
+) || { echo "FAIL: _webhook_acquire_delivery_lock failed" >&2; fail=1; }
+dl_lock="$(_webhook_delivery_dir)/guid-p2-12-test.lock"
+if [[ -f "$dl_lock" ]]; then
+  dl_mode="$(stat -c '%a' "$dl_lock" 2>/dev/null || stat -f '%Lp' "$dl_lock" 2>/dev/null || true)"
+  [[ "$dl_mode" = "600" ]] || { echo "FAIL: delivery lock mode expected 600, got '${dl_mode}'" >&2; fail=1; }
+  grep -Fq "$dl_lock" "$chown_seen" || { echo "FAIL: delivery lock was not passed to _webhook_chown_devops" >&2; fail=1; }
+fi
+
+# Early die inside cmd_webhook_handle (e.g. body > WEBHOOK_MAX_BODY_BYTES) must still clean up incoming/ and handle-tmp/
+early_inc="${DATA_DIR}/webhook/incoming"
+mkdir -p "$early_inc"
+early_body="${early_inc}/oversize-body.json"
+early_hdr="${early_inc}/oversize-hdr.txt"
+printf '{"oversize":"0123456789abcdef0123456789abcdef"}\n' > "$early_body"
+printf 'Content-Type: application/json\n' > "$early_hdr"
+assert_fail "cmd_webhook_handle dies on oversized body" \
+  bash -c '
+    set -euo pipefail
+    LNMP_FORCE_NO_TTY=1
+    _ops_notified=1
+    DATA_DIR="$2"
+    NGINX_CONF="${DATA_DIR}/nginx/conf.d"
+    . "$1/lib/common.sh"
+    . "$1/lib/deploy/webhook.sh"
+    . "$1/lib/deploy/state.sh"
+    . "$1/lib/deploy/cmd-webhook.sh"
+    WEBHOOK_MAX_BODY_BYTES=10
+    parse_args --body-file "$3" --headers-file "$4" --event ""
+    cmd_webhook_handle 2>/dev/null
+  ' bash "$ROOT" "$DATA_DIR" "$early_body" "$early_hdr"
+[[ ! -e "$early_body" && ! -e "$early_hdr" ]] \
+  || { echo "FAIL: early die in cmd_webhook_handle leaked incoming files" >&2; fail=1; }
+if [[ -d "${DATA_DIR}/webhook/handle-tmp" ]] && [[ -n "$(ls -A "${DATA_DIR}/webhook/handle-tmp" 2>/dev/null || true)" ]]; then
+  echo "FAIL: early die in cmd_webhook_handle leaked handle-tmp snapshot files" >&2
+  fail=1
+fi
+
 stub="${DATA_DIR}/slow-deploy-site.sh"
-cat > "$stub" <<'EOF'
+cat > "$stub" <<EOF
 #!/usr/bin/env bash
-if [[ "${1:-}" == "webhook" && "${2:-}" == "handle" ]]; then
-  sleep 4
+set -euo pipefail
+LNMP_FORCE_NO_TTY=1
+_ops_notified=1
+. "${ROOT}/lib/common.sh"
+. "${ROOT}/lib/deploy/state.sh"
+if [[ "\${1:-}" == "webhook" && "\${2:-}" == "handle" ]]; then
+  shift 2
+  printf '%s\n' "\$*" > "${DATA_DIR}/slow-handle-args.txt"
+  parse_args "\$@"
+  [[ -n "\$WEBHOOK_BODY_FILE" && -f "\$WEBHOOK_BODY_FILE" ]]
+  [[ -n "\$WEBHOOK_HEADERS_FILE" && -f "\$WEBHOOK_HEADERS_FILE" ]]
+  sleep 2.5
+  rm -f "\$WEBHOOK_BODY_FILE" "\$WEBHOOK_HEADERS_FILE"
   exit 0
 fi
 exit 0
@@ -253,12 +308,83 @@ else
   end_ts="$(python3 -c 'import time; print(time.time())')"
   elapsed="$(python3 -c "print(float('${end_ts}') - float('${start_ts}'))")"
   body="$(cat "${DATA_DIR}/hook.out")"
+  reaped=0
+  for _ in $(seq 1 25); do
+    if grep -q "webhook handle finished rc=0" "${DATA_DIR}/serve.err" 2>/dev/null; then
+      reaped=1
+      break
+    fi
+    sleep 0.2
+  done
   kill "$serve_pid" 2>/dev/null || true
   wait "$serve_pid" 2>/dev/null || true
+  serve_pid=""
   [[ "$http_code" == "202" ]] || { echo "FAIL: async webhook should return 202 (got '${http_code}')" >&2; fail=1; }
   [[ "$body" == "accepted" ]] || { echo "FAIL: async webhook body should be accepted (got '${body}')" >&2; fail=1; }
   python3 -c "import sys; sys.exit(0 if float('${elapsed}') < 2 else 1)" \
     || { echo "FAIL: webhook waited for handle (${elapsed}s)" >&2; fail=1; }
+  [[ "$reaped" -eq 1 ]] || {
+    echo "FAIL: headerless async webhook handle did not finish with rc=0" >&2
+    cat "${DATA_DIR}/serve.err" >&2 || true
+    fail=1
+  }
+  if grep -q -- '--event' "${DATA_DIR}/slow-handle-args.txt" 2>/dev/null; then
+    echo "FAIL: headerless webhook should not pass empty --event flag (got: $(cat "${DATA_DIR}/slow-handle-args.txt"))" >&2
+    fail=1
+  fi
+fi
+
+# End-to-end verification against real deploy-site.sh without X-GitHub-Event / X-Gitee-Event (e.g. Gateway Release custom webhook)
+port2="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+DEVOPS_USER="$DEVOPS_USER" LNMP_DATA_DIR="$DATA_DIR" \
+  LNMP_CONF_FILE="${DATA_DIR}/no-lnmp-env.conf" LNMP_SECRETS_FILE="${DATA_DIR}/no-lnmp-secrets.conf" \
+  WEBHOOK_PORT="$port2" WEBHOOK_BIND=127.0.0.1 WEBHOOK_PATH=/hooks WEBHOOK_PUBLIC_MODE=local \
+  _webhook_run_python_server "${ROOT}/deploy-site.sh" >/dev/null 2>"${DATA_DIR}/serve-real.err" &
+serve_pid=$!
+ready2=0
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if curl --noproxy '*' -fsS "http://127.0.0.1:${port2}/hooks" >/dev/null 2>&1; then
+    ready2=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$ready2" -ne 1 ]]; then
+  echo "FAIL: real deploy-site.sh webhook listener did not start" >&2
+  cat "${DATA_DIR}/serve-real.err" >&2 || true
+  kill "$serve_pid" 2>/dev/null || true
+  fail=1
+else
+  http_code2="$(curl --noproxy '*' -sS -o "${DATA_DIR}/hook-real.out" -w '%{http_code}' \
+    -X POST -H 'Content-Type: application/json' \
+    --data '{"event":"gateway-release","repository":"https://github.com/sliiu/unmatched-gateway-test","tag":"v1.0.0","artifact":"gateway.tar.gz"}' \
+    "http://127.0.0.1:${port2}/hooks")"
+  reaped2=0
+  for _ in $(seq 1 25); do
+    if grep -q "webhook handle finished rc=" "${DATA_DIR}/serve-real.err" 2>/dev/null; then
+      if grep -q "webhook handle finished rc=0" "${DATA_DIR}/serve-real.err" 2>/dev/null; then
+        reaped2=1
+      fi
+      break
+    fi
+    sleep 0.2
+  done
+  kill "$serve_pid" 2>/dev/null || true
+  wait "$serve_pid" 2>/dev/null || true
+  serve_pid=""
+  [[ "$http_code2" == "202" ]] || { echo "FAIL: real headerless gateway webhook should return 202 (got '${http_code2}')" >&2; fail=1; }
+  [[ "$reaped2" -eq 1 ]] || {
+    echo "FAIL: real deploy-site.sh headerless gateway webhook failed" >&2
+    cat "${DATA_DIR}/serve-real.err" >&2 || true
+    fail=1
+  }
 fi
 
 if [[ "$fail" -ne 0 ]]; then

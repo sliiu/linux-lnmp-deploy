@@ -414,6 +414,22 @@ _spring_write_env_file() {
   fi
   extras_file="$(mktemp)"
   _spring_extras_load_file "$file" "$extras_file"
+  if [[ ${#UNSET_ENV[@]} -gt 0 ]]; then
+    local uk utmp
+    for uk in ${UNSET_ENV[@]+"${UNSET_ENV[@]}"}; do
+      [[ -n "$uk" ]] || continue
+      [[ "$uk" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "无效 --unset-env 键名: ${uk}"
+      case "$uk" in
+        SERVER_PORT|SERVER_ADDRESS)
+          warn "忽略 --unset-env=${uk}（由站点端口与 SERVER_ADDRESS=0.0.0.0 固定写入）"
+          continue
+          ;;
+      esac
+      utmp="$(mktemp)"
+      grep -vE "^${uk}=" "$extras_file" > "$utmp" || true
+      mv "$utmp" "$extras_file"
+    done
+  fi
   if [[ ${#CUSTOM_ENV[@]} -gt 0 ]]; then
     for kv in "${CUSTOM_ENV[@]+"${CUSTOM_ENV[@]}"}"; do
       [[ -n "$kv" ]] || continue
@@ -590,14 +606,24 @@ _spring_build_site() {
 }
 
 _spring_prepare_data_dirs() {
-  local domain="$1" uid gid base
+  local domain="$1" uid gid base site_dir sub
   uid="$(id -u "${DEVOPS_USER}")"
   gid="$(id -g "${DEVOPS_USER}")"
-  base="${WWW_ROOT}/${domain}/.lnmp-spring-data"
+  site_dir="${WWW_ROOT}/${domain}"
+  base="${site_dir}/.lnmp-spring-data"
   mkdir -p "${base}/logs" "${base}/storage" "${base}/uploads" "${base}/data"
   if [[ "$(id -u)" -eq 0 ]]; then
     chown -R "${uid}:${gid}" "$base"
   fi
+  # 嵌套挂载点（/app/logs、/app/storage、/app/uploads）不存在时会被 dockerd 以 root:root 创建，
+  # 阻塞后续 devops 的 git checkout / rsync；docker run 前以 devops 属主预创建（P2-14）
+  for sub in logs storage uploads; do
+    [[ -e "${site_dir}/${sub}" || -L "${site_dir}/${sub}" ]] && continue
+    mkdir -p "${site_dir}/${sub}" >&2 || continue
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown "${uid}:${gid}" "${site_dir}/${sub}" 2>/dev/null || true
+    fi
+  done
   printf '%s' "$base"
 }
 
@@ -699,6 +725,7 @@ _spring_start_container() {
     --label "lnmp.role=spring" \
     --env-file "$envfile" \
     --user "${uid}:${gid}" \
+    -e HOME=/data \
     --entrypoint java \
     -v "${site_dir}:/app" \
     -v "${data_dir}/logs:/app/logs" \
@@ -770,6 +797,41 @@ reload_spring_site() {
   local domain="$1"
   [[ "$(_site_type_for_domain "$domain")" = "spring" ]] || return 0
   setup_spring "$domain"
+}
+
+reload_spring_site_config_only() {
+  local domain="$1"
+  local site_dir="${WWW_ROOT}/${domain}" port jar_rel="" profiles opts cname
+  [[ "$(_site_type_for_domain "$domain")" = "spring" ]] || return 0
+  mkdir -p "${NGINX_CONF}"
+  apply_spring_port_cli "$domain"
+  apply_spring_build_cli "$domain"
+  apply_spring_profiles_cli "$domain"
+  apply_spring_java_opts_cli "$domain"
+  if [[ -d "$site_dir" ]]; then
+    apply_spring_jar_cli "$domain"
+  fi
+  port="$(_spring_effective_port "$domain")"
+  _spring_write_meta_line "$(site_spring_port_file "$domain")" "$port"
+  profiles="$(_spring_effective_profiles "$domain")"
+  [[ "$profiles" != *$'\n'* && "$profiles" != *$'\r'* ]] || die "Spring profile 不能含换行"
+  opts="$(_spring_effective_java_opts "$domain")"
+  _spring_validate_java_opts "$opts"
+  if [[ -z "$profiles" ]]; then
+    _spring_write_meta_line "$(site_spring_profiles_file "$domain")" "-"
+  else
+    _spring_write_meta_line "$(site_spring_profiles_file "$domain")" "$profiles"
+  fi
+  _spring_write_meta_line "$(site_spring_java_opts_file "$domain")" "$opts"
+  _spring_write_meta_line "$(site_spring_build_file "$domain")" "$(_spring_effective_build "$domain")"
+  _spring_write_env_file "$domain" "$port" "$profiles"
+  [[ "${NO_RESTART:-0}" -eq 1 ]] && return 0
+  cname="$(spring_container_name "$domain")"
+  if command -v docker >/dev/null 2>&1 && docker inspect "$cname" >/dev/null 2>&1; then
+    jar_rel="$(_spring_resolve_jar "$domain")"
+    _spring_write_meta_line "$(site_spring_jar_file "$domain")" "$jar_rel"
+    _spring_start_container "$domain" "$jar_rel" "$opts"
+  fi
 }
 
 stop_spring_site() {

@@ -32,6 +32,7 @@ cmd_ssl() {
   local _fe_ssl=""
   [[ "$site_type" = "frontend" ]] && _fe_ssl=$(effective_frontend_subdir "$DOMAIN")
   issue_ssl "$DOMAIN" "$site_type" "${SSL_DNS}" "${FORCE_SSL:-}" "$_fe_ssl" || return 0
+  declare -F site_conf_sync >/dev/null 2>&1 && site_conf_sync "$DOMAIN"
 }
 
 # ═══════════════════════════════════════════════
@@ -42,9 +43,11 @@ usage() {
 用法: $0 <命令> [选项]
 
 命令:
-  add          部署新站点（无参数进入交互模式）
-  update       更新已有站点（有 .git 则 pull；Laravel：composer、migrate、optimize、Horizon）
+  add          部署新站点（无参数进入交互模式；支持 --from-file= 导入声明式配置、--auto-init 按需安装组件）
+  update       更新已有站点（有 .git 则 pull；支持 --config-only 仅刷配置与 Caddy、--all 批量更新全部站点）
                已有站点可 --webhook=release|tag 恢复/更新 Webhook 配置；--webhook-only 仅写配置
+  config       查看或轻量级修改站点配置与环境变量（不拉代码/不重装构建；支持 --json、--export、--from-file=）
+  edit         使用编辑器 (\$EDITOR) 交互修改站点声明式配置文件并校验生效
   rollback     回退到历史部署版本（webhook/自动部署或手动 backup 快照）
   backup       手动创建站点代码 + 数据库完整快照并记入 history.tsv（可用 rollback 一键恢复）
   logs         聚合查看站点日志（--source=all|deploy|caddy|app|webhook --lines=N [-f|--follow]）
@@ -107,10 +110,18 @@ usage() {
   --create-db=y|n       自动建库 [y]
   --run-migrate=y|n     执行 migrate [y]；update 时指定则可不交互（建议自动化加 --run-migrate=y 或 n）
   --run-seed=y|n        执行 db:seed [y]
-  --add-crontab=y|n     添加定时任务 [y]
-  --need-horizon=y|n    使用 Horizon [y]
+  --add-crontab=y|n     添加或移除 Laravel 定时任务 [y]（add/update/config 均支持动态开关）
+  --need-horizon=y|n    启用或移除 Laravel Horizon [y]（add/update/config 均支持动态开关）
   --frontend-root=      前端子目录（相对站点目录；留空则：存在 dist/→dist，否则→站点根）
-  --env=KEY=VALUE       自定义 ENV（可多次）
+  --frontend-build=y|n  前端站点部署/更新时是否在服务器执行构建 [默认: n]
+  --frontend-build-cmd= 自定义前端服务端构建命令（留空=按 lockfile 自动运行 npm/pnpm/yarn run build）
+  --env=KEY=VALUE       自定义 ENV（可多次，写入 .env 或 .spring-env）
+  --unset-env=KEY       删除指定 ENV 键（可多次，作用于 .env 或 .spring-env）
+  --from-file=路径      从声明式站点配置文件加载参数（命令行显式参数优先级更高）
+  --export              config：向 stdout 导出站点声明式配置文本（不含密钥）
+  --config-only         update：仅更新配置元数据并重生成/重载 Caddy（跳过备份、git pull、构建与 migrate）
+  --no-restart          config / update --config-only：仅写入配置文件与元数据，不重启/重载运行时
+  --auto-init           add：检测到缺失组件（php/caddy/pm2/java/acme/node）时自动调用 init.sh install 按需安装
   --dns=MODE            SSL: webroot | dns_cf | dns_ali | dns_dp | dns_gd | dns_aws | dns_tencent [webroot]
   --cf-token=           dns_cf: Cloudflare API Token
   --ali-key= --ali-secret=   dns_ali: 阿里云 DNS (acme.sh Ali_Key / Ali_Secret)
@@ -124,8 +135,8 @@ usage() {
   --yes                 非交互模式（使用安全默认值；remove 时默认保留数据库与代码目录）
   --drop-db             remove 时一并删除该站点的数据库与独占用户（若他站共享则自动跳过）
   --purge-code          remove 时一并删除 ${DATA_DIR:-/data/docker-lnmp}/www/<域名> 代码目录
-  --all                 status：检查 caddy/sites 中全部站点（简略；详单用 --domain）
-  --json                list / status / doctor：向 stdout 输出纯净 JSON（便于 jq 与监控脚本解析）
+  --all                 status / update：作用于全部已部署站点（如 update --all --config-only --yes）
+  --json                list / status / doctor / config：向 stdout 输出纯净 JSON（便于 jq 与监控脚本解析）
   --fix                 doctor：自动修复目录/配置文件/证书密钥/Laravel storage 等权限漂移
   --note=备注           backup：记录到部署历史的备份说明 [默认: manual]
   --source=来源         logs：all | deploy | caddy | app | webhook [默认: all]

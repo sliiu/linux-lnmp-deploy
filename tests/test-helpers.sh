@@ -348,6 +348,50 @@ assert_fail "equals form proxy domain already has a value" _parse_flag_needs_val
 assert_ok "space form still needs a value" _parse_flag_needs_value "--webhook-public-mode"
 assert_ok "space form domain still needs a value" _parse_flag_needs_value "--domain"
 assert_fail "boolean flag needs no value" _parse_flag_needs_value "--yes"
+assert_fail "--event exempted from _require_opt_val so empty string is allowed" _parse_flag_needs_value "--event"
+assert_fail "--github-signature exempted from _require_opt_val so empty string is allowed" _parse_flag_needs_value "--github-signature"
+assert_fail "--gitee-token exempted from _require_opt_val so empty string is allowed" _parse_flag_needs_value "--gitee-token"
+
+_test_parse_args_webhook_empty_opts() {
+  (
+    set -euo pipefail
+    WEBHOOK_EVENT="preset"
+    WEBHOOK_GH_SIG="preset-sig"
+    WEBHOOK_GITEE_TOKEN="preset-tok"
+    WEBHOOK_BODY_FILE=""
+    parse_args --event "" --github-signature "" --gitee-token "" --body-file /tmp/body.json
+    [[ -z "$WEBHOOK_EVENT" && -z "$WEBHOOK_GH_SIG" && -z "$WEBHOOK_GITEE_TOKEN" && "$WEBHOOK_BODY_FILE" = "/tmp/body.json" ]]
+  )
+}
+assert_ok "parse_args accepts explicit empty --event/--github-signature/--gitee-token" _test_parse_args_webhook_empty_opts
+
+_test_parse_args_webhook_nonempty_opts() {
+  (
+    set -euo pipefail
+    parse_args --event "release" --github-signature "sha256=abc" --gitee-token "tok123"
+    [[ "$WEBHOOK_EVENT" = "release" && "$WEBHOOK_GH_SIG" = "sha256=abc" && "$WEBHOOK_GITEE_TOKEN" = "tok123" ]]
+  )
+}
+assert_ok "parse_args accepts non-empty --event/--github-signature/--gitee-token" _test_parse_args_webhook_nonempty_opts
+
+assert_fail "parse_args rejects trailing lone --event" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; . "$2"; parse_args --event 2>/dev/null' \
+  bash "${ROOT}/lib/common.sh" "${ROOT}/lib/deploy/state.sh"
+assert_fail "parse_args rejects --event followed by --body-file" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; . "$2"; parse_args --event --body-file /tmp/a 2>/dev/null' \
+  bash "${ROOT}/lib/common.sh" "${ROOT}/lib/deploy/state.sh"
+assert_fail "parse_args rejects trailing lone --github-signature" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; . "$2"; parse_args --github-signature 2>/dev/null' \
+  bash "${ROOT}/lib/common.sh" "${ROOT}/lib/deploy/state.sh"
+assert_fail "parse_args rejects --github-signature followed by --body-file" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; . "$2"; parse_args --github-signature --body-file /tmp/a 2>/dev/null' \
+  bash "${ROOT}/lib/common.sh" "${ROOT}/lib/deploy/state.sh"
+assert_fail "parse_args rejects trailing lone --gitee-token" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; . "$2"; parse_args --gitee-token 2>/dev/null' \
+  bash "${ROOT}/lib/common.sh" "${ROOT}/lib/deploy/state.sh"
+assert_fail "parse_args rejects --gitee-token followed by --body-file" \
+  bash -c 'set -euo pipefail; LNMP_FORCE_NO_TTY=1; _ops_notified=1; . "$1"; . "$2"; parse_args --gitee-token --body-file /tmp/a 2>/dev/null' \
+  bash "${ROOT}/lib/common.sh" "${ROOT}/lib/deploy/state.sh"
 
 # ─── lib/load.sh: git failure probe, subdir isolation, *prefix/CRLF sha256 ───
 _lib_checkout_probe() {
@@ -1250,6 +1294,95 @@ EOF
 }
 assert_ok "_install_composer_in_php_container verifies SHA-256/SHA-384/Phar, falls back cleanly, and cleans temp files" \
   _test_install_composer_in_php_container
+
+_test_perm_audit_common_and_bootstrap() {
+  local tmpd rc=0
+  tmpd="$(mktemp -d)"
+  (
+    set -euo pipefail
+    . "${ROOT}/lib/common.sh"
+
+    # P2-13: _php_ext_clear_restart_needed / _php_ext_restart_satisfied tolerate non-writable DATA_DIR/php
+    DATA_DIR="${tmpd}/ro_data"
+    mkdir -p "${DATA_DIR}/php"
+    : > "${DATA_DIR}/php/.ext-restart-pending"
+    chmod 0555 "${DATA_DIR}/php"
+    _php_ext_clear_restart_needed "lnmp-php"
+    docker() {
+      if [[ "${1:-}" = "inspect" ]]; then
+        printf '2099-01-01T00:00:00Z\n'
+        return 0
+      fi
+      return 1
+    }
+    _php_ext_restart_satisfied "lnmp-php"
+    chmod 0755 "${DATA_DIR}/php"
+
+    # P2-16: non-root deploy_log_init under umask 022 explicitly tightens newly created sub_dir to 0770/2770
+    DATA_DIR="${tmpd}/log_data"
+    mkdir -p "${DATA_DIR}/logs"
+    chmod 2770 "${DATA_DIR}/logs" 2>/dev/null || chmod 0770 "${DATA_DIR}/logs"
+    (
+      umask 022
+      deploy_log_init "app.example.com"
+    )
+    local lmode
+    lmode="$(stat -c '%a' "${DATA_DIR}/logs/app.example.com" 2>/dev/null || stat -f '%Lp' "${DATA_DIR}/logs/app.example.com")"
+    [[ "$lmode" = "2770" || "$lmode" = "770" ]] || { echo "bad log subdir mode: ${lmode}" >&2; exit 11; }
+
+    # P2-18: _ensure_lnmp_docker_helper_root uses destination dir mktemp (not /tmp) and calls restorecon -F
+    local libexec_d="${tmpd}/libexec" sudo_d="${tmpd}/sudoers.d" rcon_log="${tmpd}/restorecon.log"
+    mkdir -p "$sudo_d"
+    visudo() {
+      local f="${2:-}"
+      # Must reside inside sudo_d, never /tmp
+      [[ "$f" == "${sudo_d}/."* ]] || { echo "sudo_tmp not in dest dir: $f" >&2; return 1; }
+      return 0
+    }
+    restorecon() { printf '%s\n' "$*" >> "$rcon_log"; return 0; }
+    SCRIPT_DIR="$ROOT" DEVOPS_USER="deploy_u" LNMP_TEST_ALLOW_NONROOT_HELPER_INSTALL=1 \
+      LNMP_LIBEXEC_DIR="$libexec_d" LNMP_SUDOERS_DOCKER_FILE="${sudo_d}/lnmp-docker" \
+      _ensure_lnmp_docker_helper_root
+    [[ -x "${libexec_d}/lnmp-docker" && -x "${libexec_d}/lnmp-horizon" ]] || exit 12
+    grep -q "^deploy_u ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker" "${sudo_d}/lnmp-docker" || exit 13
+    grep -q -- "-F ${sudo_d}/lnmp-docker" "$rcon_log" || exit 14
+
+    # P2-22: _lnmp_repo_ensure_readable / _boot_repo_readable open 0700 repo + ancestor traverse under umask 077
+    local anc="${tmpd}/hardened_opt" repo="${tmpd}/hardened_opt/repo"
+    (
+      umask 077
+      mkdir -p "${repo}/lib/init" "${repo}/scripts"
+      printf '#!/usr/bin/env bash\n' > "${repo}/init.sh"
+      printf '#!/usr/bin/env bash\n' > "${repo}/deploy-site.sh"
+      printf '# lib\n' > "${repo}/lib/common.sh"
+      printf '# init\n' > "${repo}/lib/init/lnmp.sh"
+      printf '#!/usr/bin/env bash\n' > "${repo}/scripts/lnmp-docker"
+    )
+    chmod 0700 "$anc" "$repo" "${repo}/lib" "${repo}/scripts"
+    chmod 0600 "${repo}/lib/common.sh" "${repo}/deploy-site.sh"
+    LNMP_TEST_ALLOW_NONROOT_REPO_PERMS=1 LNMP_TRAVERSE_OWNER_UID="$(id -u)" \
+      _lnmp_repo_ensure_readable "$repo"
+    local amode rmode cmode
+    amode="$(stat -c '%a' "$anc" 2>/dev/null || stat -f '%Lp' "$anc")"
+    rmode="$(stat -c '%a' "$repo" 2>/dev/null || stat -f '%Lp' "$repo")"
+    cmode="$(stat -c '%a' "${repo}/lib/common.sh" 2>/dev/null || stat -f '%Lp' "${repo}/lib/common.sh")"
+    (( (8#$amode & 8#0001) != 0 )) || { echo "ancestor missing o+x: $amode" >&2; exit 15; }
+    (( (8#$rmode & 8#0005) == 8#0005 )) || { echo "repo not a+rX: $rmode" >&2; exit 16; }
+    (( (8#$cmode & 8#0004) != 0 )) || { echo "common.sh not a+r: $cmode" >&2; exit 17; }
+
+    chmod 0700 "$anc" "$repo"
+    chmod 0600 "${repo}/lib/common.sh"
+    _BOOTSTRAP_SOURCE_ONLY=1 . "${ROOT}/bootstrap.sh"
+    BOOTSTRAP_TEST_REPO_PERMS=1 BOOTSTRAP_TRAVERSE_OWNER_UID="$(id -u)" _boot_repo_readable "$repo"
+    amode="$(stat -c '%a' "$anc" 2>/dev/null || stat -f '%Lp' "$anc")"
+    cmode="$(stat -c '%a' "${repo}/lib/common.sh" 2>/dev/null || stat -f '%Lp' "${repo}/lib/common.sh")"
+    (( (8#$amode & 8#0001) != 0 && (8#$cmode & 8#0004) != 0 )) || exit 18
+  ) || rc=1
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "P2-13/16/18/22 common.sh & bootstrap.sh permission hardening regressions" \
+  _test_perm_audit_common_and_bootstrap
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

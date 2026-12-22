@@ -210,6 +210,36 @@ _boot_sync_cli_links() {
   fi
 }
 
+# P2-22：加固镜像（umask 077）下 clone 的仓库对 devops 不可读，sudo deploy-site 也会因祖先目录缺 o+x 失败
+_boot_repo_readable() {
+  local dir="$1" d f p uid mode
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  [[ "$(id -u)" -eq 0 || "${BOOTSTRAP_TEST_REPO_PERMS:-0}" = "1" ]] || return 0
+  dir="$(cd -P "$dir" && pwd)"
+  chmod a+rX "$dir" 2>/dev/null || true
+  for d in lib scripts; do
+    [[ -d "${dir}/${d}" && ! -L "${dir}/${d}" ]] && { chmod -R a+rX "${dir}/${d}" 2>/dev/null || true; }
+  done
+  for f in "${dir}"/*.sh; do
+    [[ -f "$f" && ! -L "$f" ]] && { chmod a+r "$f" 2>/dev/null || true; }
+  done
+  p="$dir"
+  while [[ -n "$p" && "$p" != "/" ]]; do
+    p="${p%/*}"
+    [[ -z "$p" ]] && p="/"
+    if [[ -d "$p" && ! -L "$p" ]]; then
+      uid="$(stat -c '%u' "$p" 2>/dev/null || stat -f '%u' "$p" 2>/dev/null || echo x)"
+      mode="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null || echo 755)"
+      [[ "$mode" =~ ^[0-7]+$ ]] || mode=755
+      if [[ "$uid" = "${BOOTSTRAP_TRAVERSE_OWNER_UID:-0}" ]] && (( (8#$mode & 8#0001) == 0 )); then
+        chmod o+x "$p" 2>/dev/null || true
+      fi
+    fi
+    [[ "$p" = "/" ]] && break
+  done
+  return 0
+}
+
 if [[ "${_BOOTSTRAP_SOURCE_ONLY:-0}" = "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -260,6 +290,7 @@ esac
 
 if git -C "$_boot_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   _boot_ff_update "$_boot_dir"
+  _boot_repo_readable "$_boot_dir"
   _boot_sync_cli_links "$_boot_dir"
   exec bash "${_boot_dir}/${TARGET}" "$@"
 fi
@@ -278,5 +309,6 @@ else
   _boot_checkout_target "$INSTALL_DIR"
 fi
 
+_boot_repo_readable "$INSTALL_DIR"
 _boot_sync_cli_links "$INSTALL_DIR"
 exec bash "$INSTALL_DIR/${TARGET}" "$@"

@@ -18,15 +18,22 @@ _pm2_sanitize_unit_file() {
   local home_re
   home_re="$(printf '%s' "$home" | sed -e 's/[.[\\*^$()+?{|#]/\\&/g')"
   local tmp_unit
-  tmp_unit="$(mktemp)"
+  # 同目录 mktemp + mv，避免 /tmp 的 user_tmp_t SELinux 标签随 mv 带入 /etc/systemd（P2-18）
+  tmp_unit="$(mktemp "$(dirname "$unit_file")/.$(basename "$unit_file").XXXXXX")"
   sed -E \
     -e "s#${home_re}/\\.local/state/fnm_multishells/[^/:[:space:]\"']+#${stable_esc}#g" \
     -e "s#${home_re}/\\.local/share/fnm/node-versions/v[^/:[:space:]\"']+/installation#${stable_esc}#g" \
     -e "s#/([^/:[:space:]=\"']+/)*fnm_multishells/[^/:[:space:]\"']+#${stable_esc}#g" \
     -e "s#/([^/:[:space:]=\"']+/)*node-versions/v[^/:[:space:]\"']+/installation#${stable_esc}#g" \
     "$unit_file" > "$tmp_unit"
-  mv "$tmp_unit" "$unit_file"
+  chmod 0644 "$tmp_unit" 2>/dev/null || true
+  mv -f "$tmp_unit" "$unit_file"
   chmod 0644 "$unit_file" 2>/dev/null || true
+  if declare -F _lnmp_restorecon >/dev/null 2>&1; then
+    _lnmp_restorecon "$unit_file"
+  elif command -v restorecon >/dev/null 2>&1; then
+    restorecon -F "$unit_file" >/dev/null 2>&1 || true
+  fi
 }
 
 # 写入 systemd override drop-in，确保 PM2 在 Docker 网桥就绪后再恢复监听网关 IP 的站点
@@ -41,6 +48,18 @@ Wants=network-online.target docker.service
 After=network-online.target docker.service
 EOF
   chmod 0644 "${dropin_dir}/override.conf"
+  if declare -F _lnmp_restorecon >/dev/null 2>&1; then
+    _lnmp_restorecon "$dropin_dir" "${dropin_dir}/override.conf"
+  fi
+}
+
+# P2-17：pm2 startup 以 root 调用时可能在 ~/.pm2 下留下 root 属主文件，统一归还给 DEVOPS_USER
+_pm2_fix_home_owner() {
+  local home="${1:-}" grp
+  [[ -n "$home" && -d "${home}/.pm2" && ! -L "${home}/.pm2" ]] || return 0
+  grp="$(id -gn "${DEVOPS_USER}" 2>/dev/null || true)"
+  [[ -n "$grp" ]] || return 0
+  chown -R "${DEVOPS_USER}:${grp}" "${home}/.pm2" 2>/dev/null || warn "未能将 ${home}/.pm2 归还给 ${DEVOPS_USER}:${grp}"
 }
 
 _pm2_setup_startup() {
@@ -71,6 +90,7 @@ _pm2_setup_startup() {
 
   _pm2_sanitize_unit_file "$unit_file" "$home"
   _pm2_write_systemd_override "$unit"
+  _pm2_fix_home_owner "$home"
 
   systemctl daemon-reload 2>/dev/null || true
   systemctl enable "$unit" 2>/dev/null || true
@@ -94,6 +114,7 @@ install_pm2() {
 
   _pm2_setup_startup || die "PM2 systemd 开机自启配置失败"
   devops_bash_c "pm2 save" >/dev/null 2>&1 || true
+  _pm2_fix_home_owner "$(getent passwd "${DEVOPS_USER}" | cut -d: -f6 || true)"
 
   printf 'pm2=%s\n' "$pm2_ver" > "$PM2_MARKER"
   chmod 0644 "$PM2_MARKER" 2>/dev/null || true

@@ -17,6 +17,8 @@ YES="${YES:-0}"
 INIT_JSON="${INIT_JSON:-0}"
 INIT_FIX="${INIT_FIX:-0}"
 INIT_REMOVE="${INIT_REMOVE:-0}"
+INIT_NO_APPLY="${INIT_NO_APPLY:-0}"
+INIT_SET_FLAGS=""
 LNMP_NO_PULL="${LNMP_NO_PULL:-0}"
 
 # 出厂默认（/etc/lnmp-env.conf 与 CLI 会覆盖；NPM_REGISTRY 空 = 官方）
@@ -44,16 +46,20 @@ _init_is_help_invocation() {
 }
 
 _init_is_json_invocation() {
-  local a
+  local a p1="" p2=""
   for a in "$@"; do
     [[ "$a" = "--json" ]] && return 0
+    if [[ "$a" != -* ]]; then
+      if [[ -z "$p1" ]]; then p1="$a"; elif [[ -z "$p2" ]]; then p2="$a"; fi
+    fi
   done
+  [[ "$p1" = "config" && "$p2" = "get" ]] && return 0
   return 1
 }
 
 _init_allows_nonroot_boot() {
   _init_is_help_invocation "$@" && return 0
-  local a sub="" want_fix=0
+  local a sub="" sub2="" want_fix=0
   for a in "$@"; do
     case "$a" in
       --fix) want_fix=1 ;;
@@ -61,12 +67,22 @@ _init_allows_nonroot_boot() {
       *)
         if [[ -z "$sub" ]]; then
           sub="$a"
+        elif [[ -z "$sub2" ]]; then
+          sub2="$a"
         fi
         ;;
     esac
   done
   case "$sub" in
     status) return 0 ;;
+    config)
+      case "$sub2" in
+        ""|list|get) return 0 ;;
+        set)
+          [[ -n "${LNMP_CONF_FILE:-}" && -n "${LNMP_SECRETS_FILE:-}" ]] && return 0
+          ;;
+      esac
+      ;;
     doctor)
       if [[ "$want_fix" -eq 0 || -n "${LNMP_DOCTOR_ROOT:-}" ]]; then
         return 0
@@ -177,6 +193,8 @@ _source_lib lib/init/zsh.sh
 _source_lib lib/init/docker.sh
 _source_lib lib/init/ssh.sh
 _source_lib lib/init/accounts.sh
+_source_lib lib/init/lnmp-compose.sh
+_source_lib lib/init/lnmp-php.sh
 _source_lib lib/init/lnmp.sh
 _source_lib lib/init/node.sh
 _source_lib lib/init/pm2.sh
@@ -185,6 +203,7 @@ _source_lib lib/init/doctor.sh
 _source_lib lib/init/status.sh
 _source_lib lib/init/interactive.sh
 _source_lib lib/init/saferm.sh
+_source_lib lib/init/cmd-config.sh
 
 # ═══════════════════════════════════════════════
 #  CLI 用法
@@ -197,8 +216,9 @@ usage() {
   (无参数)                  交互模式
   status [--json]           查看当前状态（--json 输出纯净 JSON）
   doctor [--fix] [--json]   巡检基础设施与配置漂移（--fix 自动修复安全可修项）
-  link [--remove]           注册（或 --remove 移除）全局命令软链（lnmp-init / deploy-site）
-  install <组件>            安装指定组件
+  config [list|get|set]     查看或非交互修改全局配置（支持 --json、config get <KEY>、config set KEY=VAL [--no-apply]）
+  link [--remove]           注册（或 --remove 移除）全局命令软链及命令自动补全（lnmp-init / deploy-site）
+  install <组件[,组件...]>  按拓扑顺序安装单个或多个组件，或预设（preset:laravel | preset:pm2 | preset:spring）
   uninstall <组件>          卸载指定组件
   update lnmp [组件]        拉取镜像并重建容器（加 --no-pull 仅用本地镜像升级编排）；组件: caddy|php|mysql|postgres|redis|acme|phpmyadmin
   update java               重新拉取/更新 Java 运行与构建镜像
@@ -230,9 +250,10 @@ usage() {
 
 通用与安装选项（均支持 --flag=VALUE 与 --flag VALUE 两种写法）:
   --yes, -y               非交互确认（跳过可缺省口令与二次确认）
-  --json                  输出机器可读纯净 JSON（适用于 status / doctor）
+  --json                  输出机器可读纯净 JSON（适用于 status / doctor / config）
   --fix                   自动修复 doctor 检出的权限、包装器与配置漂移
-  --no-pull               跳过 docker pull，仅复用本机已有镜像升级 LNMP 编排与配置（用于 update lnmp）
+  --no-pull               跳过 docker pull，仅复用本机已有镜像升级 LNMP 编排与配置（用于 update lnmp / config set）
+  --no-apply              配合 config set：仅保存 /etc/lnmp-env.conf，不立即热重载或重建运行中容器
   --remove                配合 link 子命令移除已注册的全局软链
   --gh-proxy=URL          GitHub 代理（空或 - = 官方直连）
   --docker-mirrors=URL,.. Docker 镜像源（逗号分隔；空或 - = 清空）
@@ -245,6 +266,7 @@ usage() {
   --maven-image=IMG       无 mvnw 时的 Maven 镜像 [${MAVEN_IMAGE_DEFAULT}]
   --gradle-image=IMG      无 gradlew 时的 Gradle 镜像 [${GRADLE_IMAGE_DEFAULT}]
   --php-version=VER       PHP 主版本，对应 dunglas/frankenphp:1.14.2-phpVER（8.2–8.5）
+  --extra-php-versions=.. 额外共存 PHP 版本列表（逗号分隔，如 8.2,8.4；传 - 清空）
   --php-image=IMG         FrankenPHP 主容器镜像（覆盖默认镜像，如自建 ACR 镜像；传 - 清空恢复默认）
   --php-ext=EXT,...       PHP 扩展（逗号分隔）
   --caddy-image=IMG       Caddy 镜像 (如 caddy:2.9.1-alpine)
@@ -262,6 +284,7 @@ usage() {
   --devops-pwd=PWD        Devops 用户登录密码
   --wheel-pwd=PWD         Wheel 管理员登录密码
   --acme-email=EMAIL      ACME 邮箱
+  --acme-dns-default=MODE deploy-site 默认 SSL 校验方式（webroot|dns_cf|dns_ali|dns_dp|dns_gd|dns_aws|dns_tencent）
   --ssh-port=PORT         SSH 端口
   --root-login=no|key     SSH root 策略
   --devops-user=NAME      Devops 用户名
@@ -374,6 +397,24 @@ _init_apply_kv_flag() {
       PHP_VERSION="$val"
       _validate_php_version "$PHP_VERSION" || die "无效 --php-version: ${PHP_VERSION}（仅 8.2–8.5）"
       ;;
+    --extra-php-versions)
+      if [[ -z "$val" || "$val" = "-" ]]; then
+        # shellcheck disable=SC2034
+        EXTRA_PHP_VERSIONS=""
+      else
+        local _ev_csv="${val//[[:space:]]/}" _ev_one _ev_out=""
+        local -a _ev_arr=()
+        IFS=',' read -ra _ev_arr <<< "$_ev_csv"
+        for _ev_one in ${_ev_arr[@]+"${_ev_arr[@]}"}; do
+          [[ -z "$_ev_one" ]] && continue
+          _validate_php_version "$_ev_one" || die "无效 --extra-php-versions: ${_ev_one}（仅 8.2–8.5）"
+          case ",${_ev_out}," in *,"${_ev_one}",*) continue ;; esac
+          _ev_out+="${_ev_out:+,}${_ev_one}"
+        done
+        # shellcheck disable=SC2034
+        EXTRA_PHP_VERSIONS="$_ev_out"
+      fi
+      ;;
     --node-version)
       NODE_VERSION="$val"
       [[ "$NODE_VERSION" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "无效 --node-version: ${NODE_VERSION}"
@@ -436,6 +477,15 @@ _init_apply_kv_flag() {
       ACME_EMAIL="$val"
       [[ "$ACME_EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "无效 --acme-email"
       ;;
+    --acme-dns-default)
+      case "$val" in
+        webroot|dns_cf|dns_ali|dns_dp|dns_gd|dns_aws|dns_tencent)
+          # shellcheck disable=SC2034
+          ACME_SSL_DNS_DEFAULT="$val"
+          ;;
+        *) die "无效 --acme-dns-default: ${val}" ;;
+      esac
+      ;;
     --ssh-port)
       SSH_PORT="$val"
       _validate_port "$SSH_PORT" || die "无效 --ssh-port: ${SSH_PORT}"
@@ -465,12 +515,13 @@ _init_apply_kv_flag() {
       return 1
       ;;
   esac
+  INIT_SET_FLAGS+=" ${key#--}"
   return 0
 }
 
 _init_flag_takes_value() {
   case "$1" in
-    --gh-proxy|--docker-mirrors|--alpine-mirror|--php-version|--php-image|--node-version|--node-mirror|--java-image|--java-jdk-image|--maven-image|--gradle-image|--npm-registry|--php-ext|--caddy-image|--nginx-image|--mysql-image|--postgres-image|--redis-image|--acme-image|--phpmyadmin-image|--phpmyadmin-bind|--phpmyadmin-port|--mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--devops-pwd|--wheel-pwd|--acme-email|--ssh-port|--root-login|--devops-user|--wheel-user)
+    --gh-proxy|--docker-mirrors|--alpine-mirror|--php-version|--extra-php-versions|--php-image|--node-version|--node-mirror|--java-image|--java-jdk-image|--maven-image|--gradle-image|--npm-registry|--php-ext|--caddy-image|--nginx-image|--mysql-image|--postgres-image|--redis-image|--acme-image|--phpmyadmin-image|--phpmyadmin-bind|--phpmyadmin-port|--mysql-pwd|--postgres-pwd|--redis-pwd|--redis-password|--devops-pwd|--wheel-pwd|--acme-email|--acme-dns-default|--ssh-port|--root-login|--devops-user|--wheel-user)
       return 0
       ;;
     *)
@@ -534,6 +585,11 @@ _init_parse_cli_args() {
         LNMP_NO_PULL=1
         shift
         ;;
+      --no-apply)
+        # shellcheck disable=SC2034
+        INIT_NO_APPLY=1
+        shift
+        ;;
       --*=*)
         key="${arg%%=*}"
         val="${arg#*=}"
@@ -593,6 +649,8 @@ main() {
   fi
 
   conf_load
+  # shellcheck disable=SC2034
+  _INIT_CONF_DEVOPS_USER="${DEVOPS_USER:-devops}"
   export -n MYSQL_ROOT_PWD POSTGRES_PWD REDIS_PASSWORD 2>/dev/null || true
   DATA_DIR="${LNMP_DATA_DIR:-${DATA_DIR}}"
   # shellcheck disable=SC2034
@@ -607,6 +665,7 @@ main() {
   fi
 
   # 重放 CLI 参数以覆盖 conf_load 加载的落盘旧值，并剥离首项子命令保留子位置参数
+  INIT_SET_FLAGS=""
   _init_parse_cli_args ${orig_args[@]+"${orig_args[@]}"}
   INIT_POS_ARGS=("${INIT_POS_ARGS[@]:1}")
 
@@ -615,6 +674,9 @@ main() {
   case "$cmd" in
     status)
       show_status
+      ;;
+    config)
+      cmd_init_config ${INIT_POS_ARGS[@]+"${INIT_POS_ARGS[@]}"}
       ;;
     doctor)
       # shellcheck disable=SC2034
@@ -633,79 +695,41 @@ main() {
       lnmp_install_cli_links "${SCRIPT_DIR}" "$link_mode" || die "全局命令软链操作失败 (${link_mode})"
       ;;
     install)
-      local target="${INIT_POS_ARGS[0]:-}"
-      if [[ -z "$target" ]]; then usage; die "请指定要安装的组件"; fi
-
-      case "$target" in
-        bbr)      install_bbr ;;
-        firewall) install_firewall ;;
-        docker)   install_docker ;;
-        zsh)      install_zsh ;;
-        ssh)      install_ssh ;;
-        lnmp)
-          [[ -n "${LNMP_SERVICES:-}" ]] || LNMP_SERVICES="php"
-          if has_service "mysql"; then
-            [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "安装 LNMP/MySQL 需要 --mysql-pwd="
-          fi
-          if has_service "postgres"; then
-            [[ -n "${POSTGRES_PWD:-}" ]] || die "安装 PostgreSQL 需要 --postgres-pwd="
-          fi
-          if has_service "redis"; then
-            [[ -n "${REDIS_PASSWORD:-}" ]] || die "安装 Redis 需要 --redis-pwd="
-          fi
-          install_lnmp
-          ;;
-        nginx|caddy)
-          if _php_service_deployed; then
-            die "已部署 php（FrankenPHP 内含 Caddy），与独立 caddy 容器冲突；如需切换请先执行 uninstall php"
-          fi
-          _lnmp_service_remove "php"
-          _append_service "caddy"
-          install_lnmp "caddy"
-          ;;
-        php)
-          _append_service "php"
-          install_lnmp "php"
-          ;;
-        mysql)
-          [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "安装 MySQL 需要 --mysql-pwd="
-          _append_service "mysql"
-          install_lnmp "mysql"
-          ;;
-        postgres)
-          [[ -n "${POSTGRES_PWD:-}" ]] || die "安装 PostgreSQL 需要 --postgres-pwd="
-          _append_service "postgres"
-          install_lnmp "postgres"
-          ;;
-        redis)
-          [[ -n "${REDIS_PASSWORD:-}" ]] || die "安装 Redis 需要 --redis-pwd="
-          _append_service "redis"
-          install_lnmp "redis"
-          ;;
-        acme)
-          _append_service "acme"
-          install_lnmp "acme"
-          ;;
-        phpmyadmin)
-          if ! has_service "mysql" && ! container_any "mysql"; then
-            [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "首次安装 phpMyAdmin（联动安装 MySQL）需要 --mysql-pwd="
-            _append_service "mysql"
-          elif [[ -z "${MYSQL_ROOT_PWD:-}" ]]; then
-            die "安装 phpMyAdmin 需要已配置 MYSQL_ROOT_PWD 或传入 --mysql-pwd="
-          fi
-          _append_service "phpmyadmin"
-          install_lnmp "phpmyadmin"
-          ;;
-        node)     install_node ;;
-        pm2)      install_pm2 ;;
-        java)     install_java ;;
-        wheel)    setup_wheel_user ;;
-        cyber)    setup_cyber_users ;;
-        devops)   setup_devops_user ;;
-        saferm)   install_saferm ;;
-        *)        die "未知组件: $target" ;;
-      esac
-      conf_save
+      if [[ ${#INIT_POS_ARGS[@]} -eq 0 || -z "${INIT_POS_ARGS[0]:-}" ]]; then
+        usage
+        die "请指定要安装的组件"
+      fi
+      if declare -F install_components_dispatch >/dev/null 2>&1; then
+        install_components_dispatch "${INIT_POS_ARGS[@]}"
+      else
+        local target="${INIT_POS_ARGS[0]}"
+        case "$target" in
+          bbr)      install_bbr ;;
+          firewall) install_firewall ;;
+          docker)   install_docker ;;
+          zsh)      install_zsh ;;
+          ssh)      install_ssh ;;
+          lnmp)     [[ -n "${LNMP_SERVICES:-}" ]] || LNMP_SERVICES="php"; install_lnmp ;;
+          nginx|caddy)
+            _php_service_deployed && die "已部署 php（FrankenPHP 内含 Caddy），与独立 caddy 容器冲突；如需切换请先执行 uninstall php"
+            _lnmp_service_remove "php"; _append_service "caddy"; install_lnmp "caddy" ;;
+          php)      _append_service "php"; install_lnmp "php" ;;
+          mysql)    [[ -n "${MYSQL_ROOT_PWD:-}" ]] || die "安装 MySQL 需要 --mysql-pwd="; _append_service "mysql"; install_lnmp "mysql" ;;
+          postgres) [[ -n "${POSTGRES_PWD:-}" ]] || die "安装 PostgreSQL 需要 --postgres-pwd="; _append_service "postgres"; install_lnmp "postgres" ;;
+          redis)    [[ -n "${REDIS_PASSWORD:-}" ]] || die "安装 Redis 需要 --redis-pwd="; _append_service "redis"; install_lnmp "redis" ;;
+          acme)     _append_service "acme"; install_lnmp "acme" ;;
+          phpmyadmin) _append_service "phpmyadmin"; install_lnmp "phpmyadmin" ;;
+          node)     install_node ;;
+          pm2)      install_pm2 ;;
+          java)     install_java ;;
+          wheel)    setup_wheel_user ;;
+          cyber)    setup_cyber_users ;;
+          devops)   setup_devops_user ;;
+          saferm)   install_saferm ;;
+          *)        die "未知组件: $target" ;;
+        esac
+        conf_save
+      fi
       ;;
     update)
       local u_target="${INIT_POS_ARGS[0]:-}" sub="${INIT_POS_ARGS[1]:-}"

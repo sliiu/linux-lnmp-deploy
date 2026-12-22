@@ -99,6 +99,18 @@ _find_existing_conf() {
 }
 
 _HORIZON_PARSED_CONTAINER="lnmp-php"
+_HORIZON_PARSED_USER=""
+
+# Horizon worker 容器内身份：33:33（www-data，新版默认）或 DEVOPS UID:GID（旧配置兼容）。
+# 绝不允许 root / 0 / 其他任意 UID:GID。
+_horizon_user_ok() {
+  local u="$1"
+  case "$u" in
+    root|root:*|*:root|0|0:*|*:0) return 1 ;;
+    33:33) return 0 ;;
+  esac
+  [[ "$u" = "${_devops_uid}:${_devops_gid}" ]]
+}
 
 _horizon_conf_ok() {
   local f="$1" line key val seen_header=0 commands=0
@@ -106,7 +118,7 @@ _horizon_conf_ok() {
   _dom_re="$(_ere_escape "$domain")"
   _www_re="$(_ere_escape "$_www_dir")"
   _log_re="$(_ere_escape "${_data_dir}/www/${domain}/storage/logs/horizon.log")"
-  _cmd_re="^command=docker exec -u ${_devops_uid}:${_devops_gid} -w \"?${_www_re}/${_dom_re}\"? (lnmp-php[0-9]*) /bin/sh -c 'umask 0002; (exec )?php artisan horizon'$"
+  _cmd_re="^command=docker exec -u ([0-9]+:[0-9]+) -w \"?${_www_re}/${_dom_re}\"? (lnmp-php[0-9]*) /bin/sh -c 'umask 0002; (exec )?php artisan horizon'$"
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" ]] && continue
@@ -124,7 +136,9 @@ _horizon_conf_ok() {
         commands=$((commands + 1))
         [[ "$commands" -eq 1 ]] || return 1
         [[ "$line" =~ $_cmd_re ]] || return 1
-        _HORIZON_PARSED_CONTAINER="${BASH_REMATCH[1]}"
+        _horizon_user_ok "${BASH_REMATCH[1]}" || return 1
+        _HORIZON_PARSED_USER="${BASH_REMATCH[1]}"
+        _HORIZON_PARSED_CONTAINER="${BASH_REMATCH[2]}"
         ;;
       process_name) [[ "$val" = '%(program_name)s' ]] || return 1 ;;
       autostart|autorestart|redirect_stderr|stopasgroup|killasgroup) [[ "$val" = true ]] || return 1 ;;
@@ -168,43 +182,66 @@ _normalize_horizon_conf() {
 
 # 杀宿主机 docker exec 不会将 SIGTERM 传进容器；重载前先在容器内优雅执行 horizon:terminate。
 _terminate_container_horizon() {
-  local conf_file="" cname="lnmp-php"
+  local conf_file="" cname="lnmp-php" huser="${_devops_uid}:${_devops_gid}"
   if conf_file="$(_find_existing_conf)" && _horizon_conf_ok "$conf_file"; then
     cname="$_HORIZON_PARSED_CONTAINER"
+    [[ -n "$_HORIZON_PARSED_USER" ]] && huser="$_HORIZON_PARSED_USER"
   fi
+  _horizon_user_ok "$huser" || return 0
   command -v docker >/dev/null 2>&1 || return 0
   local names
   names="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
   if grep -qxF "$cname" <<< "$names"; then
-    docker exec -u "${_devops_uid}:${_devops_gid}" -w "${_www_dir}/${domain}" "$cname" \
+    docker exec -u "$huser" -w "${_www_dir}/${domain}" "$cname" \
       php artisan horizon:terminate >/dev/null 2>&1 || true
   fi
 }
 
+_tmp_files=()
+_cleanup_tmp() {
+  local f
+  for f in "${_tmp_files[@]+"${_tmp_files[@]}"}"; do
+    [[ -n "$f" ]] && rm -f "$f"
+  done
+  return 0
+}
+trap _cleanup_tmp EXIT
+
 case "$action" in
   write)
-    tmp="$(mktemp)"
-    norm="$(mktemp)"
+    # --check 不触碰 /etc；真写入时临时文件直接建在目标目录（同一文件系统原子 mv，
+    # 且不会把 /tmp 的 SELinux tmp_t 标签带进 /etc/supervisor）。隐藏名不匹配 *.conf/*.ini。
+    if [[ "$_check_only" -eq 1 ]]; then
+      tmp="$(mktemp)"
+      _tmp_files+=("$tmp")
+      norm="$(mktemp)"
+      _tmp_files+=("$norm")
+    else
+      dest="$(_conf_path)"
+      dest_dir="$(dirname "$dest")"
+      tmp="$(umask 077; mktemp "${dest_dir}/.${domain}-horizon.in.XXXXXX")"
+      _tmp_files+=("$tmp")
+      norm="$(umask 077; mktemp "${dest_dir}/.${domain}-horizon.tmp.XXXXXX")"
+      _tmp_files+=("$norm")
+    fi
     cat > "$tmp"
     if [[ ! -s "$tmp" ]]; then
-      rm -f "$tmp" "$norm"
       echo "空 Horizon 配置" >&2
       exit 1
     fi
     if ! _horizon_conf_ok "$tmp"; then
-      rm -f "$tmp" "$norm"
-      echo "Horizon 配置校验失败（域名或非特权 DEVOPS UID:GID 不匹配）" >&2
+      echo "Horizon 配置校验失败（域名不匹配或 -u 不是 33:33 / 非特权 DEVOPS UID:GID）" >&2
       exit 1
     fi
     _normalize_horizon_conf "$tmp" "$norm"
     rm -f "$tmp"
     if [[ "$_check_only" -eq 1 ]]; then
-      rm -f "$norm"
       exit 0
     fi
-    dest="$(_conf_path)"
-    mv "$norm" "$dest"
-    chmod 0644 "$dest"
+    chmod 0644 "$norm"
+    chown root:root "$norm" 2>/dev/null || true
+    mv -f "$norm" "$dest"
+    command -v restorecon >/dev/null 2>&1 && restorecon -F "$dest" 2>/dev/null || true
     ;;
   reload)
     if [[ "$_check_only" -eq 1 ]]; then
@@ -225,8 +262,24 @@ case "$action" in
       supervisorctl start "$prog" >/dev/null
     fi
     ;;
+  remove)
+    if [[ "$_check_only" -eq 1 ]]; then
+      exit 0
+    fi
+    _terminate_container_horizon
+    for d in /etc/supervisord.d /etc/supervisor/conf.d; do
+      rm -f "${d}/${domain}-horizon.conf" "${d}/${domain}-horizon.ini"
+    done
+    if command -v supervisorctl >/dev/null 2>&1; then
+      prog="laravel-horizon-${domain}"
+      supervisorctl stop "$prog" >/dev/null 2>&1 || true
+      supervisorctl remove "$prog" >/dev/null 2>&1 || true
+      supervisorctl reread >/dev/null 2>&1 || true
+      supervisorctl update >/dev/null 2>&1 || true
+    fi
+    ;;
   *)
-    echo "用法: lnmp-horizon [--check] write|reload <domain>" >&2
+    echo "用法: lnmp-horizon [--check] write|reload|remove <domain>" >&2
     exit 1
     ;;
 esac

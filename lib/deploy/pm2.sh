@@ -5,6 +5,7 @@
 site_type_file() { printf '%s/%s.site-type' "$NGINX_CONF" "$1"; }
 site_pm2_port_file() { printf '%s/%s.pm2-port' "$NGINX_CONF" "$1"; }
 site_pm2_cmd_file() { printf '%s/%s.pm2-cmd' "$NGINX_CONF" "$1"; }
+site_pm2_build_file() { printf '%s/%s.pm2-build' "$NGINX_CONF" "$1"; }
 site_proxy_pass_file() { printf '%s/%s.proxy-pass' "$NGINX_CONF" "$1"; }
 
 write_site_proxy_pass() {
@@ -348,6 +349,39 @@ apply_site_pm2_cmd_cli() {
   info "站点 ${domain} PM2 启动命令：${SITE_PM2_CMD}"
 }
 
+apply_site_pm2_build_cli() {
+  local domain="$1"
+  if [[ "${PM2_BUILD_CLI:-0}" -ne 1 && -z "${PM2_BUILD:-}" ]]; then
+    return 0
+  fi
+  if [[ -z "${PM2_BUILD:-}" || "${PM2_BUILD}" = "-" ]]; then
+    rm -f "$(site_pm2_build_file "$domain")" 2>/dev/null || true
+    return 0
+  fi
+  case "$PM2_BUILD" in
+    y|n) _write_site_meta_atomic "$(site_pm2_build_file "$domain")" "$PM2_BUILD" 664 ;;
+    *) die "无效 --pm2-build: ${PM2_BUILD}（y|n）" ;;
+  esac
+}
+
+_pm2_effective_build() {
+  local domain="$1" f v
+  if [[ -n "${PM2_BUILD:-}" ]]; then
+    case "$PM2_BUILD" in
+      y|n) printf '%s' "$PM2_BUILD"; return 0 ;;
+      *) die "无效 --pm2-build: ${PM2_BUILD}（y|n）" ;;
+    esac
+  fi
+  f="$(site_pm2_build_file "$domain")"
+  if [[ -f "$f" ]]; then
+    v="$(head -n1 "$f" 2>/dev/null | tr -d '[:space:]' || true)"
+    case "$v" in
+      y|n) printf '%s' "$v"; return 0 ;;
+    esac
+  fi
+  printf 'y'
+}
+
 _pm2_run_as_devops() {
   local site_dir="$1" cmd="$2" tmp_out rc=0
   tmp_out="$(mktemp)"
@@ -471,12 +505,17 @@ _pm2_wait_app_online() {
 
 _pm2_apply_custom_env() {
   local domain="$1"
-  local site_dir="${WWW_ROOT}/${domain}" envfile="${WWW_ROOT}/${domain}/.env" kv k v
-  [[ ${#CUSTOM_ENV[@]} -gt 0 ]] || return 0
+  local site_dir="${WWW_ROOT}/${domain}" envfile="${WWW_ROOT}/${domain}/.env" kv k v uk
+  [[ ${#CUSTOM_ENV[@]} -gt 0 || ${#UNSET_ENV[@]} -gt 0 ]] || return 0
   mkdir -p "$site_dir"
   if [[ ! -f "$envfile" ]]; then
+    [[ ${#CUSTOM_ENV[@]} -gt 0 ]] || return 0
     ( umask 077; : > "$envfile" )
   fi
+  for uk in ${UNSET_ENV[@]+"${UNSET_ENV[@]}"}; do
+    [[ -n "$uk" ]] || continue
+    env_unset "$uk" "$envfile"
+  done
   for kv in "${CUSTOM_ENV[@]+"${CUSTOM_ENV[@]}"}"; do
     [[ -n "$kv" ]] || continue
     k="${kv%%=*}"
@@ -513,8 +552,9 @@ _pm2_install_deps() {
 
 _pm2_run_build() {
   local domain="$1"
-  local site_dir="${WWW_ROOT}/${domain}" pm
-  [[ "${PM2_BUILD:-y}" != "y" ]] && { info "跳过构建（PM2_BUILD=n）"; return 0; }
+  local site_dir="${WWW_ROOT}/${domain}" pm bflag
+  bflag="$(_pm2_effective_build "$domain")"
+  [[ "$bflag" != "y" ]] && { info "跳过构建（PM2_BUILD=n）"; return 0; }
   [[ -f "${site_dir}/package.json" ]] || return 0
   grep -q '"build"' "${site_dir}/package.json" 2>/dev/null || { info "package.json 无 build 脚本，跳过"; return 0; }
   pm="$(_pm2_detect_pkg_manager "$site_dir")"
@@ -533,6 +573,7 @@ setup_pm2() {
   ensure_pm2_runtime
   apply_site_pm2_port_cli "$domain"
   apply_site_pm2_cmd_cli "$domain"
+  apply_site_pm2_build_cli "$domain"
   _pm2_apply_custom_env "$domain"
 
   port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-3000}")"
@@ -569,9 +610,13 @@ reload_pm2_site() {
   local site_dir="${WWW_ROOT}/${domain}" port app cmd env_prefix
   [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || return 0
   ensure_pm2_runtime
+  apply_site_pm2_build_cli "$domain"
   _pm2_apply_custom_env "$domain"
   port="$(pm2_port_for_site "$domain" || true)"
-  [[ -n "$port" ]] || die "缺少 ${NGINX_CONF}/${domain}.pm2-port"
+  if [[ -z "$port" ]]; then
+    port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-3000}")"
+    _write_site_meta_atomic "$(site_pm2_port_file "$domain")" "$port" 664
+  fi
   app="$(pm2_app_name "$domain")"
   _pm2_assert_name_available "$domain" "$app"
   env_prefix="$(_pm2_env_prefix "$port")"
@@ -592,6 +637,43 @@ reload_pm2_site() {
   else
     warn "PM2 进程 ${app} 不存在，重新 setup..."
     setup_pm2 "$domain"
+  fi
+}
+
+reload_pm2_site_config_only() {
+  local domain="$1"
+  local site_dir="${WWW_ROOT}/${domain}" port app cmd env_prefix
+  [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || return 0
+  apply_site_pm2_port_cli "$domain"
+  apply_site_pm2_cmd_cli "$domain"
+  apply_site_pm2_build_cli "$domain"
+  _pm2_apply_custom_env "$domain"
+  port="$(pm2_port_for_site "$domain" || true)"
+  if [[ -z "$port" ]]; then
+    port="$(allocate_pm2_port "$domain" "${SITE_PM2_PORT:-3000}")"
+    _write_site_meta_atomic "$(site_pm2_port_file "$domain")" "$port" 664
+  fi
+  [[ "${NO_RESTART:-0}" -eq 1 ]] && return 0
+  if ! _pm2_devops_bash_c "command -v pm2 >/dev/null 2>&1" 2>/dev/null; then
+    warn "当前环境未检测到 pm2，已仅写入配置元数据"
+    return 0
+  fi
+  app="$(pm2_app_name "$domain")"
+  if _pm2_devops_bash_c "pm2 describe $(_shell_quote "$app") &>/dev/null"; then
+    env_prefix="$(_pm2_env_prefix "$port")"
+    cmd="$(pm2_start_cmd_for_site "$domain" 2>/dev/null || true)"
+    info "PM2 配置热重载 ${app}（不重装依赖与构建）..."
+    if [[ "${SITE_PM2_CMD_CLI:-0}" -eq 1 && -n "$cmd" ]]; then
+      _pm2_devops_bash_c "pm2 delete $(_shell_quote "$app")" 2>/dev/null || true
+      _pm2_devops_bash_c "cd $(_shell_quote "$site_dir") && ${env_prefix} ${cmd}" || die "PM2 按新命令启动失败: ${app}"
+    else
+      _pm2_devops_bash_c "cd $(_shell_quote "$site_dir") && ${env_prefix} pm2 reload $(_shell_quote "$app") --update-env" \
+        || { [[ -n "$cmd" ]] && _pm2_devops_bash_c "cd $(_shell_quote "$site_dir") && ${env_prefix} ${cmd}"; } \
+        || die "PM2 reload 失败: ${app}"
+    fi
+    _pm2_wait_app_online "$app" "${PM2_WAIT_MAX:-15}"
+    _pm2_devops_bash_c "pm2 save" || die "PM2 save 失败"
+    ok "PM2 已按最新配置重载: ${app}"
   fi
 }
 

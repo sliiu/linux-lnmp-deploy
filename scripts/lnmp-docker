@@ -112,6 +112,37 @@ _under_data() {
   return 1
 }
 
+# 非 root 调用方可挂载的宿主机目录仅限站点代码与构建缓存子目录：
+# ${DATA_DIR}/www/<...> 与 ${DATA_DIR}/cache/<...>（不含其根本身）。
+# 拒绝 DATA_DIR 根、ssl、compose.env、mysql/redis/nginx 等敏感数据。
+_www_real="$(_realpath "${_data_real}/www" || printf '%s' "${_data_real}/www")"
+_cache_real="$(_realpath "${_data_real}/cache" || printf '%s' "${_data_real}/cache")"
+_spring_env_dir_real="$(_realpath "${_data_real}/nginx/conf.d" || printf '%s' "${_data_real}/nginx/conf.d")"
+
+_mount_src_allowed() {
+  local p="$1" base
+  for base in "$_www_real" "$_cache_real"; do
+    [[ -n "$base" && "$base" != "/" ]] || continue
+    case "$p" in
+      "${base}"/?*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# --env-file 仅允许 ${DATA_DIR}/nginx/conf.d/<domain>.spring-env（单层，不含子目录）。
+_spring_env_file_allowed() {
+  local p="$1" rel
+  [[ -n "$_spring_env_dir_real" && "$_spring_env_dir_real" != "/" ]] || return 1
+  case "$p" in
+    "${_spring_env_dir_real}"/?*.spring-env) ;;
+    *) return 1 ;;
+  esac
+  rel="${p#"${_spring_env_dir_real}"/}"
+  [[ "$rel" != */* ]] || return 1
+  [[ -f "$p" ]]
+}
+
 _allowed_mount() {
   local spec="$1" src rest dst mode="" real
   [[ -n "$spec" && "$spec" == *:* ]] || return 1
@@ -131,18 +162,25 @@ _allowed_mount() {
   [[ "$dst" = /* && "$dst" != "/" ]] || return 1
   real="$(_realpath "$src")" || return 1
   [[ "$real" != *"docker.sock"* ]] || return 1
-  _under_data "$real"
+  _under_data "$real" || return 1
+  _mount_src_allowed "$real"
 }
 
+# mode=run：仅 Spring 站点 .spring-env；mode=exec：另允许 ssl.sh 的 DNS-01 临时凭证文件。
 _allowed_env_file() {
-  local f="$1" real
+  local f="$1" mode="${2:-run}" real
   [[ "$f" = /* ]] || return 1
   [[ "$f" != *"/../"* && "$f" != *"/.." ]] || return 1
   real="$(_realpath "$f")" || return 1
   [[ "$real" != *"docker.sock"* ]] || return 1
-  case "$real" in
-    "${_data_real}"/*|/tmp/lnmp-acme-dns.*|/private/tmp/lnmp-acme-dns.*) return 0 ;;
-  esac
+  _spring_env_file_allowed "$real" && return 0
+  if [[ "$mode" = "exec" ]]; then
+    case "$real" in
+      /tmp/lnmp-acme-dns.*|/private/tmp/lnmp-acme-dns.*)
+        [[ "${real#*/lnmp-acme-dns.}" != */* ]] && return 0
+        ;;
+    esac
+  fi
   return 1
 }
 
@@ -559,13 +597,13 @@ _validate_exec() {
       --env-file)
         _require_next_val "$a" "$i" "$argc"
         val="${args[$((i + 1))]}"
-        _allowed_env_file "$val" || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
+        _allowed_env_file "$val" exec || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
         _EXEC_HAS_ENV=1
         i=$((i + 2))
         ;;
       --env-file=*)
         val="${a#*=}"
-        _allowed_env_file "$val" || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
+        _allowed_env_file "$val" exec || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
         _EXEC_HAS_ENV=1
         i=$((i + 1))
         ;;
@@ -675,12 +713,12 @@ _validate_run() {
       --env-file)
         _require_next_val "$a" "$i" "$argc"
         val="${args[$((i + 1))]}"
-        _allowed_env_file "$val" || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
+        _allowed_env_file "$val" run || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
         i=$((i + 2))
         ;;
       --env-file=*)
         val="${a#*=}"
-        _allowed_env_file "$val" || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
+        _allowed_env_file "$val" run || { echo "拒绝 docker env 文件: ${val}" >&2; exit 1; }
         i=$((i + 1))
         ;;
       -e|--env)

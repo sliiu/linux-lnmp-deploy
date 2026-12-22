@@ -44,6 +44,56 @@ _write_sudoers_file() {
   fi
   mv -f "$tmp" "$dest"
   chmod 440 "$dest"
+  if command -v restorecon >/dev/null 2>&1; then restorecon -F "$dest" 2>/dev/null || true; fi
+}
+
+# devops-deploy sudoers：同时放行 deploy-site.sh 与 deploy-site 两个 CLI 入口
+LNMP_DEPLOY_SUDOERS_LINE='%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh, /usr/local/bin/deploy-site'
+
+# 输出用户主组名（id -gn）；取不到组名时回退数字 gid（id -g）
+_ssh_user_primary_group() {
+  local u="$1" g=""
+  g="$(id -gn "$u" 2>/dev/null)" || g=""
+  [[ -n "$g" ]] || { g="$(id -g "$u" 2>/dev/null)" || g=""; }
+  [[ -n "$g" ]] || return 1
+  printf '%s' "$g"
+}
+
+# 将 ~/.ssh（或 authorized_keys）递归改为 用户:主组；失败时大声告警并返回非零，绝不静默吞掉
+_ssh_chown_user_ssh() {
+  local u="$1" path="$2" grp
+  if ! grp="$(_ssh_user_primary_group "$u")"; then
+    warn "无法获取 ${u} 的主组，${path} 属主未修正；sshd StrictModes 可能拒绝其公钥登录"
+    return 1
+  fi
+  if ! chown -R "${u}:${grp}" "$path"; then
+    warn "chown -R ${u}:${grp} ${path} 失败；sshd StrictModes 可能拒绝其公钥登录"
+    return 1
+  fi
+}
+
+# 输出路径属主 uid（GNU stat -c，回退 BSD stat -f 供 macOS 测试）
+_ssh_path_owner_uid() {
+  stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null
+}
+
+# 输出路径八进制权限位（GNU stat -c %a，回退 BSD stat -f %Lp）
+_ssh_path_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null
+}
+
+# authorized_keys 及其父目录 .ssh 必须属于该用户且不可被组/其他用户写，否则 sshd StrictModes 会拒绝
+_ssh_user_key_perms_ok() {
+  local u="$1" ak="$2" uid p o m
+  uid="$(id -u "$u" 2>/dev/null)" || return 1
+  [[ "$uid" =~ ^[0-9]+$ ]] || return 1
+  for p in "${ak%/*}" "$ak"; do
+    o="$(_ssh_path_owner_uid "$p")" || return 1
+    [[ "$o" = "$uid" ]] || return 1
+    m="$(_ssh_path_mode "$p")" || return 1
+    [[ "$m" =~ ^[0-7]+$ ]] || return 1
+    (( (8#$m & 8#022) == 0 )) || return 1
+  done
 }
 
 _ssh_file_has_pubkey() {
@@ -75,12 +125,14 @@ _ssh_keep_cloud_logins() {
 _ssh_user_has_key() {
   local u="$1" home ak
   if [[ "$u" = "root" ]]; then
-    _ssh_file_has_pubkey /root/.ssh/authorized_keys
-    return $?
+    ak=/root/.ssh/authorized_keys
+  else
+    home="$(getent passwd "$u" | cut -d: -f6 || true)"
+    [[ -n "$home" ]] || return 1
+    ak="${home}/.ssh/authorized_keys"
   fi
-  home="$(getent passwd "$u" | cut -d: -f6 || true)"
-  ak="${home}/.ssh/authorized_keys"
-  [[ -n "$home" ]] && _ssh_file_has_pubkey "$ak"
+  _ssh_file_has_pubkey "$ak" || return 1
+  _ssh_user_key_perms_ok "$u" "$ak"
 }
 
 _ssh_user_has_sudo() {
@@ -710,7 +762,7 @@ ensure_user_ssh_access() {
 
   local ak="${home}/.ssh/authorized_keys"
   if _ssh_file_has_pubkey "$ak"; then
-    chown -R "${u}:${u}" "${home}/.ssh" 2>/dev/null || true
+    _ssh_chown_user_ssh "$u" "${home}/.ssh" || return 1
     return 0
   fi
   case " ${_SSH_ACCESS_ASKED:-} " in
@@ -733,7 +785,7 @@ ensure_user_ssh_access() {
     printf '%s\n' "$key_line" >> "$ak"
   elif [[ "$mode" = "skip" ]]; then
     _SSH_ACCESS_ASKED="${_SSH_ACCESS_ASKED:-} $u"
-    chown -R "${u}:${u}" "${home}/.ssh" 2>/dev/null || true
+    _ssh_chown_user_ssh "$u" "${home}/.ssh" || return 1
     return 0
   else
     _SSH_ACCESS_ASKED="${_SSH_ACCESS_ASKED:-} $u"
@@ -756,7 +808,7 @@ ensure_user_ssh_access() {
   else
     warn "${u} 未配置 SSH 公钥；仅密钥登录时须从控制台登录后补充"
   fi
-  chown -R "${u}:${u}" "${home}/.ssh" 2>/dev/null || true
+  _ssh_chown_user_ssh "$u" "${home}/.ssh" || return 1
 }
 
 collect_user_ssh_access_into() {
@@ -845,7 +897,11 @@ setup_devops_user() {
   _account_maybe_docker_group "${DEVOPS_USER}"
 
   mkdir -p /usr/local/bin
-  _write_sudoers_file /etc/sudoers.d/devops-deploy "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh"
+  _write_sudoers_file /etc/sudoers.d/devops-deploy "$LNMP_DEPLOY_SUDOERS_LINE"
+  # P2-19：配置 devops 用户阶段即同步受限 helper lnmp-docker / lnmp-horizon，不等首次配置 cron/webhook
+  if declare -F _ensure_lnmp_docker_helper_root >/dev/null 2>&1; then
+    _ensure_lnmp_docker_helper_root || true
+  fi
 
   if [[ -n "${DATA_DIR:-}" && -d "${DATA_DIR}/logs" ]]; then
     local _dgrp
@@ -854,7 +910,8 @@ setup_devops_user() {
     chmod 2770 "${DATA_DIR}/logs" 2>/dev/null || true
   fi
 
-  ensure_user_ssh_access "${DEVOPS_USER}" "${DEVOPS_SSH_MODE:-interactive}" "${DEVOPS_SSH_LINE:-}"
+  ensure_user_ssh_access "${DEVOPS_USER}" "${DEVOPS_SSH_MODE:-interactive}" "${DEVOPS_SSH_LINE:-}" \
+    || die "${DEVOPS_USER} 的 ~/.ssh 属主修正失败，中止以免后续关闭密码登录导致锁死"
   _ssh_allowusers_add_user "${DEVOPS_USER}"
   _sudo_keep_cloud_nopasswd
 }
@@ -903,9 +960,11 @@ setup_wheel_user() {
   [[ -n "$_whome" && -d "$_whome" ]] || die "无法读取 ${WHEEL_USER} 家目录"
   mkdir -p "${_whome}/.ssh"
   chmod 700 "${_whome}/.ssh"
-  chown -R "${WHEEL_USER}:${WHEEL_USER}" "${_whome}/.ssh"
+  _ssh_chown_user_ssh "${WHEEL_USER}" "${_whome}/.ssh" \
+    || die "${WHEEL_USER} 的 ~/.ssh 属主修正失败，中止以免后续关闭密码登录导致锁死"
 
-  ensure_user_ssh_access "${WHEEL_USER}" "${WHEEL_SSH_MODE:-interactive}" "${WHEEL_SSH_LINE:-}"
+  ensure_user_ssh_access "${WHEEL_USER}" "${WHEEL_SSH_MODE:-interactive}" "${WHEEL_SSH_LINE:-}" \
+    || die "${WHEEL_USER} 的 ~/.ssh 属主修正失败，中止以免后续关闭密码登录导致锁死"
   _ssh_allowusers_add_user "${WHEEL_USER}"
   _sudo_keep_cloud_nopasswd
 }
@@ -978,11 +1037,11 @@ setup_cyber_users() {
     printf -v "${vars[$role]}" '%s' "$name"
 
     if [[ "$cyber_ssh_mode" = "root" ]]; then
-      ensure_user_ssh_access "$name" root
+      ensure_user_ssh_access "$name" root || die "${name} 的 ~/.ssh 属主修正失败，中止以免锁死"
     elif [[ "$cyber_ssh_mode" = "line" ]]; then
-      ensure_user_ssh_access "$name" line "$cyber_ssh_line"
+      ensure_user_ssh_access "$name" line "$cyber_ssh_line" || die "${name} 的 ~/.ssh 属主修正失败，中止以免锁死"
     elif [[ "$cyber_ssh_mode" = "each" ]]; then
-      ensure_user_ssh_access "$name"
+      ensure_user_ssh_access "$name" || die "${name} 的 ~/.ssh 属主修正失败，中止以免锁死"
     fi
     _ssh_allowusers_add_user "$name"
   done

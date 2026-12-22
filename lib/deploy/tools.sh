@@ -12,19 +12,22 @@ _install_lnmp_docker_helper() {
     if [[ -f "${SCRIPT_DIR}/scripts/lnmp-horizon" ]]; then
       install -m 755 "${SCRIPT_DIR}/scripts/lnmp-horizon" /usr/local/libexec/lnmp-horizon
     fi
-    sudo_tmp="$(umask 077; mktemp)"
+    mkdir -p /etc/sudoers.d
+    sudo_tmp="$(umask 077; mktemp /etc/sudoers.d/.lnmp-docker.tmp.XXXXXX)"
     {
       printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER}"
       printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "${DEVOPS_USER}"
     } > "$sudo_tmp"
     chmod 440 "$sudo_tmp"
+    chown root:root "$sudo_tmp" 2>/dev/null || chown root "$sudo_tmp" 2>/dev/null || true
     command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; die "缺少 visudo，拒绝写入 docker 助手 sudoers"; }
     if ! visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
       rm -f "$sudo_tmp"
       die "写入 docker 助手 sudoers 失败"
     fi
-    mv "$sudo_tmp" /etc/sudoers.d/lnmp-docker
+    mv -f "$sudo_tmp" /etc/sudoers.d/lnmp-docker
     chmod 440 /etc/sudoers.d/lnmp-docker
+    command -v restorecon >/dev/null 2>&1 && restorecon -F /etc/sudoers.d/lnmp-docker 2>/dev/null || true
   fi
   [[ -x /usr/local/libexec/lnmp-docker ]] || die "缺少 /usr/local/libexec/lnmp-docker"
 }
@@ -188,6 +191,20 @@ env_set() {
     printf '%s=%s\n' "$key" "$quoted" > "$tmp"
   fi
   # 保持目标文件原有 inode、属主、权限与 POSIX ACL
+  cat "$tmp" > "$envfile"
+  rm -f "$tmp"
+}
+
+env_unset() {
+  local key="$1" envfile="$2" tmp
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "env_unset: 非法 key: ${key}"
+  [[ -f "$envfile" ]] || return 0
+  tmp="$(mktemp)"
+  ENV_UNSET_K="$key" awk '
+    BEGIN { k = ENVIRON["ENV_UNSET_K"] }
+    $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { next }
+    { print }
+  ' "$envfile" > "$tmp"
   cat "$tmp" > "$envfile"
   rm -f "$tmp"
 }
@@ -394,13 +411,40 @@ horizon_supervisor_conf_write_path() {
   fi
 }
 
-# 与 composer install 相同属主、工作目录在站点根目录（root 跑脚本时避免用绝对路径直开 artisan 与卷内路径不一致）
+# 运行期 Laravel CLI 身份：与 Web FrankenPHP 同为 PHP_C_UID:PHP_C_GID（默认 33:33）。
+# migrate / optimize / config:cache / schedule:run / Horizon 读写 storage、bootstrap/cache 时与 Web 同 UID，
+# 避免 Flysystem 显式 chmod(0644/0700) 截断 ACL mask 及跨日按天日志的双 UID 互锁。
+_laravel_runtime_ids() {
+  printf '%s:%s' "${PHP_C_UID:-33}" "${PHP_C_GID:-33}"
+}
+
+# 运行期 artisan（33:33）；工作目录在站点根目录（root 跑脚本时避免用绝对路径直开 artisan 与卷内路径不一致）
 docker_php_artisan() {
+  local domain="$1"
+  shift
+  local cname; cname="$(_php_container_for_site "$domain")"
+  docker exec -u "$(_laravel_runtime_ids)" -w "${CONTAINER_WWW}/${domain}" "$cname" \
+    /bin/sh -c 'umask 0002; exec php artisan "$@"' artisan "$@"
+}
+
+# 需要写代码树（.env、public/storage 软链）的 artisan（key:generate / storage:link）以 devops 运行，
+# 使 .env 0640 与 public/ 0755 对 Web 33:33 保持只读，不降低 Web 安全边界
+docker_php_artisan_devops() {
   local domain="$1"
   shift
   local cname; cname="$(_php_container_for_site "$domain")"
   docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${domain}" "$cname" \
     /bin/sh -c 'umask 0002; exec php artisan "$@"' artisan "$@"
+}
+
+# 代码树（vendor/）属 devops：composer install 仍以 devops 运行；COMPOSER_HOME 指向可写缓存目录（P2-3）
+docker_composer_install_devops() {
+  local domain="$1" cname="$2"
+  docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" \
+    -e COMPOSER_HOME=/tmp/composer-cache -e COMPOSER_CACHE_DIR=/tmp/composer-cache "$cname" \
+    /bin/sh -c 'umask 0002; exec composer "$@"' composer install \
+    --working-dir="${CONTAINER_WWW}/${domain}" \
+    --no-dev --no-interaction --optimize-autoloader --no-progress --prefer-dist
 }
 
 ensure_composer_in_lnmp_php() {
@@ -450,7 +494,8 @@ ensure_lnmp_php_laravel_extensions() {
     fi
     docker restart "$cname"
     wait_container_running "$cname" 45
-    _php_ext_clear_restart_needed "$cname"
+    # 非 root（webhook devops）对 ${DATA_DIR}/php 无写权限时清理标记失败不应中断事务（P2-13）
+    _php_ext_clear_restart_needed "$cname" 2>/dev/null || true
     docker exec "$cname" php -r "$_req" 2>/dev/null \
       || die "Laravel 所需扩展仍未齐全，请检查 ${cname}"
     return 0
@@ -481,7 +526,7 @@ ensure_lnmp_php_laravel_extensions() {
       die "共享 PHP 容器 ${cname} 已安装缺失扩展，但未重启以免中断其他站点。请在维护窗口执行: docker restart ${cname}"
     fi
     docker restart "$cname"
-    _php_ext_clear_restart_needed "$cname"
+    _php_ext_clear_restart_needed "$cname" 2>/dev/null || true
   fi
   wait_container_running "$cname" 45
   docker exec "$cname" php -r "$_req" 2>/dev/null \
@@ -551,13 +596,16 @@ fix_nginx_conf_d_file() {
 
 normalize_nginx_conf_d() {
   local caddy_dir="${CADDY_SITES:-${DATA_DIR}/caddy/sites}"
+  local sites_dir="${SITES_META_DIR:-${DATA_DIR}/sites}"
   mkdir -p "${DATA_DIR}/nginx" "${DATA_DIR}/caddy"
   chmod 755 "${DATA_DIR}/nginx" "${DATA_DIR}/caddy" 2>/dev/null || true
   _ensure_shared_conf_dir "${NGINX_CONF}"
   _ensure_shared_conf_dir "$caddy_dir"
+  [[ -d "${caddy_dir}/custom" ]] && _ensure_shared_conf_dir "${caddy_dir}/custom"
+  [[ -d "$sites_dir" ]] && _ensure_shared_conf_dir "$sites_dir"
   local f bn
   shopt -s nullglob
-  for f in "${NGINX_CONF}"/* "$caddy_dir"/*.caddy "$caddy_dir"/*.security; do
+  for f in "${NGINX_CONF}"/* "$caddy_dir"/*.caddy "$caddy_dir"/*.security "${caddy_dir}/custom"/*.caddy "$sites_dir"/*.conf; do
     [[ -f "$f" ]] || continue
     bn="$(basename "$f")"
     case "$bn" in
@@ -572,36 +620,74 @@ normalize_nginx_conf_d() {
   shopt -u nullglob
 }
 
+# acme.sh 内部目录（<dom>_ecc、ca、隐藏目录）不是站点证书目录，不得按 Web 证书权限处理（P2-6）
+_ssl_is_acme_internal_dir() {
+  local bn="${1##*/}"
+  case "$bn" in
+    ''|.*|ca|*_ecc) return 0 ;;
+  esac
+  return 1
+}
+
+# acme.sh account.conf 可能含 DNS API 凭据（SAVED_CF_Token / SAVED_Ali_Key 等），固定 root 0600（P1-3）
+_ssl_secure_acme_account_conf() {
+  local f="${SSL_DIR}/account.conf"
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown root:root "$f" 2>/dev/null || chown root "$f" 2>/dev/null || true
+  fi
+  chmod 600 "$f" 2>/dev/null || true
+}
+
 fix_nginx_ssl_domain() {
   local domain="$1"
+  if _ssl_is_acme_internal_dir "$domain"; then
+    return 0
+  fi
   local d="${SSL_DIR}/${domain}"
   mkdir -p "$d" 2>/dev/null || true
   chmod 755 "${SSL_DIR}" "$d" 2>/dev/null || true
   local f bn
   shopt -s nullglob
   for f in "$d"/*; do
-    [[ -f "$f" ]] || continue
+    [[ -f "$f" && ! -L "$f" ]] || continue
     bn="${f##*/}"
     case "$bn" in
-      *.key) chmod 640 "$f" 2>/dev/null || true ;;
-      *)     chmod 644 "$f" 2>/dev/null || true ;;
+      *.key)
+        chmod 640 "$f" 2>/dev/null || true
+        chown "${NGINX_C_UID}:${NGINX_C_GID}" "$f" 2>/dev/null || true
+        ;;
+      *.cer|*.crt|*.pem)
+        chmod 644 "$f" 2>/dev/null || true
+        chown "${NGINX_C_UID}:${NGINX_C_GID}" "$f" 2>/dev/null || true
+        ;;
+      *)
+        # 证书/私钥以外的文件（acme.sh 域名 conf、csr 等）一律 root 0600
+        if [[ "$(id -u)" -eq 0 ]]; then
+          chown root:root "$f" 2>/dev/null || chown root "$f" 2>/dev/null || true
+        fi
+        chmod 600 "$f" 2>/dev/null || true
+        ;;
     esac
-    chown "${NGINX_C_UID}:${NGINX_C_GID}" "$f" 2>/dev/null || true
   done
   shopt -u nullglob
   chown "${NGINX_C_UID}:${NGINX_C_GID}" "$d" 2>/dev/null || true
+  _ssl_secure_acme_account_conf
 }
 
 normalize_nginx_ssl_trees() {
   [[ -d "${SSL_DIR}" ]] || return 0
   chmod 755 "${SSL_DIR}" 2>/dev/null || true
-  local sub
+  local sub bn
   shopt -s nullglob
   for sub in "${SSL_DIR}"/*/; do
     [[ -d "$sub" ]] || continue
-    fix_nginx_ssl_domain "$(basename "${sub%/}")"
+    bn="$(basename "${sub%/}")"
+    _ssl_is_acme_internal_dir "$bn" && continue
+    fix_nginx_ssl_domain "$bn"
   done
   shopt -u nullglob
+  _ssl_secure_acme_account_conf
 }
 
 normalize_nginx_cache_dir() {
@@ -622,15 +708,50 @@ _laravel_ensure_shared_php_group() {
   fi
 }
 
-# 无 setfacl：storage 由 devops 拥有，组为 PHP gid，目录 setgid，避免 777
+# 无 ACL（缺 setfacl 或文件系统不支持 ACL）回退：storage / bootstrap/cache 属主为运行期 UID（PHP_C_UID，
+# 与 Web、schedule:run、Horizon 同为 33），属组为 devops 主组（宿主机备份/清理），目录 2770、文件 0660。
+# 属主 33 + 属组 devops 已覆盖全部读写主体，other 不给任何权限（bootstrap/cache/config.php 含明文密钥），避免 777（P1-5）
 _laravel_storage_group_write() {
-  local base="$1"
-  _laravel_ensure_shared_php_group
-  mkdir -p "${base}/storage" "${base}/bootstrap/cache"
-  chown -R "${DEVOPS_USER}:${PHP_C_GID}" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
-  find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2775 {} + 2>/dev/null || true
-  find "${base}/storage" "${base}/bootstrap/cache" -type d ! -perm -020 -exec chmod 775 {} + 2>/dev/null || true
-  find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 664 {} + 2>/dev/null || true
+  local base="$1" dg
+  dg="$(_devops_primary_group)"
+  _laravel_ensure_shared_php_group 2>/dev/null || true
+  mkdir -p "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+  chown -R "${PHP_C_UID}:${dg}" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+  find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
+  find "${base}/storage" "${base}/bootstrap/cache" -type d ! -perm -020 -exec chmod 770 {} + 2>/dev/null || true
+  find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
+}
+
+# 按 setfacl 真实退出码判断 ACL 是否可用（不只看 command -v；EOPNOTSUPP 时走回退分支）
+_laravel_acl_usable() {
+  local probe="$1" perm="${2:-rwX}"
+  [[ -e "$probe" ]] || return 1
+  command -v setfacl >/dev/null 2>&1 || return 1
+  setfacl -m "u:${PHP_C_UID}:${perm}" "$probe" 2>/dev/null
+}
+
+# storage / bootstrap/cache：运行期（Web + CLI）同为 PHP_C_UID 可写；宿主机 devops 仍可备份/清理。
+# ACL 可用：devops 属主 2770/0660 + u:33/u:devops rwX（含默认 ACL）+ m::rwX；不可用：_laravel_storage_group_write。
+_laravel_apply_storage_perms() {
+  local base="$1" du_uid spec dspec
+  mkdir -p "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+  if _laravel_acl_usable "${base}/storage" rwX; then
+    du_uid="$(id -u "${DEVOPS_USER}" 2>/dev/null || true)"
+    chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+    find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
+    find "${base}/storage" "${base}/bootstrap/cache" -type d ! -perm -020 -exec chmod 770 {} + 2>/dev/null || true
+    find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
+    spec="u:${PHP_C_UID}:rwX"
+    dspec="u:${PHP_C_UID}:rwX"
+    if [[ -n "$du_uid" && "$du_uid" != "${PHP_C_UID}" ]]; then
+      spec+=",u:${du_uid}:rwX"
+      dspec+=",u:${du_uid}:rwX"
+    fi
+    setfacl -R  -m "${spec},m::rwX"  "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+    setfacl -dR -m "${dspec},m::rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+    return 0
+  fi
+  _laravel_storage_group_write "$base"
 }
 
 # FrankenPHP/Caddy 为 PHP_C_UID:PHP_C_GID（33:33）；storage/bootstrap/cache 需可写
@@ -643,7 +764,7 @@ fix_laravel_readable_for_web() {
     chmod a+rx "${base}/public" 2>/dev/null || true
     chmod -R a+rX "${base}/public" 2>/dev/null || true
   fi
-  if command -v setfacl &>/dev/null; then
+  if _laravel_acl_usable "$base" rX; then
     setfacl -R  -m "u:${PHP_C_UID}:rX"   "${base}" 2>/dev/null || true
     setfacl -dR -m "u:${PHP_C_UID}:rX"   "${base}" 2>/dev/null || true
     setfacl -R  -m "u:${NGINX_C_UID}:rX" "${base}" 2>/dev/null || true
@@ -660,12 +781,7 @@ fix_laravel_readable_for_web() {
       setfacl -m "u:${PHP_C_UID}:r" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
     fi
     if [[ -d "${base}/storage" ]]; then
-      chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
-      find "${base}/storage" "${base}/bootstrap/cache" -type d -exec chmod 2770 {} + 2>/dev/null || true
-      find "${base}/storage" "${base}/bootstrap/cache" -type d ! -perm -020 -exec chmod 770 {} + 2>/dev/null || true
-      find "${base}/storage" "${base}/bootstrap/cache" -type f -exec chmod 660 {} + 2>/dev/null || true
-      setfacl -R  -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
-      setfacl -dR -m "u:${PHP_C_UID}:rwX" "${base}/storage" "${base}/bootstrap/cache" 2>/dev/null || true
+      _laravel_apply_storage_perms "$base"
     fi
     if [[ -f "${base}/bootstrap/cache/config.php" ]]; then
       chown "${DEVOPS_USER}:${PHP_C_GID}" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
@@ -673,9 +789,9 @@ fix_laravel_readable_for_web() {
       setfacl -m "u:${PHP_C_UID}:r" "${base}/bootstrap/cache/config.php" 2>/dev/null || true
     fi
   else
-    # 无 setfacl：代码对 web uid 可读，密钥文件保持 640，storage 组为 PHP gid
+    # 无 ACL：代码对 web uid 可读，.env* 密钥文件保持 640，storage 属主为运行期 UID
     find "$base" \( -path "${base}/.git" -o -path "${base}/storage" -o -path "${base}/bootstrap/cache" \) -prune -o -type d -exec chmod 755 {} + 2>/dev/null || true
-    find "$base" \( -path "${base}/.git" -o -path "${base}/storage" -o -path "${base}/bootstrap/cache" -o -name .env \) -prune -o -type f -exec chmod 644 {} + 2>/dev/null || true
+    find "$base" \( -path "${base}/.git" -o -path "${base}/storage" -o -path "${base}/bootstrap/cache" -o -name .env -o -name '.env.*' \) -prune -o -type f -exec chmod 644 {} + 2>/dev/null || true
     if [[ -f "$envf" ]]; then
       chown "${DEVOPS_USER}:${PHP_C_GID}" "$envf" 2>/dev/null || true
       chmod 640 "$envf" 2>/dev/null || true
@@ -707,10 +823,13 @@ fix_site_readable_for_nginx() {
   local base="${WWW_ROOT}/${domain}"
   [[ -d "$base" ]] || { info "  [跳过] 站点目录不存在: ${base}"; return 0; }
 
-  if [[ "$site_type" = "spring" ]]; then
-    info "  [跳过] Spring 站点由容器提供，不调整 Web 文档根权限"
-    return 0
-  fi
+  case "$site_type" in
+    spring|pm2|proxy|webhook)
+      # 反代类站点不需要 Web 可读；绝不把 PM2 的 .env* 刷成 0644（P1-4）
+      info "  [跳过] ${site_type} 站点由反代进程提供，不调整 Web 文档根权限"
+      return 0
+      ;;
+  esac
 
   chmod a+rx "$base" 2>/dev/null || true
 
@@ -728,13 +847,9 @@ fix_site_readable_for_nginx() {
   [[ -d "$docroot" ]] || { info "  [跳过] 前端文档根不存在: ${docroot}"; return 0; }
   chmod a+rx "$docroot" 2>/dev/null || true
 
-  if [[ "$site_type" = "frontend" && -z "$fe_sub" && -d "${base}/.git" ]]; then
-    find "$docroot" \( -name .git -prune \) -o -type d -exec chmod a+rx {} + 2>/dev/null || true
-    find "$docroot" \( -name .git -prune \) -o -type f -exec chmod a+r {} + 2>/dev/null || true
-  else
-    find "$docroot" -type d -exec chmod a+rx {} + 2>/dev/null || true
-    find "$docroot" -type f -exec chmod a+r {} + 2>/dev/null || true
-  fi
+  # 排除 .git 与 .env*：静态站点不应把仓库元数据或环境变量文件刷成全局可读
+  find "$docroot" \( -name .git -prune \) -o -type d -exec chmod a+rx {} + 2>/dev/null || true
+  find "$docroot" \( -name .git -prune \) -o -type f ! -name '.env' ! -name '.env.*' -exec chmod a+r {} + 2>/dev/null || true
   ok "fix_site_readable_for_nginx 已执行（前端: ${domain}，文档根: ${docroot}）"
 }
 

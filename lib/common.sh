@@ -89,7 +89,7 @@ _redact_cli_args() {
     fi
     if [[ "$swallow_cont" -eq 1 ]]; then
       case "$tok" in
-        -*|add|update|remove|list|status|ssl|webhook|rollback|doctor|backup|logs|restart|maintenance|install|uninstall|account|link)
+        -*|add|update|config|edit|remove|list|status|ssl|webhook|rollback|doctor|backup|logs|restart|maintenance|install|uninstall|account|link)
           swallow_cont=0
           ;;
         *)
@@ -416,6 +416,9 @@ deploy_log_init() {
         if [[ -n "$_dg" ]]; then
           chgrp "$_dg" "$sub_dir" "$candidate_file" 2>/dev/null || true
           chmod 2770 "$sub_dir" 2>/dev/null || chmod 0770 "$sub_dir" 2>/dev/null || true
+        elif [[ "$(id -u)" -ne 0 && -O "$sub_dir" ]]; then
+          # 非 root（devops）新建子目录：已继承 setgid 组，但 umask 022 会得到 2755，显式收敛为 2770
+          chmod 2770 "$sub_dir" 2>/dev/null || chmod 0770 "$sub_dir" 2>/dev/null || true
         fi
         chmod 660 "$candidate_file" 2>/dev/null || true
       else
@@ -485,7 +488,7 @@ deploy_log_bootstrap_entrypoint() {
   local _quiet_stdout="${DEPLOY_LOG_QUIET_STDOUT:-0}" _arg
   for _arg in "$@"; do
     [[ "$_arg" = "--" ]] && break
-    if [[ "$_arg" = "--json" ]]; then
+    if [[ "$_arg" = "--json" || "$_arg" = "--export" ]]; then
       _quiet_stdout=1
       break
     fi
@@ -888,7 +891,7 @@ _php_ext_restart_satisfied() {
   started_epoch="$(_php_iso_to_epoch "$started")" || return 1
   pending_epoch="$(_php_file_mtime "$pending")" || return 1
   if [[ "$started_epoch" -ge "$pending_epoch" ]]; then
-    rm -f "$pending"
+    rm -f "$pending" 2>/dev/null || true
     return 0
   fi
   return 1
@@ -902,7 +905,7 @@ _php_ext_mark_restart_needed() {
 }
 
 _php_ext_clear_restart_needed() {
-  rm -f "$(_php_ext_pending_file "$1")"
+  rm -f "$(_php_ext_pending_file "$1")" 2>/dev/null || true
 }
 
 _php_apt_clear() {
@@ -1262,6 +1265,48 @@ _lv_ge() {
   (( 10#$a2 >= 10#$b2 ))
 }
 
+# SELinux：写入 /etc/systemd、/etc/supervisor、/etc/sudoers.d 后恢复默认安全上下文（无 restorecon 时静默跳过）
+_lnmp_restorecon() {
+  command -v restorecon >/dev/null 2>&1 || return 0
+  restorecon -F "$@" >/dev/null 2>&1 || true
+}
+
+# 为路径的 root 属主祖先目录补 o+x（只加穿透位，不给列目录、不收紧），防加固镜像 umask 077 挡住 devops/33
+_lnmp_ensure_ancestors_traverse() {
+  local p="${1:-}" uid mode
+  [[ "$p" == /* ]] || return 0
+  p="${p%/}"
+  while [[ -n "$p" && "$p" != "/" ]]; do
+    p="${p%/*}"
+    [[ -z "$p" ]] && p="/"
+    if [[ -d "$p" && ! -L "$p" ]]; then
+      uid="$(stat -c '%u' "$p" 2>/dev/null || stat -f '%u' "$p" 2>/dev/null || echo x)"
+      mode="$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null || echo 755)"
+      [[ "$mode" =~ ^[0-7]+$ ]] || mode=755
+      if [[ "$uid" = "${LNMP_TRAVERSE_OWNER_UID:-0}" ]] && (( (8#$mode & 8#0001) == 0 )); then
+        chmod o+x "$p" 2>/dev/null || true
+      fi
+    fi
+    [[ "$p" = "/" ]] && break
+  done
+  return 0
+}
+
+# P2-22：仓库脚本/库目录对 devops 可读（加固镜像 umask 077 clone 后 devops 读不到 deploy-site.sh/lib）
+_lnmp_repo_ensure_readable() {
+  local repo="${1:-}" d f
+  [[ -n "$repo" && -d "$repo" ]] || return 0
+  [[ "$(id -u)" -eq 0 || "${LNMP_TEST_ALLOW_NONROOT_REPO_PERMS:-0}" = "1" ]] || return 0
+  chmod a+rX "$repo" 2>/dev/null || true
+  for d in lib scripts; do
+    [[ -d "${repo}/${d}" && ! -L "${repo}/${d}" ]] && { chmod -R a+rX "${repo}/${d}" 2>/dev/null || true; }
+  done
+  for f in "${repo}"/*.sh; do
+    [[ -f "$f" && ! -L "$f" ]] && { chmod a+r "$f" 2>/dev/null || true; }
+  done
+  _lnmp_ensure_ancestors_traverse "$repo"
+}
+
 _ensure_lnmp_docker_helper_root() {
   local sudo_tmp src horizon_src
   local libexec_dir="${LNMP_LIBEXEC_DIR:-/usr/local/libexec}"
@@ -1278,7 +1323,9 @@ _ensure_lnmp_docker_helper_root() {
   if [[ -f "$horizon_src" ]]; then
     install -m 755 "$horizon_src" "${libexec_dir}/lnmp-horizon" || true
   fi
-  sudo_tmp="$( ( umask 077; mktemp ) )" || return 1
+  mkdir -p "$(dirname "$sudoers_dest")"
+  # 同目录 mktemp（点开头文件名不会被 #includedir 读取）+ mv，避免 /tmp 的 user_tmp_t SELinux 标签残留
+  sudo_tmp="$( ( umask 077; mktemp "$(dirname "$sudoers_dest")/.lnmp-docker.XXXXXX" ) )" || return 1
   {
     printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "${DEVOPS_USER:-devops}"
     printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "${DEVOPS_USER:-devops}"
@@ -1286,9 +1333,9 @@ _ensure_lnmp_docker_helper_root() {
   chmod 440 "$sudo_tmp"
   command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
   visudo -cf "$sudo_tmp" >/dev/null 2>&1 || { rm -f "$sudo_tmp"; return 1; }
-  mkdir -p "$(dirname "$sudoers_dest")"
-  mv "$sudo_tmp" "$sudoers_dest"
+  mv -f "$sudo_tmp" "$sudoers_dest"
   chmod 440 "$sudoers_dest"
+  _lnmp_restorecon "$sudoers_dest"
 }
 
 _rewrite_devops_schedule_cron_text() {
@@ -1551,6 +1598,7 @@ lnmp_install_cli_links() {
       repo_dir="$(cd -P "$repo_dir" && pwd)"
       [[ -f "${repo_dir}/init.sh" && -f "${repo_dir}/deploy-site.sh" ]] || die "仓库目录缺少 init.sh 或 deploy-site.sh: ${repo_dir}"
       chmod 0755 "${repo_dir}/init.sh" "${repo_dir}/deploy-site.sh"
+      _lnmp_repo_ensure_readable "$repo_dir"
       if [[ -f "${repo_dir}/bootstrap.sh" ]]; then
         chmod 0755 "${repo_dir}/bootstrap.sh" 2>/dev/null || true
       fi
@@ -1568,6 +1616,26 @@ lnmp_install_cli_links() {
       ln -sfn "${repo_dir}/init.sh" "${bin_dir}/lnmp-init"
       ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site.sh"
       ln -sfn "${repo_dir}/deploy-site.sh" "${bin_dir}/deploy-site"
+      if [[ -f "${repo_dir}/scripts/lnmp-completion.sh" ]]; then
+        chmod 0644 "${repo_dir}/scripts/lnmp-completion.sh" 2>/dev/null || true
+        local comp_dir="${LNMP_BASH_COMPLETION_DIR:-}"
+        if [[ -z "$comp_dir" && "$(id -u)" -eq 0 && "$bin_dir" = "/usr/local/bin" && -d /etc/bash_completion.d && -w /etc/bash_completion.d ]]; then
+          comp_dir="/etc/bash_completion.d"
+        fi
+        if [[ -n "$comp_dir" ]]; then
+          mkdir -p "$comp_dir" 2>/dev/null || true
+          if [[ -d "$comp_dir" && -w "$comp_dir" && ! -d "${comp_dir}/lnmp-cli" ]]; then
+            ln -sfn "${repo_dir}/scripts/lnmp-completion.sh" "${comp_dir}/lnmp-cli" 2>/dev/null || true
+          fi
+        fi
+        local zcomp_dir="${LNMP_ZSH_COMPLETION_DIR:-}"
+        if [[ -n "$zcomp_dir" ]]; then
+          mkdir -p "$zcomp_dir" 2>/dev/null || true
+          if [[ -d "$zcomp_dir" && -w "$zcomp_dir" && ! -d "${zcomp_dir}/lnmp-cli.zsh" ]]; then
+            ln -sfn "${repo_dir}/scripts/lnmp-completion.sh" "${zcomp_dir}/lnmp-cli.zsh" 2>/dev/null || true
+          fi
+        fi
+      fi
       if [[ "$bin_dir" != "$repo_dir" && -d "${bin_dir}/lib" && ! -L "${bin_dir}/lib" ]] \
         && [[ -f "${bin_dir}/lib/common.sh" || -f "${bin_dir}/lib/load.sh" ]]; then
         warn "检测到 ${bin_dir}/lib 存在旧版拷贝残留（现已通过软链自动解析仓库目录，建议清理 ${bin_dir}/lib 过时副本）"
@@ -1600,6 +1668,17 @@ lnmp_install_cli_links() {
           rm -f "$dst"
         else
           warn "跳过指向其他目标的软链接: ${dst} -> ${link_target}"
+        fi
+      done
+      local cpath clink
+      for cpath in \
+        "${LNMP_BASH_COMPLETION_DIR:-}/lnmp-cli" \
+        "$([[ "$(id -u)" -eq 0 && "$bin_dir" = "/usr/local/bin" ]] && printf '/etc/bash_completion.d/lnmp-cli' || true)" \
+        "${LNMP_ZSH_COMPLETION_DIR:-}/lnmp-cli.zsh"; do
+        [[ -n "$cpath" && "$cpath" != "/lnmp-cli" && "$cpath" != "/lnmp-cli.zsh" && -L "$cpath" ]] || continue
+        clink="$(readlink "$cpath" 2>/dev/null || true)"
+        if [[ "$clink" = *"/scripts/lnmp-completion.sh" || "$clink" = "lnmp-completion.sh" ]]; then
+          rm -f "$cpath" 2>/dev/null || true
         fi
       done
       ok "已清理全局命令软链 (${bin_dir})"

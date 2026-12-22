@@ -787,9 +787,9 @@ cmd_status() {
       echo ""
       info "容器内可读性:"
       if [[ "$site_type" = "laravel" ]]; then
-        docker exec "$(_web_container)" sh -c "test -r '${CONTAINER_WWW}/${dom}/public/index.php'" 2>/dev/null && ok "可读 public/index.php" || warn "不可读 public/index.php（权限/属主，可执行: $0 update --domain=${dom}）"
+        docker exec -u "$(_laravel_runtime_ids)" "$(_web_container)" sh -c "test -r '${CONTAINER_WWW}/${dom}/public/index.php'" 2>/dev/null && ok "可读 public/index.php" || warn "不可读 public/index.php（权限/属主，可执行: $0 update --domain=${dom}）"
       else
-        docker exec "$(_web_container)" sh -c "test -r '${CONTAINER_WWW}/${dom}${fe_sub:+/}${fe_sub}/index.html'" 2>/dev/null && ok "可读 index.html" || warn "不可读 index.html（文档根同上，可 update 修复权限）"
+        docker exec -u "${NGINX_C_UID:-33}:${NGINX_C_GID:-33}" "$(_web_container)" sh -c "test -r '${CONTAINER_WWW}/${dom}${fe_sub:+/}${fe_sub}/index.html'" 2>/dev/null && ok "可读 index.html" || warn "不可读 index.html（文档根同上，可 update 修复权限）"
       fi
     fi
 
@@ -800,8 +800,8 @@ cmd_status() {
       if container_ok "$_scn"; then
         echo ""
         info "Laravel / PHP（容器: ${_scn}${_sver:+，版本声明 ${_sver}}）:"
-        if docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${dom}" "$_scn" php artisan --version &>/dev/null; then
-          docker exec -u "$(id -u "${DEVOPS_USER}")":"$(id -g "${DEVOPS_USER}")" -w "${CONTAINER_WWW}/${dom}" "$_scn" php artisan --version 2>&1 | sed 's/^/  /' || warn "artisan 版本输出失败"
+        if docker_php_artisan "$dom" --version &>/dev/null; then
+          docker_php_artisan "$dom" --version 2>&1 | sed 's/^/  /' || warn "artisan 版本输出失败"
         else
           warn "artisan 执行失败（依赖、.env、权限等，查看完整错误请手动: docker exec -u ... ${_scn} ... php artisan --version）"
         fi

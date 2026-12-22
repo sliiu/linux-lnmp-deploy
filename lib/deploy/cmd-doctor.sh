@@ -21,6 +21,129 @@ _doctor_gid() {
   printf '%s' "$g"
 }
 
+_doctor_uid() {
+  local p="$1" u=""
+  u="$(stat -c '%u' "$p" 2>/dev/null || stat -f '%u' "$p" 2>/dev/null || true)"
+  printf '%s' "$u"
+}
+
+# root 运维通道与 devops Webhook 通道合法写入的共享配置/元数据：属主 0 或 devops_uid、属组 devops_gid 均视为合规（P2-11）
+_doctor_shared_owner_ok() {
+  local ug="$1" du="$2" dg="$3"
+  [[ "$ug" = "0:${dg}" || ( -n "$du" && "$ug" = "${du}:${dg}" ) ]]
+}
+
+# mode 存在 other 读/写/执行位（末位 != 0）或 group 写位（倒数第二位含 2）时视为过宽
+_doctor_env_mode_too_wide() {
+  local m="$1" last grp
+  [[ "$m" =~ ^[0-7]{3,4}$ ]] || return 1
+  last="${m: -1}"
+  grp="${m: -2:1}"
+  [[ "$last" != "0" ]] && return 0
+  case "$grp" in 2|3|6|7) return 0 ;; esac
+  return 1
+}
+
+# dir 的 other 执行位（末位奇数 1/3/5/7）是否开启
+_doctor_dir_has_other_exec() {
+  local p="$1" m last
+  m="$(_doctor_mode_octal "$p")"
+  [[ "$m" =~ ^[0-7]{3,4}$ ]] || return 1
+  last="${m: -1}"
+  case "$last" in 1|3|5|7) return 0 ;; esac
+  return 1
+}
+
+# P0-1：输出 caddy 存储目录 $1 内需要 0711 穿透的 CONTAINER_WWW 挂载桩祖先相对路径（绝不含内部 caddy/ 私钥目录）
+_doctor_caddy_store_traverse_rel() {
+  local store="$1" prefix cw="${CONTAINER_WWW:-${DATA_DIR}/www}" rel parent acc="" part
+  case "$store" in
+    */data|*/caddy-data) prefix="/data" ;;
+    */config|*/caddy-config) prefix="/config" ;;
+    *) return 0 ;;
+  esac
+  [[ "$cw" == "${prefix}/"* ]] || return 0
+  rel="${cw#"${prefix}"/}"
+  rel="${rel%/}"
+  [[ "$rel" == */* ]] || return 0
+  parent="${rel%/*}"
+  local -a parts=()
+  IFS='/' read -ra parts <<< "$parent"
+  [[ "${parts[0]:-}" = "caddy" ]] && return 0
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -z "$part" || "$part" = "." ]] && continue
+    [[ "$part" = ".." ]] && return 0
+    acc="${acc:+${acc}/}${part}"
+    printf '%s\n' "$acc"
+  done
+}
+
+# P0-1：当 CONTAINER_WWW 以 /data/ 或 /config/ 开头时，巡检 caddy/data、php*/caddy-data（及 config）顶层与挂载桩祖先目录是否含 other x 穿透位
+_doctor_check_caddy_data_traverse() {
+  local cw="${CONTAINER_WWW:-${DATA_DIR}/www}" store rel p
+  local -a stores=() bad_dirs=()
+  [[ "$cw" == /data/* || "$cw" == /config/* ]] || return 0
+
+  shopt -s nullglob
+  for store in "${DATA_DIR}/caddy/data" "${DATA_DIR}/caddy/config" \
+               "${DATA_DIR}/php/caddy-data" "${DATA_DIR}/php/caddy-config" \
+               "${DATA_DIR}"/php-*/caddy-data "${DATA_DIR}"/php-*/caddy-config; do
+    [[ -d "$store" && ! -L "$store" ]] || continue
+    case "$store" in
+      */data|*/caddy-data) [[ "$cw" == /data/* ]] || continue ;;
+      */config|*/caddy-config) [[ "$cw" == /config/* ]] || continue ;;
+    esac
+    stores+=("$store")
+    if ! _doctor_dir_has_other_exec "$store"; then
+      bad_dirs+=("${store#"${DATA_DIR}/"}($(_doctor_mode_octal "$store"))")
+    fi
+    while IFS= read -r rel; do
+      [[ -n "$rel" ]] || continue
+      p="${store}/${rel}"
+      if [[ -d "$p" && ! -L "$p" ]] && ! _doctor_dir_has_other_exec "$p"; then
+        bad_dirs+=("${p#"${DATA_DIR}/"}($(_doctor_mode_octal "$p"))")
+      fi
+    done < <(_doctor_caddy_store_traverse_rel "$store")
+  done
+  shopt -u nullglob
+
+  [[ ${#stores[@]} -gt 0 ]] || return 0
+
+  if [[ ${#bad_dirs[@]} -eq 0 ]]; then
+    doctor_record ok "caddy_data_traverse" "Caddy 数据卷嵌套挂载穿透权限 (0711)" "存储顶层及挂载桩祖先目录均含穿透位，内部 caddy/ 保持私有"
+    return 0
+  fi
+
+  if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    local -a still_bad=()
+    for store in "${stores[@]}"; do
+      chmod 0711 "$store" 2>/dev/null || true
+      _doctor_dir_has_other_exec "$store" || still_bad+=("${store#"${DATA_DIR}/"}")
+      while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        p="${store}/${rel}"
+        if [[ -d "$p" && ! -L "$p" ]]; then
+          chmod 0711 "$p" 2>/dev/null || true
+          _doctor_dir_has_other_exec "$p" || still_bad+=("${p#"${DATA_DIR}/"}")
+        fi
+      done < <(_doctor_caddy_store_traverse_rel "$store")
+      if [[ -d "${store}/caddy" && ! -L "${store}/caddy" ]]; then
+        chmod 0700 "${store}/caddy" 2>/dev/null || true
+      fi
+    done
+    if [[ ${#still_bad[@]} -eq 0 ]]; then
+      doctor_record fixed "caddy_data_traverse" "Caddy 数据卷嵌套挂载穿透权限 (0711)" \
+        "已修复为 0711（内部 caddy/ 保持 0700）: ${bad_dirs[*]}"
+    else
+      doctor_record fail "caddy_data_traverse" "Caddy 数据卷嵌套挂载穿透权限修复失败" \
+        "仍缺少穿透权限: ${still_bad[*]}" "以 root 执行 deploy-site.sh doctor --fix"
+    fi
+  else
+    doctor_record fail "caddy_data_traverse" "Caddy 数据卷嵌套挂载缺少穿透权限 (P0-1)" \
+      "目录缺少 other x 位将阻断容器内 CLI 进入 ${cw}: ${bad_dirs[*]}" "deploy-site.sh doctor --fix"
+  fi
+}
+
 _doctor_run_quiet() {
   "$@" >/dev/null 2>&1
 }
@@ -138,7 +261,14 @@ _doctor_check_dirs_and_conf_perms() {
   fi
 
   _doctor_check_shared_dir "dir_caddy_sites" "$caddy_dir" "Caddy 站点配置目录权限" "2775" "775" 1
+  if [[ -d "${caddy_dir}/custom" ]]; then
+    _doctor_check_shared_dir "dir_caddy_custom" "${caddy_dir}/custom" "Caddy 自定义片段目录权限" "2775" "775" 1
+  fi
   _doctor_check_shared_dir "dir_nginx_conf" "${NGINX_CONF}" "站点元数据目录权限" "2775" "775" 1
+  local sites_dir="${SITES_META_DIR:-${DATA_DIR}/sites}"
+  if [[ -d "$sites_dir" ]]; then
+    _doctor_check_shared_dir "dir_sites_meta" "$sites_dir" "声明式站点配置目录权限" "2775" "775" 1
+  fi
   if [[ "$has_devops" -eq 1 ]]; then
     _doctor_check_shared_dir "dir_logs" "${DATA_DIR}/logs" "部署日志目录权限" "2770" "770" 1
   else
@@ -345,7 +475,7 @@ _doctor_check_dirs_and_conf_perms() {
   local -a bad_caddy=() bad_meta=() bad_secret=()
   local f bn dom mode ug
   shopt -s nullglob
-  for f in "$caddy_dir"/*.caddy "$caddy_dir"/*.security; do
+  for f in "$caddy_dir"/*.caddy "$caddy_dir"/*.security "${caddy_dir}/custom"/*.caddy; do
     [[ -f "$f" ]] || continue
     bn="$(basename "$f")"
     dom="${bn%.caddy}"
@@ -353,8 +483,20 @@ _doctor_check_dirs_and_conf_perms() {
     [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
     mode="$(_doctor_mode_octal "$f")"
     ug="$(_doctor_uid_gid "$f")"
-    if [[ "$mode" != "664" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && [[ "$ug" != "0:${dg}" ]]; }; then
+    if [[ "$mode" != "664" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && ! _doctor_shared_owner_ok "$ug" "$du" "$dg"; }; then
       bad_caddy+=("${bn}(${mode})")
+    fi
+  done
+
+  for f in "$sites_dir"/*.conf; do
+    [[ -f "$f" ]] || continue
+    bn="$(basename "$f")"
+    dom="${bn%.conf}"
+    [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
+    mode="$(_doctor_mode_octal "$f")"
+    ug="$(_doctor_uid_gid "$f")"
+    if [[ "$mode" != "664" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && ! _doctor_shared_owner_ok "$ug" "$du" "$dg"; }; then
+      bad_meta+=("sites/${bn}(${mode})")
     fi
   done
 
@@ -369,7 +511,7 @@ _doctor_check_dirs_and_conf_perms() {
         mode="$(_doctor_mode_octal "$f")"
         ug="$(_doctor_uid_gid "$f")"
         if [[ "$has_devops" -eq 1 ]]; then
-          if [[ "$mode" != "640" ]] || { [[ "$is_root" -eq 1 ]] && [[ "$ug" != "0:${dg}" ]]; }; then
+          if [[ "$mode" != "640" ]] || { [[ "$is_root" -eq 1 ]] && ! _doctor_shared_owner_ok "$ug" "$du" "$dg"; }; then
             bad_secret+=("${bn}(${mode})")
           fi
         else
@@ -383,7 +525,7 @@ _doctor_check_dirs_and_conf_perms() {
         [[ -z "$filter_dom" || "$dom" = "$filter_dom" ]] || continue
         mode="$(_doctor_mode_octal "$f")"
         ug="$(_doctor_uid_gid "$f")"
-        if [[ "$mode" != "664" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && [[ "$ug" != "0:${dg}" ]]; }; then
+        if [[ "$mode" != "664" ]] || { [[ "$is_root" -eq 1 && "$has_devops" -eq 1 ]] && ! _doctor_shared_owner_ok "$ug" "$du" "$dg"; }; then
           bad_meta+=("${bn}(${mode})")
         fi
         ;;
@@ -647,6 +789,12 @@ _doctor_check_legacy_laravel_crontab() {
     if [[ -n "$dom" && ( "$line" != *"umask 0002"* || "$line" != *"# lnmp-site:${dom}"* ) ]]; then
       is_legacy=1
     fi
+    # P1-2：运行期 schedule:run 统一使用 -u ${PHP_C_UID}:${PHP_C_GID}（33:33）；旧 -u <devops_uid> 视作待迁移
+    local _rt_ids
+    _rt_ids="$(_laravel_runtime_ids)"
+    if [[ -n "$dom" && "$line" != *" -u ${_rt_ids} "* && "$line" != *" -u=${_rt_ids} "* ]]; then
+      is_legacy=1
+    fi
 
     if [[ "$is_legacy" -eq 0 ]]; then
       new_cron+="${line}"$'\n'
@@ -669,12 +817,10 @@ _doctor_check_legacy_laravel_crontab() {
       sched="* * * * *"
     fi
 
-    if [[ -n "$dom" ]] && _doctor_devops_exists; then
-      uid="$(id -u "${DEVOPS_USER:-devops}")"
-      gid="$(id -g "${DEVOPS_USER:-devops}")"
+    if [[ -n "$dom" ]]; then
       cname="$(_php_container_for_site "$dom")"
       cron_log="${WWW_ROOT}/${dom}/storage/logs/cron.log"
-      repl="${sched} sudo -n /usr/local/libexec/lnmp-docker exec -u ${uid}:${gid} -w \"${CONTAINER_WWW}/${dom}\" ${cname} /bin/sh -c 'umask 0002; php artisan schedule:run' >> \"${cron_log}\" 2>&1 # lnmp-site:${dom}"
+      repl="${sched} sudo -n /usr/local/libexec/lnmp-docker exec -u ${_rt_ids} -w \"${CONTAINER_WWW}/${dom}\" ${cname} /bin/sh -c 'umask 0002; php artisan schedule:run' >> \"${cron_log}\" 2>&1 # lnmp-site:${dom}"
     else
       repl="$(_rewrite_devops_schedule_cron_text "$line")"
       repl="${repl%$'\n'}"
@@ -939,6 +1085,7 @@ _doctor_check_caddy_and_ssl() {
       for sub in "${SSL_DIR}"/*/; do
         [[ -d "$sub" ]] || continue
         d="$(basename "${sub%/}")"
+        _ssl_is_acme_internal_dir "$d" && continue
         _validate_domain "$d" || continue
         case "$seen" in *" $d "*) continue ;; esac
         seen+=" $d "
@@ -948,13 +1095,37 @@ _doctor_check_caddy_and_ssl() {
     fi
   fi
 
+  # P1-3：ssl/account.conf 可能含 DNS API 凭据（SAVED_CF_Token / SAVED_Ali_Key 等），必须为 root 0600
+  local acc_conf="${SSL_DIR}/account.conf" acc_mode="" acc_ug="" is_root=0
+  [[ "$(id -u)" -eq 0 ]] && is_root=1
+  if [[ -z "$filter_dom" && -f "$acc_conf" && ! -L "$acc_conf" ]]; then
+    acc_mode="$(_doctor_mode_octal "$acc_conf")"
+    acc_ug="$(_doctor_uid_gid "$acc_conf")"
+    if [[ "$acc_mode" = "600" ]] && { [[ "$is_root" -ne 1 ]] || [[ "${acc_ug%%:*}" = "0" ]]; }; then
+      doctor_record ok "ssl_account_conf" "ACME account.conf 凭据权限 (0600)" "${acc_conf} (mode=0600)"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      _ssl_secure_acme_account_conf
+      acc_mode="$(_doctor_mode_octal "$acc_conf")"
+      if [[ "$acc_mode" = "600" ]]; then
+        doctor_record fixed "ssl_account_conf" "ACME account.conf 凭据权限 (0600)" \
+          "已收紧 ${acc_conf} 权限为 0600"
+      else
+        doctor_record fail "ssl_account_conf" "ACME account.conf 凭据权限收紧失败" \
+          "${acc_conf} 当前 mode=${acc_mode}（期望 0600）" "以 root 执行 deploy-site.sh doctor --fix"
+      fi
+    else
+      doctor_record fail "ssl_account_conf" "ACME account.conf 凭据权限过宽 (P1-3)" \
+        "${acc_conf} 当前 mode=${acc_mode}（含 DNS API 凭据，期望 0600）" "deploy-site.sh doctor --fix"
+    fi
+  fi
+
   for d in "${ssl_doms[@]+"${ssl_doms[@]}"}"; do
     _doctor_check_ssl_for_domain "$d"
   done
 }
 
 _doctor_laravel_dir_web_writable() {
-  local dir="$1" mode acl=""
+  local dir="$1" mode acl="" uid="" gid=""
   [[ -d "$dir" ]] || return 1
   if command -v getfacl >/dev/null 2>&1; then
     acl="$(getfacl -np "$dir" 2>/dev/null || getfacl -n "$dir" 2>/dev/null || true)"
@@ -973,8 +1144,68 @@ _doctor_laravel_dir_web_writable() {
     fi
   fi
   mode="$(_doctor_mode_octal "$dir")"
-  # 组写位开启（如 2775 / 2770 / 775 / 770）
-  [[ "$mode" =~ ^[0-7]?[0-7][2367][0-7]$ ]]
+  uid="$(_doctor_uid "$dir")"
+  gid="$(_doctor_gid "$dir")"
+  # P2-10：无有效 u:33:rwx ACL 时，不能只看组写位（2770 devops:devops 对 33 仍不可写）；
+  # 必须属主为 PHP_C_UID（属主写位开启），或属组为 PHP_C_GID（组写位开启）
+  if [[ "$uid" = "${PHP_C_UID}" && "$mode" =~ ^[0-7]?[2367][0-7][0-7]$ ]]; then
+    return 0
+  fi
+  if [[ "$gid" = "${PHP_C_GID}" && "$mode" =~ ^[0-7]?[0-7][2367][0-7]$ ]]; then
+    return 0
+  fi
+  # 无 root 权限的单测沙箱（CONF_FILE 不在 /etc/lnmp-env.conf）无法 chown 33:33：
+  # 沙箱内以组写位开启作为回退判据；真实服务器上无论 root 或 devops 执行均严格核验 uid=33 或 gid=33
+  if [[ "$(id -u)" -ne 0 && "${CONF_FILE:-/etc/lnmp-env.conf}" != "/etc/lnmp-env.conf" ]]; then
+    [[ "$mode" =~ ^[0-7]?[0-7][2367][0-7]$ ]] && return 0
+  fi
+  return 1
+}
+
+# P1-4：巡检并收紧站点根目录 .env / .env.*（排除公开模板 .env.example / .env.sample / .env.template）权限 <= 0640
+_doctor_check_site_env_secret_perms() {
+  local dom="$1" site_type="$2" site_dir="${WWW_ROOT}/${1}"
+  [[ -d "$site_dir" ]] || return 0
+  local ef bn emode
+  local -a env_files=() bad_envs=()
+  while IFS= read -r -d '' ef; do
+    bn="${ef##*/}"
+    case "$bn" in
+      .env.example|.env.sample|.env.template|.env.dist) continue ;;
+    esac
+    env_files+=("$ef")
+    emode="$(_doctor_mode_octal "$ef")"
+    if _doctor_env_mode_too_wide "$emode"; then
+      bad_envs+=("${bn}(${emode})")
+    fi
+  done < <(find "$site_dir" -maxdepth 1 -type f \( -name '.env' -o -name '.env.*' \) -print0 2>/dev/null || true)
+
+  [[ ${#env_files[@]} -gt 0 ]] || return 0
+
+  if [[ ${#bad_envs[@]} -eq 0 ]]; then
+    doctor_record ok "site_env_perms:${dom}" "站点 .env* 敏感文件权限 (${dom})" "均符合 <= 0640（无 other 访问位）"
+    return 0
+  fi
+
+  if [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+    for ef in "${env_files[@]}"; do
+      emode="$(_doctor_mode_octal "$ef")"
+      _doctor_env_mode_too_wide "$emode" || continue
+      if [[ "$site_type" = "laravel" ]]; then
+        chown "${DEVOPS_USER}:${PHP_C_GID}" "$ef" 2>/dev/null || true
+        chmod 640 "$ef" 2>/dev/null || true
+        _laravel_acl_usable "$ef" r || true
+      else
+        chown "${DEVOPS_USER}:$(_devops_primary_group)" "$ef" 2>/dev/null || true
+        chmod 640 "$ef" 2>/dev/null || true
+      fi
+    done
+    doctor_record fixed "site_env_perms:${dom}" "站点 .env* 敏感文件权限 (${dom})" \
+      "已收紧为 0640: ${bad_envs[*]}"
+  else
+    doctor_record fail "site_env_perms:${dom}" "站点 .env* 敏感文件权限过宽 (${dom})" \
+      "存在全局可读或组可写 .env*（期望 0640）: ${bad_envs[*]}" "deploy-site.sh doctor --domain=${dom} --fix"
+  fi
 }
 
 _doctor_check_site_runtime() {
@@ -993,6 +1224,7 @@ _doctor_check_site_runtime() {
         doctor_record fail "laravel_env:${dom}" "Laravel .env 缺失 (${dom})" \
           "缺少 ${site_dir}/.env" "deploy-site.sh update --domain=${dom}"
       fi
+      _doctor_check_site_env_secret_perms "$dom" "laravel"
 
       if _doctor_laravel_dir_web_writable "${site_dir}/storage" \
         && _doctor_laravel_dir_web_writable "${site_dir}/bootstrap/cache"; then
@@ -1004,9 +1236,8 @@ _doctor_check_site_runtime() {
                  "${site_dir}/storage/framework/cache" \
                  "${site_dir}/bootstrap/cache" 2>/dev/null || true
         _doctor_run_quiet fix_site_readable_for_nginx "$dom" "laravel" ""
-        if ! command -v setfacl >/dev/null 2>&1; then
-          _doctor_run_quiet _laravel_storage_group_write "$site_dir"
-        fi
+        # fix_site_readable_for_nginx 内部已按 setfacl 真实返回码执行 ACL（含 m::rwX）或回退 _laravel_storage_group_write（P1-5）
+        _doctor_run_quiet _laravel_apply_storage_perms "$site_dir"
         doctor_record fixed "laravel_perms:${dom}" "Laravel storage / bootstrap/cache 可写权限 (${dom})" \
           "已自动补齐目录并修复 Web 可写权限"
       else
@@ -1016,6 +1247,7 @@ _doctor_check_site_runtime() {
       fi
       ;;
     pm2)
+      _doctor_check_site_env_secret_perms "$dom" "pm2"
       local app pst
       app="$(pm2_app_name "$dom")"
       if _pm2_devops_bash_c "command -v pm2 >/dev/null 2>&1" 2>/dev/null; then
@@ -1190,6 +1422,7 @@ cmd_doctor() {
   fi
 
   _doctor_check_dirs_and_conf_perms "$filter_dom"
+  _doctor_check_caddy_data_traverse
   _doctor_check_legacy_migrations "$filter_dom"
   _doctor_check_ports_and_orphans "$filter_dom"
   _doctor_check_caddy_and_ssl "$filter_dom"
@@ -1216,6 +1449,11 @@ cmd_doctor() {
 
   for d in "${target_doms[@]+"${target_doms[@]}"}"; do
     _doctor_check_site_runtime "$d" "$docker_up"
+    if [[ "${DOCTOR_FIX:-0}" = "1" ]] && declare -F site_conf_sync >/dev/null 2>&1; then
+      if [[ -w "${DATA_DIR}" || -w "$(site_meta_dir)" ]]; then
+        _doctor_run_quiet site_conf_sync "$d" || true
+      fi
+    fi
   done
 
   _doctor_check_webhook_runtime

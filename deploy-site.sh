@@ -16,20 +16,35 @@ for _boot_arg in "$@"; do
   [[ "$_boot_arg" = "--" ]] && break
   case "$_boot_arg" in
     -h|--help) DEPLOY_HELP_ONLY=1 ;;
-    --json)    DEPLOY_JSON_MODE=1 ;;
+    --json|--export) DEPLOY_JSON_MODE=1 ;;
   esac
 done
 
 _deploy_allows_nonroot_boot() {
   [[ "$DEPLOY_HELP_ONLY" -eq 1 ]] && return 0
-  local sub="${1:-}" a want_fix=0
+  local sub="${1:-}" a want_fix=0 config_mutates=0 skip_val=0
   shift || true
   for a in "$@"; do
     [[ "$a" = "--" ]] && break
+    if [[ "$skip_val" -eq 1 ]]; then
+      skip_val=0
+      continue
+    fi
     [[ "$a" = "--fix" ]] && want_fix=1
+    if [[ "$sub" = "config" ]]; then
+      case "$a" in
+        --domain=*) ;;
+        --domain) skip_val=1 ;;
+        --json|--export) ;;
+        *) config_mutates=1 ;;
+      esac
+    fi
   done
   case "$sub" in
     list|status) return 0 ;;
+    config)
+      [[ "$config_mutates" -eq 0 ]] && return 0
+      ;;
     doctor)
       if [[ "$want_fix" -eq 0 || -n "${_CALLER_LNMP_DATA_DIR:-}" || -n "${LNMP_DOCTOR_ROOT:-}" ]]; then
         return 0
@@ -100,6 +115,8 @@ NGINX_CONF="${DATA_DIR}/nginx/conf.d"
 # shellcheck disable=SC2034
 CADDY_SITES="${DATA_DIR}/caddy/sites"
 # shellcheck disable=SC2034
+SITES_META_DIR="${DATA_DIR}/sites"
+# shellcheck disable=SC2034
 SSL_DIR="${DATA_DIR}/ssl"
 # 无 per-site 文件时的全局默认 SSE 前缀（空格分隔）；每站点可写 ${NGINX_CONF}/<域名>.sse-prefixes 覆盖
 LARAVEL_SSE_PREFIXES="${LARAVEL_SSE_PREFIXES:-wave}"
@@ -140,6 +157,11 @@ _source_lib lib/deploy/spring.sh
 _source_lib lib/deploy/ssl.sh
 _source_lib lib/deploy/git.sh
 _source_lib lib/deploy/webhook.sh
+_source_lib lib/deploy/state.sh
+_source_lib lib/deploy/laravel.sh
+_source_lib lib/deploy/site-conf.sh
+_source_lib lib/deploy/cmd-config.sh
+_source_lib lib/deploy/cmd-update.sh
 _source_lib lib/deploy/cmd-add.sh
 _source_lib lib/deploy/cmd-remove.sh
 _source_lib lib/deploy/cmd-list.sh
@@ -185,6 +207,8 @@ main() {
     -h|--help)   usage; exit 0 ;;
     add)         shift; parse_args "$@"; cmd_add ;;
     update)      shift; parse_args "$@"; cmd_update ;;
+    config)      shift; parse_args "$@"; cmd_config ;;
+    edit)        shift; parse_args "$@"; cmd_edit ;;
     rollback)    shift; parse_args "$@"; cmd_rollback ;;
     backup)      shift; parse_args "$@"; cmd_backup ;;
     logs)        shift; parse_args "$@"; cmd_logs ;;
@@ -209,6 +233,7 @@ main() {
           "查看站点列表（推荐先看一眼）" \
           "部署新站点" \
           "更新站点" \
+          "查看/修改站点配置 (Config / Edit)" \
           "Webhook 自动部署" \
           "手动备份站点快照" \
           "回退站点版本" \
@@ -226,22 +251,23 @@ main() {
           0)  reset_menu_deploy_state; _run_errexit_tx cmd_list ;;
           1)  reset_menu_deploy_state; _run_errexit_tx cmd_add ;;
           2)  reset_menu_deploy_state; _run_errexit_tx cmd_update ;;
-          3)  reset_menu_deploy_state; _run_errexit_tx cmd_webhook; echo ""; continue ;;
-          4)  reset_menu_deploy_state; _run_errexit_tx cmd_backup ;;
-          5)  reset_menu_deploy_state; _run_errexit_tx cmd_rollback ;;
-          6)
+          3)  reset_menu_deploy_state; _run_errexit_tx cmd_config ;;
+          4)  reset_menu_deploy_state; _run_errexit_tx cmd_webhook; echo ""; continue ;;
+          5)  reset_menu_deploy_state; _run_errexit_tx cmd_backup ;;
+          6)  reset_menu_deploy_state; _run_errexit_tx cmd_rollback ;;
+          7)
             reset_menu_deploy_state
             # shellcheck disable=SC2034
             STATUS_ALL=0
             _run_errexit_tx cmd_status
             ;;
-          7)  reset_menu_deploy_state; _run_errexit_tx cmd_doctor ;;
-          8)  reset_menu_deploy_state; _run_errexit_tx cmd_logs ;;
-          9)  reset_menu_deploy_state; _run_errexit_tx cmd_restart ;;
-          10) reset_menu_deploy_state; _run_errexit_tx cmd_maintenance ;;
-          11) reset_menu_deploy_state; _run_errexit_tx cmd_ssl ;;
-          12) reset_menu_deploy_state; _run_errexit_tx cmd_remove ;;
-          13) ok "再见"; exit 0 ;;
+          8)  reset_menu_deploy_state; _run_errexit_tx cmd_doctor ;;
+          9)  reset_menu_deploy_state; _run_errexit_tx cmd_logs ;;
+          10) reset_menu_deploy_state; _run_errexit_tx cmd_restart ;;
+          11) reset_menu_deploy_state; _run_errexit_tx cmd_maintenance ;;
+          12) reset_menu_deploy_state; _run_errexit_tx cmd_ssl ;;
+          13) reset_menu_deploy_state; _run_errexit_tx cmd_remove ;;
+          14) ok "再见"; exit 0 ;;
         esac
         echo ""
         _ui_wait_enter

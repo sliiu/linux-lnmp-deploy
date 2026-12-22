@@ -566,7 +566,7 @@ _doctor_check_accounts_and_wrappers() {
     done
     if [[ "$is_sandbox" -eq 0 && "$is_root" -eq 1 ]] && command -v visudo >/dev/null 2>&1; then
       local sudo_tmp
-      sudo_tmp="$(umask 077 && mktemp)"
+      sudo_tmp="$(umask 077 && mktemp /etc/sudoers.d/.lnmp-docker.XXXXXX)"
       {
         printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "$du"
         printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "$du"
@@ -575,6 +575,7 @@ _doctor_check_accounts_and_wrappers() {
       if visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
         mv -f "$sudo_tmp" /etc/sudoers.d/lnmp-docker
         chmod 0440 /etc/sudoers.d/lnmp-docker
+        _lnmp_restorecon /etc/sudoers.d/lnmp-docker
       else
         rm -f "$sudo_tmp"
       fi
@@ -655,6 +656,9 @@ _doctor_check_legacy_migration() {
   bin_real="$(cd -P "$bin_dir" 2>/dev/null && pwd || printf '%s' "$bin_dir")"
   local devops_sudoers="${etc_dir}/sudoers.d/devops-deploy"
   local du="${DEVOPS_USER:-devops}"
+  # P2-20：sudo 先按 basename 匹配，必须同时放行 deploy-site.sh 与 deploy-site 软链
+  local want_ds_line="${LNMP_DEPLOY_SUDOERS_LINE:-%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh, /usr/local/bin/deploy-site}"
+  local old_ds_line='%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh'
 
   local -a legacy_issues=()
   local had_lnmp_zsh=0 had_saferm_rm=0 had_bin_lib=0 had_bin_scripts=0 had_zshenv_gap=0 had_legacy_devops_sudoers=0
@@ -686,9 +690,13 @@ _doctor_check_legacy_migration() {
   fi
   if [[ -f "$devops_sudoers" && -r "$devops_sudoers" ]]; then
     if grep -vE '^[[:space:]]*(#|$)' "$devops_sudoers" 2>/dev/null \
-      | grep -qvFx '%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh'; then
+      | grep -qvFx "$want_ds_line"; then
       had_legacy_devops_sudoers=1
-      legacy_issues+=("${devops_sudoers} 仍保留旧版 %devops/${du} 免密提权规则（应收敛为 %lnmp-deploy）")
+      if ! grep -vE '^[[:space:]]*(#|$)' "$devops_sudoers" 2>/dev/null | grep -qvFx "$old_ds_line"; then
+        legacy_issues+=("${devops_sudoers} 仅放行 deploy-site.sh（sudo deploy-site 软链会要求密码，应同时放行 /usr/local/bin/deploy-site）")
+      else
+        legacy_issues+=("${devops_sudoers} 仍保留旧版 %devops/${du} 免密提权规则（应收敛为 %lnmp-deploy）")
+      fi
     fi
   fi
 
@@ -729,8 +737,9 @@ _doctor_check_legacy_migration() {
     fi
     if [[ "$had_legacy_devops_sudoers" -eq 1 ]]; then
       local tmp_ds ds_ok=1
-      tmp_ds="$(umask 077 && mktemp)"
-      printf '%%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh\n' > "$tmp_ds"
+      mkdir -p "$(dirname "$devops_sudoers")" 2>/dev/null || true
+      tmp_ds="$(umask 077 && mktemp "$(dirname "$devops_sudoers")/.devops-deploy.XXXXXX")"
+      printf '%s\n' "$want_ds_line" > "$tmp_ds"
       chmod 0440 "$tmp_ds"
       if [[ "$is_sandbox" -eq 0 || "$(type -t visudo 2>/dev/null || true)" = "function" ]]; then
         if ! command -v visudo >/dev/null 2>&1 || ! visudo -cf "$tmp_ds" >/dev/null 2>&1; then
@@ -745,6 +754,7 @@ _doctor_check_legacy_migration() {
         fi
         mv -f "$tmp_ds" "$devops_sudoers"
         chmod 0440 "$devops_sudoers" 2>/dev/null || true
+        _lnmp_restorecon "$devops_sudoers"
       else
         rm -f "$tmp_ds"
       fi
@@ -769,7 +779,7 @@ _doctor_check_legacy_migration() {
     fi
     if [[ -f "$devops_sudoers" && -r "$devops_sudoers" ]] \
       && grep -vE '^[[:space:]]*(#|$)' "$devops_sudoers" 2>/dev/null \
-      | grep -qvFx '%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh'; then
+      | grep -qvFx "$want_ds_line"; then
       remain_legacy+=("${devops_sudoers} 仍未收敛为 %lnmp-deploy")
     fi
 
@@ -889,7 +899,8 @@ _doctor_check_cloud_sudoers() {
         "已清理无有效初始账号的 ${zz_file}（剔除: ${bad_entries[*]}）"
     else
       local tmp_zz fix_zz_ok=1
-      tmp_zz="$(umask 077 && mktemp)"
+      mkdir -p "$(dirname "$zz_file")" 2>/dev/null || true
+      tmp_zz="$(umask 077 && mktemp "$(dirname "$zz_file")/.zz-cloud-nopasswd.XXXXXX")"
       printf '%s\n' "${kept_lines[@]}" > "$tmp_zz"
       chmod 0440 "$tmp_zz"
       if [[ "$is_sandbox" -eq 0 || "$(type -t visudo 2>/dev/null || true)" = "function" ]]; then
@@ -900,6 +911,7 @@ _doctor_check_cloud_sudoers() {
       if [[ "$fix_zz_ok" -eq 1 ]]; then
         mv -f "$tmp_zz" "$zz_file"
         chmod 0440 "$zz_file" 2>/dev/null || true
+        _lnmp_restorecon "$zz_file"
         doctor_record fixed "cloud_sudoers_nopasswd" "云镜像初始免密 sudoers" \
           "已从 ${zz_file} 移除锁定/受管账号: ${bad_entries[*]}"
       else
@@ -1402,6 +1414,14 @@ _doctor_acme_script_is_legacy() {
   grep -qE 'lib/common\.sh|(^|[[:space:]])(source|\.)[[:space:]]+.*common\.sh' "$script_file" 2>/dev/null
 }
 
+# P1-3：旧版 acme-renew.sh 的 _fix_ssl_perms 对整个 ssl 目录 ! -name '*.key' -exec chmod 0644，会把 account.conf 改为全局可读
+_doctor_acme_script_ssl_perms_legacy() {
+  local script_file="$1"
+  [[ -f "$script_file" ]] || return 1
+  grep -q '_lnmp_ssl_perms_apply' "$script_file" 2>/dev/null && return 1
+  grep -q '_fix_ssl_perms' "$script_file" 2>/dev/null
+}
+
 _doctor_acme_cron_is_legacy() {
   local cron_txt="$1"
   grep -qE '^[[:space:]]*0[[:space:]]+3[[:space:]]+1[[:space:]]+\*[[:space:]]+\*.*acme-renew\.sh' <<< "$cron_txt" && return 0
@@ -1504,6 +1524,9 @@ _doctor_check_docker_and_lnmp() {
       if _doctor_acme_script_is_legacy "$acme_bin"; then
         acme_issues+=("${acme_bin} 仍依赖旧版外部 lib/common.sh（需升级为自包含版本）")
       fi
+      if _doctor_acme_script_ssl_perms_legacy "$acme_bin"; then
+        acme_issues+=("${acme_bin} 仍含旧版宽泛 SSL 权限 find（每日续期会把 ssl/account.conf 等 DNS 凭据改为 0644）")
+      fi
     fi
     if [[ "$check_acme_cron" -eq 1 ]]; then
       local root_cron
@@ -1529,6 +1552,7 @@ _doctor_check_docker_and_lnmp() {
       local -a acme_remain=()
       [[ -x "$acme_bin" ]] || acme_remain+=("${acme_bin} 未就绪或不可执行")
       _doctor_acme_script_is_legacy "$acme_bin" && acme_remain+=("${acme_bin} 仍含旧版 lib/common.sh 依赖")
+      _doctor_acme_script_ssl_perms_legacy "$acme_bin" && acme_remain+=("${acme_bin} 仍含旧版宽泛 SSL 权限 find")
       if [[ "$check_acme_cron" -eq 1 ]]; then
         local after_cron
         after_cron="$(crontab -l 2>/dev/null || true)"
@@ -1692,6 +1716,124 @@ _doctor_check_docker_and_lnmp() {
 }
 
 # ═══════════════════════════════════════════════
+# 5d. LNMP 数据目录权限：Caddy /data 嵌套挂载穿透、logrotate/日志保留、acme.sh 凭据
+# ═══════════════════════════════════════════════
+_doctor_logrotate_is_legacy() {
+  local f="$1"
+  [[ -f "$f" ]] || return 1
+  grep -qE '/logs/\*/\*\.log|/logs/_global/|/webhook/logs/' "$f" 2>/dev/null && return 0
+  grep -qE '^[[:space:]]*su[[:space:]]+' "$f" 2>/dev/null || return 0
+  return 1
+}
+
+_doctor_ssl_secret_leaks() {
+  local ssl="$1" d
+  [[ -d "$ssl" ]] || return 0
+  find "$ssl" -mindepth 1 -maxdepth 1 -type f \( -perm -0004 -o -perm -0040 -o -perm -0002 -o -perm -0020 \) -print 2>/dev/null
+  for d in "$ssl"/* "$ssl"/.[!.]*; do
+    [[ -d "$d" && ! -L "$d" ]] || continue
+    case "${d##*/}" in
+      ca|*_ecc|.*) ;;
+      *) continue ;;
+    esac
+    find "$d" \( -type f -o -type d \) \( -perm -0004 -o -perm -0040 -o -perm -0002 -o -perm -0020 \) -print 2>/dev/null
+  done
+}
+
+_doctor_check_lnmp_perms() {
+  local data_dir="$1" etc_dir="$2" is_sandbox="${3:-0}"
+  [[ -d "$data_dir" ]] || return 0
+  local cw="${CONTAINER_WWW:-${data_dir}/www}"
+
+  # P0-1：caddy/data、php*/caddy-data 顶层及 CONTAINER_WWW 挂载桩祖先必须具备 other x（0711）
+  if declare -F _lnmp_caddy_mount_traverse_issues >/dev/null 2>&1; then
+    local -a tv_issues=()
+    local tv
+    while IFS= read -r tv; do
+      [[ -n "$tv" ]] && tv_issues+=("$tv")
+    done < <(DATA_DIR="$data_dir" CONTAINER_WWW="$cw" _lnmp_caddy_mount_traverse_issues)
+    if [[ "${#tv_issues[@]}" -eq 0 ]]; then
+      if [[ -n "$(DATA_DIR="$data_dir" _lnmp_caddy_store_list)" ]]; then
+        doctor_record ok "caddy_mount_traverse" "Caddy /data 嵌套挂载穿透" "caddy-data/config 顶层与挂载桩祖先均可穿透 (0711)"
+      fi
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      DATA_DIR="$data_dir" CONTAINER_WWW="$cw" _lnmp_fix_caddy_mount_traverse
+      local -a tv_remain=()
+      while IFS= read -r tv; do
+        [[ -n "$tv" ]] && tv_remain+=("$tv")
+      done < <(DATA_DIR="$data_dir" CONTAINER_WWW="$cw" _lnmp_caddy_mount_traverse_issues)
+      if [[ "${#tv_remain[@]}" -eq 0 ]]; then
+        doctor_record fixed "caddy_mount_traverse" "Caddy /data 嵌套挂载穿透" \
+          "已将 $(IFS=' '; printf '%s' "${tv_issues[*]}") 设为 0711（内部 caddy/ 存储保持 0700）"
+      else
+        doctor_record fail "caddy_mount_traverse" "Caddy /data 嵌套挂载穿透" \
+          "仍缺少穿透权限: $(IFS=' '; printf '%s' "${tv_remain[*]}")" "以 root 执行 chmod 0711 上述目录"
+      fi
+    else
+      doctor_record fail "caddy_mount_traverse" "Caddy /data 嵌套挂载穿透" \
+        "以下目录缺 other x 位，容器内 devops 无法进入 ${cw}（artisan/composer/Horizon 报 permission denied）: $(IFS=' '; printf '%s' "${tv_issues[*]}")" \
+        "执行 lnmp-init doctor --fix"
+    fi
+  fi
+
+  # P1-1：logrotate 只管固定文件名日志并配 su；带日期的部署/webhook 日志由 cron.d 按 mtime 保留
+  local lr_file="${LNMP_LOGROTATE_FILE:-${etc_dir}/logrotate.d/lnmp}"
+  local ret_cron="${LNMP_LOG_RETENTION_CRON:-${etc_dir}/cron.d/lnmp-log-retention}"
+  if [[ -f "$lr_file" ]] || [[ -f "$ret_cron" ]]; then
+    local -a lr_issues=()
+    _doctor_logrotate_is_legacy "$lr_file" && lr_issues+=("${lr_file} 为旧版（logs/*/*.log 与 logs/_global/*.log 重复或缺 su，整块被跳过）")
+    [[ -f "$ret_cron" ]] || lr_issues+=("缺少 ${ret_cron}（带日期日志永不清理）")
+    if [[ "${#lr_issues[@]}" -eq 0 ]]; then
+      doctor_record ok "log_retention" "日志轮转与保留" "${lr_file} 已配 su 且无重复条目，${ret_cron} 已就绪"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]] && declare -F _setup_logrotate >/dev/null 2>&1; then
+      local lr_force=0
+      [[ -f "$lr_file" ]] && lr_force=1
+      DATA_DIR="$data_dir" LNMP_LOGROTATE_FILE="$lr_file" LNMP_LOG_RETENTION_CRON="$ret_cron" LNMP_LOGROTATE_FORCE="$lr_force" \
+        _setup_logrotate >/dev/null 2>&1 || true
+      if ! _doctor_logrotate_is_legacy "$lr_file" && [[ -f "$ret_cron" ]]; then
+        doctor_record fixed "log_retention" "日志轮转与保留" "已重写 ${lr_file}（su root root）并生成 ${ret_cron}（14 天保留）"
+      else
+        doctor_record fail "log_retention" "日志轮转与保留" "$(IFS='；'; printf '%s' "${lr_issues[*]}")" \
+          "以 root 执行 lnmp-init update lnmp"
+      fi
+    else
+      doctor_record fail "log_retention" "日志轮转与保留" "$(IFS='；'; printf '%s' "${lr_issues[*]}")" \
+        "执行 lnmp-init doctor --fix"
+    fi
+  fi
+
+  # P1-3：ssl/account.conf、ca、*_ecc 等 acme.sh 内部数据必须 root 0600/0700
+  if [[ -d "${data_dir}/ssl" ]]; then
+    local -a ssl_leaks=()
+    local sl
+    while IFS= read -r sl; do
+      [[ -n "$sl" ]] && ssl_leaks+=("$sl")
+    done < <(_doctor_ssl_secret_leaks "${data_dir}/ssl")
+    if [[ "${#ssl_leaks[@]}" -eq 0 ]]; then
+      doctor_record ok "ssl_secret_perms" "acme.sh 凭据权限" "${data_dir}/ssl 顶层配置与 acme.sh 内部目录仅 root 可读"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]] && declare -F _lnmp_ssl_perms_apply >/dev/null 2>&1; then
+      DATA_DIR="$data_dir" _lnmp_ssl_perms_apply
+      local -a ssl_remain=()
+      while IFS= read -r sl; do
+        [[ -n "$sl" ]] && ssl_remain+=("$sl")
+      done < <(_doctor_ssl_secret_leaks "${data_dir}/ssl")
+      if [[ "${#ssl_remain[@]}" -eq 0 ]]; then
+        doctor_record fixed "ssl_secret_perms" "acme.sh 凭据权限" \
+          "已收紧 ${#ssl_leaks[@]} 个 acme.sh 配置/内部文件为 root 0600/0700（如怀疑已泄露请轮换 DNS API Token）"
+      else
+        doctor_record fail "ssl_secret_perms" "acme.sh 凭据权限" "仍对其他用户可读: $(IFS=' '; printf '%s' "${ssl_remain[*]}")" \
+          "以 root 执行 chmod 600 上述文件"
+      fi
+    else
+      doctor_record fail "ssl_secret_perms" "acme.sh 凭据权限" \
+        "acme.sh 配置/内部文件对其他用户可读（account.conf 可能含 DNS API 凭据）: $(IFS=' '; printf '%s' "${ssl_leaks[*]}")" \
+        "执行 lnmp-init doctor --fix，并视情况轮换 DNS API Token"
+    fi
+  fi
+  : "$is_sandbox"
+}
+
+# ═══════════════════════════════════════════════
 # 6. Node / fnm / Corepack / PM2 systemd override
 # ═══════════════════════════════════════════════
 _doctor_check_node_and_pm2() {
@@ -1779,6 +1921,7 @@ Wants=network-online.target docker.service
 After=network-online.target docker.service
 EOF
       chmod 0644 "$override_file" 2>/dev/null || true
+      _lnmp_restorecon "$dropin_dir" "$override_file"
       if [[ -f "$unit_file" ]] && declare -F _pm2_sanitize_unit_file >/dev/null 2>&1; then
         local dhome=""
         dhome="$(_lookup_user_home "$du" 2>/dev/null || echo "/home/${du}")"
@@ -1877,6 +2020,7 @@ run_init_doctor() {
   _doctor_check_legacy_migration "$doc_etc" "$doc_bin" "$is_sandbox"
   _doctor_check_ssh_and_firewall "$is_sandbox" "$doc_etc"
   _doctor_check_docker_and_lnmp "$doc_daemon_json" "$doc_data" "$doc_acme_bin" "$is_sandbox" "$doc_conf"
+  _doctor_check_lnmp_perms "$doc_data" "$doc_etc" "$is_sandbox"
   _doctor_check_node_and_pm2 "$doc_fnm" "$doc_node_marker" "$doc_pm2_marker" "$doc_systemd" "$is_sandbox"
 
   doctor_emit_summary "init"

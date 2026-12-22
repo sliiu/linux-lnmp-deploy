@@ -48,9 +48,18 @@ conf_load() {
   POSTGRES_PWD="${POSTGRES_PWD:-}"
   REDIS_PASSWORD="${REDIS_PASSWORD:-}"
   if [[ -f "$_conf" ]]; then
-    # shellcheck disable=SC1090
-    source "$_conf" || die "无法加载 ${_conf}"
-    _prev_conf_dd="${LNMP_DATA_DIR:-}"
+    if [[ -r "$_conf" ]]; then
+      # shellcheck disable=SC1090
+      source "$_conf" || die "无法加载 ${_conf}"
+      _prev_conf_dd="${LNMP_DATA_DIR:-}"
+    elif [[ "$(id -u)" -ne 0 ]]; then
+      # P2-20：非 root 只读命令（status/doctor/config get）在 0640 root:<devops组> 不可读时以出厂默认值降级
+      # shellcheck disable=SC2034
+      LNMP_CONF_UNREADABLE=1
+      warn "当前用户无权读取 ${_conf}，以默认配置降级显示（完整信息请用 sudo 或 root 执行）" >&2
+    else
+      die "无法读取 ${_conf}"
+    fi
   fi
   if [[ -f "$_sec" && -r "$_sec" ]]; then
     # shellcheck disable=SC1090

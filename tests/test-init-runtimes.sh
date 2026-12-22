@@ -133,6 +133,40 @@ assert_fail "reject multi-container rm with non-lnmp target" \
   run_lnmp_docker_check rm -f lnmp-spring-ok other-container
 assert_fail "reject mount outside LNMP_DATA_DIR" \
   run_lnmp_docker_check run --name lnmp-spring-x -v /tmp:/work eclipse-temurin:21.0.6_7-jre
+# P2-4: 非 root run 仅允许挂载 ${DATA_DIR}/www/* 与 ${DATA_DIR}/cache/*
+mkdir -p "${MOCK_DATA}/ssl/api.example.com" "${MOCK_DATA}/mysql" "${MOCK_DATA}/redis"
+printf 'MYSQL_ROOT_PASSWORD=x\n' > "${MOCK_DATA}/compose.env"
+ln -sfn "${MOCK_DATA}/ssl" "${MOCK_DATA}/www/api.example.com/ssl-link"
+assert_fail "P2-4 reject run mount of DATA_DIR/ssl" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v "${MOCK_DATA}/ssl:/work" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject run mount of DATA_DIR/compose.env" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v "${MOCK_DATA}/compose.env:/work/x.env:ro" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject run mount of DATA_DIR root" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v "${MOCK_DATA}:/work" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject run mount of DATA_DIR/mysql (clustered -v)" \
+  run_lnmp_docker_check run --name lnmp-spring-x "-dv${MOCK_DATA}/mysql:/work" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject run mount of DATA_DIR/nginx via --volume=" \
+  run_lnmp_docker_check run --name lnmp-spring-x "--volume=${MOCK_DATA}/nginx/conf.d:/work" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject run mount of bare DATA_DIR/www root" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v "${MOCK_DATA}/www:/work" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject www symlink escaping to DATA_DIR/ssl" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v "${MOCK_DATA}/www/api.example.com/ssl-link:/work" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject --mount even for www source" \
+  run_lnmp_docker_check run --name lnmp-spring-x --mount "type=bind,src=${MOCK_DATA}/www/api.example.com,dst=/work" eclipse-temurin:21.0.6_7-jre
+assert_ok "P2-4 allow run mount of DATA_DIR/www/<site>" \
+  run_lnmp_docker_check run --name lnmp-spring-x -v "${MOCK_DATA}/www/api.example.com:/work:ro" eclipse-temurin:21.0.6_7-jre
+assert_ok "P2-4 allow run mount of DATA_DIR/cache/<sub>" \
+  run_lnmp_docker_check run --name lnmp-spring-x "--volume=${MOCK_DATA}/cache/maven:/cache/maven" eclipse-temurin:21.0.6_7-jre
+# P2-4: --env-file 仅允许 ${DATA_DIR}/nginx/conf.d/*.spring-env
+printf 'X=1\n' > "${MOCK_DATA}/nginx/conf.d/api.example.com.webhook"
+assert_fail "P2-4 reject run --env-file compose.env" \
+  run_lnmp_docker_check run --name lnmp-spring-x --env-file "${MOCK_DATA}/compose.env" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject run --env-file=*.webhook" \
+  run_lnmp_docker_check run --name lnmp-spring-x "--env-file=${MOCK_DATA}/nginx/conf.d/api.example.com.webhook" eclipse-temurin:21.0.6_7-jre
+assert_fail "P2-4 reject exec --env-file compose.env" \
+  run_lnmp_docker_check exec --env-file "${MOCK_DATA}/compose.env" lnmp-php env
+assert_ok "P2-4 allow run --env-file *.spring-env" \
+  run_lnmp_docker_check run --name lnmp-spring-x "--env-file=${MOCK_DATA}/nginx/conf.d/api.example.com.spring-env" eclipse-temurin:21.0.6_7-jre
 assert_fail "reject container: network namespace sharing" \
   run_lnmp_docker_check run --name lnmp-spring-x --network=container:lnmp-mysql eclipse-temurin:21.0.6_7-jre
 
@@ -262,15 +296,29 @@ stopsignal=TERM"
 
 root_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u 0:0}"
 web_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u 33:33}"
+other_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u 1002:1002}"
+rootname_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u root}"
+mixed_horizon_conf="${valid_horizon_conf/-u 1001:1001/-u 33:0}"
 
-assert_ok "horizon accepts exact DEVOPS UID:GID config" \
+assert_ok "horizon accepts exact DEVOPS UID:GID config (backward compatible)" \
   run_lnmp_horizon_check "api.example.com" "$valid_horizon_conf"
 assert_fail "horizon rejects -u 0:0 root escalation" \
   run_lnmp_horizon_check "api.example.com" "$root_horizon_conf"
-assert_fail "horizon rejects -u 33:33 cross-site web user" \
+assert_ok "P1-2 horizon accepts -u 33:33 runtime worker" \
   run_lnmp_horizon_check "api.example.com" "$web_horizon_conf"
+assert_fail "P1-2 horizon rejects -u of other non-devops uid" \
+  run_lnmp_horizon_check "api.example.com" "$other_horizon_conf"
+assert_fail "P1-2 horizon rejects -u root" \
+  run_lnmp_horizon_check "api.example.com" "$rootname_horizon_conf"
+assert_fail "P1-2 horizon rejects -u 33:0" \
+  run_lnmp_horizon_check "api.example.com" "$mixed_horizon_conf"
 assert_fail "horizon rejects dotdot domain" \
   run_lnmp_horizon_check ".." "$valid_horizon_conf"
+# P2-18: 写入使用目标目录 mktemp + mv + restorecon，不再经 /tmp 中转
+assert_ok "P2-18 horizon write mktemp lives in destination dir" \
+  grep -qF 'mktemp "${dest_dir}/.${domain}-horizon.tmp.XXXXXX"' "${ROOT}/scripts/lnmp-horizon"
+assert_ok "P2-18 horizon write restorecon after mv" \
+  grep -qF 'restorecon -F "$dest"' "${ROOT}/scripts/lnmp-horizon"
 
 # ═══════════════════════════════════════════════
 # 3. lnmp.sh umask 零污染、文件权限、OPcache、Caddy admin 与卷名契约测试
@@ -1135,6 +1183,125 @@ EOF
 }
 assert_ok "PHP 8.5 Zend OPcache recognized in update_lnmp --no-pull and pre-cleanup preserves Zend/aliased .so" \
   _test_php85_opcache_and_zend_so_probe
+
+# ── 10. 权限专项回归：P0-1 /data 嵌套穿透、P1-1 logrotate+保留 cron、P1-3/P2-9 SSL 与 acme-renew、P1-5/P2-2/P2-3/P2-17/P2-18 ──
+_test_perm_audit_lnmp_and_pm2() {
+  local pbox="${TMP_ROOT}/perm_lnmp_box"
+  mkdir -p "${pbox}/data" "${pbox}/etc/logrotate.d" "${pbox}/etc/cron.d" "${pbox}/bin" "${pbox}/systemd" "${pbox}/home/.pm2"
+  (
+    set -euo pipefail
+    . "${ROOT}/lib/init/config.sh"
+    . "${ROOT}/lib/init/lnmp.sh"
+    . "${ROOT}/lib/init/pm2.sh"
+
+    CONF_FILE="${pbox}/no-env.conf" LNMP_SECRETS_FILE="${pbox}/no-sec.conf" conf_load
+    DATA_DIR="${pbox}/data"
+    COMPOSE_FILE="${DATA_DIR}/docker-compose.yml"
+    CONTAINER_WWW="/data/docker-lnmp/www"
+    DEVOPS_USER="$(id -un)"
+    PHP_VERSION="8.3"
+    EXTRA_PHP_VERSIONS="8.2"
+    LNMP_SERVICES="php,mysql,redis,acme"
+    MYSQL_ROOT_PWD="mpwd"
+    REDIS_PASSWORD="rpwd"
+    ACME_EMAIL="ops@example.com"
+
+    local chown_log="${pbox}/chown.log"
+    mkdir -p "${pbox}/fakebin"
+    cat > "${pbox}/fakebin/chown" <<MOCK
+#!/bin/sh
+printf '%s\n' "\$*" >> "${chown_log}"
+exit 0
+MOCK
+    printf '#!/bin/sh\nexit 0\n' > "${pbox}/fakebin/docker"
+    chmod 0755 "${pbox}/fakebin/chown" "${pbox}/fakebin/docker"
+    export PATH="${pbox}/fakebin:${PATH}"
+    chgrp() { return 0; }
+
+    # 1) P1-5 group_add + P2-3 COMPOSER_HOME in generated compose for both php and php-82
+    lnmp_gen_compose
+    local exp_gid
+    exp_gid="$(id -g "$DEVOPS_USER")"
+    [[ "$(grep -c 'COMPOSER_HOME=/tmp/composer-cache' "$COMPOSE_FILE")" -eq 2 ]] || exit 11
+    if [[ "$exp_gid" != "0" && "$exp_gid" != "33" ]]; then
+      [[ "$(grep -c "group_add: \\[\"${exp_gid}\"\\]" "$COMPOSE_FILE")" -eq 2 ]] || exit 12
+    fi
+
+    # 2) P0-1 + P1-3 + P2-2 in _lnmp_restore_special_perms
+    mkdir -p "${DATA_DIR}/caddy/data/caddy" "${DATA_DIR}/caddy/config/caddy" \
+      "${DATA_DIR}/php-82/caddy-data/caddy" "${DATA_DIR}/php-82/caddy-config/caddy" \
+      "${DATA_DIR}/ssl/ca" "${DATA_DIR}/ssl/shop.example.com_ecc" "${DATA_DIR}/ssl/shop.example.com" \
+      "${DATA_DIR}/redis"
+    printf 'acme-secret' > "${DATA_DIR}/caddy/data/caddy/acme.json"
+    printf 'SAVED_Ali_Secret=topsecret\n' > "${DATA_DIR}/ssl/account.conf"
+    printf 'hdr' > "${DATA_DIR}/ssl/http.header"
+    printf 'cakey' > "${DATA_DIR}/ssl/ca/ca.key"
+    printf 'ecc' > "${DATA_DIR}/ssl/shop.example.com_ecc/shop.example.com.key"
+    printf 'cert' > "${DATA_DIR}/ssl/shop.example.com/fullchain.cer"
+    printf 'key' > "${DATA_DIR}/ssl/shop.example.com/shop.example.com.key"
+    chmod 0644 "${DATA_DIR}/ssl/account.conf" "${DATA_DIR}/ssl/http.header" \
+      "${DATA_DIR}/ssl/ca/ca.key" "${DATA_DIR}/ssl/shop.example.com_ecc/shop.example.com.key"
+
+    : > "$chown_log"
+    _lnmp_restore_special_perms
+
+    m_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+    # P0-1: store root & docker-lnmp stub 0711, real caddy/ dir 0700, acme.json 0600
+    [[ "$(m_of "${DATA_DIR}/caddy/data")" = "711" ]] || exit 21
+    [[ "$(m_of "${DATA_DIR}/caddy/data/docker-lnmp")" = "711" ]] || exit 22
+    [[ "$(m_of "${DATA_DIR}/caddy/data/caddy")" = "700" ]] || exit 23
+    [[ "$(m_of "${DATA_DIR}/caddy/data/caddy/acme.json")" = "600" ]] || exit 24
+    [[ "$(m_of "${DATA_DIR}/php-82/caddy-data")" = "711" ]] || exit 25
+    [[ "$(m_of "${DATA_DIR}/php-82/caddy-data/docker-lnmp")" = "711" ]] || exit 26
+    [[ "$(m_of "${DATA_DIR}/php-82/caddy-data/caddy")" = "700" ]] || exit 27
+    [[ "$(m_of "${DATA_DIR}/caddy/config")" = "711" && "$(m_of "${DATA_DIR}/php-82/caddy-config")" = "711" ]] || exit 28
+
+    # P2-2: empty redis dir chowned to 999:999 and mode 0750
+    [[ "$(m_of "${DATA_DIR}/redis")" = "750" ]] || exit 29
+    grep -q "999:999 ${DATA_DIR}/redis" "$chown_log" || exit 30
+
+    # P1-3: account.conf, http.header, ca/, *_ecc/ locked down to 0600/0700; site cert 0644, site key 0640 (33:33)
+    [[ "$(m_of "${DATA_DIR}/ssl/account.conf")" = "600" ]] || exit 31
+    [[ "$(m_of "${DATA_DIR}/ssl/http.header")" = "600" ]] || exit 32
+    [[ "$(m_of "${DATA_DIR}/ssl/ca")" = "700" && "$(m_of "${DATA_DIR}/ssl/ca/ca.key")" = "600" ]] || exit 33
+    [[ "$(m_of "${DATA_DIR}/ssl/shop.example.com_ecc")" = "700" && "$(m_of "${DATA_DIR}/ssl/shop.example.com_ecc/shop.example.com.key")" = "600" ]] || exit 34
+    [[ "$(m_of "${DATA_DIR}/ssl/shop.example.com")" = "755" ]] || exit 35
+    [[ "$(m_of "${DATA_DIR}/ssl/shop.example.com/fullchain.cer")" = "644" ]] || exit 36
+    [[ "$(m_of "${DATA_DIR}/ssl/shop.example.com/shop.example.com.key")" = "640" ]] || exit 37
+    grep -q "33:33 .*shop.example.com/shop.example.com.key" "$chown_log" || exit 38
+
+    # 3) P1-3 & P2-9 in generated acme-renew.sh
+    local acme_sh="${pbox}/bin/acme-renew.sh"
+    LNMP_ACME_RENEW_BIN="$acme_sh" LNMP_ACME_SKIP_CRONTAB=1 _setup_acme_cron >/dev/null
+    chmod 0644 "${DATA_DIR}/ssl/account.conf"
+    "$acme_sh" >/dev/null
+    [[ "$(m_of "${DATA_DIR}/ssl/account.conf")" = "600" ]] || exit 39
+    local glog
+    glog="$(find "${DATA_DIR}/logs/_global" -maxdepth 1 -type f -name '*.log' | head -n 1)"
+    [[ -n "$glog" && "$(m_of "$glog")" = "660" ]] || exit 40
+
+    # 4) P1-1: _setup_logrotate separates fixed logs (su root root) from date-named logs (cron.d retention)
+    local lr_f="${pbox}/etc/logrotate.d/lnmp" ret_f="${pbox}/etc/cron.d/lnmp-log-retention"
+    LNMP_LOGROTATE_FILE="$lr_f" LNMP_LOG_RETENTION_CRON="$ret_f" LNMP_LOGROTATE_FORCE=1 _setup_logrotate >/dev/null
+    grep -q '^[[:space:]]*su root root$' "$lr_f" || exit 41
+    grep -q "${DATA_DIR}/php/log/\*\.log" "$lr_f" && grep -q "${DATA_DIR}/php-\*/log/\*\.log" "$lr_f" || exit 42
+    ! grep -q '/logs/_global/' "$lr_f" && ! grep -q '/webhook/logs/' "$lr_f" || exit 43
+    [[ "$(m_of "$ret_f")" = "644" ]] && grep -q -- "-mtime +14 -delete" "$ret_f" || exit 44
+
+    # 5) P2-17 & P2-18: pm2.sh same-dir mktemp + restorecon + ~/.pm2 chown to du:primary_group
+    local unit_f="${pbox}/systemd/pm2-test.service" rcon_log="${pbox}/rcon.log"
+    printf 'ExecStart=/home/devops/.local/state/fnm_multishells/123/bin/pm2 resurrect\n' > "$unit_f"
+    restorecon() { printf '%s\n' "$*" >> "$rcon_log"; return 0; }
+    _pm2_sanitize_unit_file "$unit_f" "/home/devops"
+    grep -q '/home/devops/.local/share/fnm/aliases/default/bin/pm2' "$unit_f" || exit 45
+    grep -q -- "-F ${unit_f}" "$rcon_log" || exit 46
+    : > "$chown_log"
+    _pm2_fix_home_owner "${pbox}/home"
+    grep -q -- "-R ${DEVOPS_USER}:$(id -gn "$DEVOPS_USER") ${pbox}/home/.pm2" "$chown_log" || exit 47
+  )
+}
+assert_ok "P0-1/P1-1/P1-3/P1-5/P2-2/P2-3/P2-9/P2-17/P2-18 LNMP compose, SSL, logrotate & PM2 regressions" \
+  _test_perm_audit_lnmp_and_pm2
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1

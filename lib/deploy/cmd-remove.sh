@@ -26,35 +26,18 @@ cmd_remove() {
   stop_spring_site "$DOMAIN"
   stop_pm2_site "$DOMAIN"
 
-  local _hz=0 d ext
-  for d in /etc/supervisord.d /etc/supervisor/conf.d; do
-    for ext in conf ini; do
-      [[ -f "${d}/${DOMAIN}-horizon.${ext}" ]] && _hz=1 && break 2
-    done
-  done
-  if [[ $_hz -eq 1 ]]; then
-    if [[ -d "${WWW_ROOT}/${DOMAIN}" ]] && container_ok "$(_php_container_for_site "$DOMAIN")"; then
-      docker_php_artisan "$DOMAIN" horizon:terminate &>/dev/null || true
-    fi
-    for d in /etc/supervisord.d /etc/supervisor/conf.d; do
-      rm -f "${d}/${DOMAIN}-horizon.conf" "${d}/${DOMAIN}-horizon.ini"
-    done
-    if supervisord_ready; then
-      supervisorctl stop "laravel-horizon-${DOMAIN}" &>/dev/null || true
-      supervisorctl remove "laravel-horizon-${DOMAIN}" &>/dev/null || true
-      supervisorctl reread &>/dev/null || true
-      supervisorctl update &>/dev/null || true
-    fi
-    ok "Horizon 配置已删除"
-  fi
+  remove_site_horizon "$DOMAIN"
 
   rm -f "${NGINX_CONF}/${DOMAIN}.sse-prefixes" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.php-version" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.site-type" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.frontend-root" 2>/dev/null || true
+  rm -f "${NGINX_CONF}/${DOMAIN}.frontend-build" 2>/dev/null || true
+  rm -f "${NGINX_CONF}/${DOMAIN}.frontend-build-cmd" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.git-branch" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.pm2-port" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.pm2-cmd" 2>/dev/null || true
+  rm -f "${NGINX_CONF}/${DOMAIN}.pm2-build" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.spring-port" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.spring-jar" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.spring-build" 2>/dev/null || true
@@ -64,7 +47,8 @@ cmd_remove() {
   rm -f "${NGINX_CONF}/${DOMAIN}.proxy-pass" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.webhook" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.maintenance" 2>/dev/null || true
-  rm -f "$(site_caddy_file "$DOMAIN")" "$(site_security_file "$DOMAIN")" 2>/dev/null || true
+  rm -f "$(site_caddy_file "$DOMAIN")" "$(site_security_file "$DOMAIN")" "$(site_custom_caddy_file "$DOMAIN")" 2>/dev/null || true
+  rm -f "$(site_conf_file "$DOMAIN")" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.conf" 2>/dev/null || true
   rm -f "${NGINX_CONF}/${DOMAIN}.tls-mode" 2>/dev/null || true
   container_ok "$(_web_container)" && caddy_reload 2>/dev/null || true
@@ -75,15 +59,7 @@ cmd_remove() {
     ok "SSL 证书已删除"
   fi
 
-  local existing _cron_log _art filtered
-  existing=$(_devops_crontab -l 2>/dev/null || true)
-  _cron_log="${WWW_ROOT}/${DOMAIN}/storage/logs/cron.log"
-  _art="${CONTAINER_WWW}/${DOMAIN}/artisan"
-  if _cron_text_has_site "$existing" "$DOMAIN" "$_cron_log" "$_art"; then
-    filtered="$(_cron_text_without_site "$existing" "$DOMAIN" "$_cron_log" "$_art")"
-    { printf '%s\n' "$filtered" | grep -v '^$' || true; } | _devops_crontab -
-    ok "Crontab 已清理"
-  fi
+  remove_site_crontab "$DOMAIN"
 
   local _did_drop_db=0 _did_purge_code=0
   if [[ "${DROP_DB:-0}" -eq 1 ]]; then

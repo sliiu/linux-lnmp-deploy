@@ -58,6 +58,19 @@ else
     FILES+=("$file")
     LABELS+=("$file")
   done < <(collect_default_scripts)
+
+  # Guard: ensure split modules lib/init/*.sh, lib/deploy/*.sh, completion & opt-features tests are all covered
+  declare -A _seen_default=()
+  for _f in "${FILES[@]}"; do
+    _seen_default["${_f#./}"]=1
+  done
+  for _req in lib/init/*.sh lib/deploy/*.sh scripts/lnmp-completion.sh tests/test-opt-features.sh; do
+    [[ -f "$_req" ]] || continue
+    if [[ -z "${_seen_default[$_req]:-}" ]]; then
+      echo "✗ check-shell.sh missed required script: ${_req}" >&2
+      exit 1
+    fi
+  done
 fi
 
 fail=0

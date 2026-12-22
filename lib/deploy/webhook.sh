@@ -751,6 +751,8 @@ _webhook_restore_backup() {
         cp -a "${backup_dir}/snapshot/." "${site_dir}/" || die "恢复站点备份文件失败"
       fi
       chown -R "${DEVOPS_USER}:$(_devops_primary_group)" "$site_dir" 2>/dev/null || true
+      # 快照属主已扁平化为 devops：立即重建 .env 属组/ACL 与 storage 权限，不依赖后续 cmd_update 成功（P2-1）
+      fix_site_readable_for_nginx "$domain" "$st" "" || warn "恢复后刷新站点权限失败（${domain}）"
     else
       local ref; ref="$(_webhook_read_kv "$meta" git_ref)"
       [[ -n "$ref" ]] || die "备份无 git_ref 或 snapshot"
@@ -818,6 +820,9 @@ _webhook_restore_backup() {
     if frontend_release_webhook_site "$domain" 2>/dev/null && [[ ! -d "${site_dir}/.git" ]]; then
       _webhook_flatten_frontend_root "$site_dir"
     fi
+    # 恢复后立即重建 Web 可读权限（P2-1）
+    fix_site_readable_for_nginx "$domain" "frontend" "$(effective_frontend_subdir "$domain" 2>/dev/null || true)" \
+      || warn "恢复后刷新站点权限失败（${domain}）"
     # shellcheck disable=SC2034
     DOMAIN="$domain"
     deploy_log_bind_domain "$domain"
@@ -2192,6 +2197,7 @@ _webhook_remember_delivery() {
   chmod 700 "$dir" 2>/dev/null || true
   f="${dir}/${delivery_id}"
   printf '%s\n' "$(date +%s)" > "$f"
+  _webhook_chown_devops "$dir" "$f"
   find "$dir" -type f -name 'body-*' -mmin +10 -delete 2>/dev/null || true
   find "$dir" -type f -mtime +2 -delete 2>/dev/null || true
   return 0
@@ -2211,9 +2217,13 @@ _webhook_acquire_delivery_lock() {
   [[ -n "$delivery_id" ]] || return 0
   dir="$(_webhook_delivery_dir)"
   mkdir -p "$dir"
+  _webhook_chown_devops "$dir"
   lf="${dir}/${delivery_id}.lock"
   if command -v flock >/dev/null 2>&1; then
     exec {_WEBHOOK_DELIVERY_FD}>"$lf"
+    # root 手动重放后不得留下 root 0644 的锁阻塞 devops 再次投递同一 GUID（P2-12）
+    chmod 600 "$lf" 2>/dev/null || true
+    _webhook_chown_devops "$lf"
     if ! flock -w "${WEBHOOK_LOCK_WAIT:-1800}" "$_WEBHOOK_DELIVERY_FD"; then
       warn "等待 webhook delivery 锁超时: ${delivery_id}"
       return 1
@@ -2471,12 +2481,14 @@ _webhook_prepare_runtime_perms() {
     mkdir -p "$(_horizon_supervisor_conf_dir)"
     getent group lnmp-deploy >/dev/null 2>&1 || groupadd lnmp-deploy
     if [[ -f /etc/sudoers.d/devops-deploy ]]; then
-      sudo_tmp="$(umask 077; mktemp)"
-      echo "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh" > "$sudo_tmp"
+      sudo_tmp="$(umask 077; mktemp /etc/sudoers.d/.devops-deploy.tmp.XXXXXX)"
+      printf '%s\n' "%lnmp-deploy ALL=(ALL) NOPASSWD: /usr/local/bin/deploy-site.sh, /usr/local/bin/deploy-site" > "$sudo_tmp"
       chmod 440 "$sudo_tmp"
+      chown root:root "$sudo_tmp" 2>/dev/null || chown root "$sudo_tmp" 2>/dev/null || true
       if command -v visudo >/dev/null 2>&1 && visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
-        mv "$sudo_tmp" /etc/sudoers.d/devops-deploy
+        mv -f "$sudo_tmp" /etc/sudoers.d/devops-deploy
         chmod 440 /etc/sudoers.d/devops-deploy
+        command -v restorecon >/dev/null 2>&1 && restorecon -F /etc/sudoers.d/devops-deploy 2>/dev/null || true
       else
         rm -f "$sudo_tmp"
       fi
@@ -2501,19 +2513,22 @@ _webhook_prepare_runtime_perms() {
       die "缺少 ${SCRIPT_DIR}/scripts/lnmp-horizon"
     fi
     normalize_nginx_conf_d
-    sudo_tmp="$(umask 077; mktemp)"
+    mkdir -p /etc/sudoers.d
+    sudo_tmp="$(umask 077; mktemp /etc/sudoers.d/.lnmp-webhook-handle.tmp.XXXXXX)"
     {
       printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-docker *\n' "$DEVOPS_USER"
       printf '%s ALL=(root) NOPASSWD: /usr/local/libexec/lnmp-horizon *\n' "$DEVOPS_USER"
     } > "$sudo_tmp"
     chmod 440 "$sudo_tmp"
+    chown root:root "$sudo_tmp" 2>/dev/null || chown root "$sudo_tmp" 2>/dev/null || true
     command -v visudo >/dev/null 2>&1 || { rm -f "$sudo_tmp"; die "缺少 visudo，拒绝写入 webhook sudoers"; }
     if ! visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
       rm -f "$sudo_tmp"
       die "写入 webhook sudoers 失败"
     fi
-    mv "$sudo_tmp" /etc/sudoers.d/lnmp-webhook-handle
+    mv -f "$sudo_tmp" /etc/sudoers.d/lnmp-webhook-handle
     chmod 440 /etc/sudoers.d/lnmp-webhook-handle
+    command -v restorecon >/dev/null 2>&1 && restorecon -F /etc/sudoers.d/lnmp-webhook-handle 2>/dev/null || true
   fi
 }
 
@@ -2742,6 +2757,8 @@ ProtectControlGroups=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+  chmod 0644 "$WEBHOOK_SYSTEMD_UNIT" 2>/dev/null || true
+  _lnmp_restorecon "$WEBHOOK_SYSTEMD_UNIT"
 }
 
 _webhook_run_python_server() {
@@ -2878,11 +2895,12 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in self.headers.items():
                 hf.write(f"{k}: {v}\n")
             hf.close(); hdr_path = hf.name
-            event = self.headers.get("X-GitHub-Event") or self.headers.get("X-Gitee-Event") or ""
+            event = (self.headers.get("X-GitHub-Event") or self.headers.get("X-Gitee-Event") or "").strip()
             cmd = [SCRIPT, "webhook", "handle",
                    "--body-file", body_path,
-                   "--headers-file", hdr_path,
-                   "--event", event]
+                   "--headers-file", hdr_path]
+            if event:
+                cmd.extend(["--event", event])
             proc = subprocess.Popen(
                 cmd,
                 start_new_session=True,

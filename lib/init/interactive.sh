@@ -540,6 +540,170 @@ _apply_quiet_network_defaults() {
   GH_PROXY="${GH_PROXY%/}"
 }
 
+_collect_secret_or_auto() {
+  local label="$1" var_name="$2" cur="${!2:-}"
+  if [[ -n "$cur" ]]; then
+    if confirm "${label} 已有已保存密码，是否沿用现有密码？" "y"; then
+      return 0
+    fi
+  fi
+  prompt_secret "${label}（回车 = 自动生成 24 位随机强密码并存入 /etc/lnmp-secrets.conf）"
+  if [[ -n "$PROMPT_RESULT" ]]; then
+    printf -v "$var_name" '%s' "$PROMPT_RESULT"
+  else
+    local gen=""
+    if declare -F _init_generate_random_secret >/dev/null 2>&1; then
+      gen="$(_init_generate_random_secret 24)"
+    else
+      gen="$(openssl rand -base64 36 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-24 || printf 'LnmpAuto%s%s' "$$" "${RANDOM:-1234}")"
+    fi
+    printf -v "$var_name" '%s' "$gen"
+    ok "${label} 已自动生成（保存于 0600 密钥文件 ${LNMP_SECRETS_FILE:-/etc/lnmp-secrets.conf}）"
+  fi
+}
+
+_collect_optional_acme_email_express() {
+  while true; do
+    prompt "ACME 证书邮箱（回车跳过，仅 DNS-01 acme.sh 注册必需）" "${ACME_EMAIL:-}"
+    if [[ -z "$PROMPT_RESULT" ]]; then
+      return 0
+    fi
+    if [[ "$PROMPT_RESULT" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+      ACME_EMAIL="$PROMPT_RESULT"
+      return 0
+    fi
+    warn "邮箱格式无效：${PROMPT_RESULT}，请重输或直接回车跳过"
+    interactive_tty_ok || die "无效 ACME 证书邮箱: ${PROMPT_RESULT}"
+  done
+}
+
+_interactive_laravel_preset_install() {
+  echo ""
+  hr; info "Laravel 全栈预设（Docker + FrankenPHP + MySQL + Redis）"; hr; echo ""
+  _apply_quiet_network_defaults
+  DEVOPS_USER="${DEVOPS_USER:-devops}"
+  PHP_VERSION="${PHP_VERSION:-8.3}"
+  LNMP_SERVICES="php,mysql,redis"
+
+  local mode_idx
+  menu_select "选择配置模式" \
+    "极速推荐默认（推荐：PHP ${PHP_VERSION} + MySQL 8.0 + Redis 7.4，密码支持回车自动生成）" \
+    "自定义高级选项（自选 PHP 多版本、镜像源、扩展与账户登录项）"
+  mode_idx=$MENU_SELECT_RESULT
+
+  if [[ "$mode_idx" -eq 0 ]]; then
+    # shellcheck disable=SC2034
+    _DEVOPS_SKIP_PASSWD=1
+    # shellcheck disable=SC2034
+    DEVOPS_SSH_MODE="skip"
+    _collect_secret_or_auto "MySQL root 密码" MYSQL_ROOT_PWD
+    _collect_secret_or_auto "Redis 密码" REDIS_PASSWORD
+    _collect_optional_acme_email_express
+  else
+    prompt "devops 用户名" "${DEVOPS_USER:-devops}"
+    DEVOPS_USER=$PROMPT_RESULT
+    collect_account_password_into "$DEVOPS_USER" DEVOPS_PWD _DEVOPS_SKIP_PASSWD
+    collect_user_ssh_access_into "$DEVOPS_USER" DEVOPS_SSH_MODE DEVOPS_SSH_LINE
+    collect_github_proxy
+    collect_docker_mirrors
+    collect_php_version
+    collect_extra_php_versions
+    collect_php_extensions
+    collect_alpine_mirror
+    collect_lnmp_stack_images
+    _collect_secret_or_auto "MySQL root 密码" MYSQL_ROOT_PWD
+    _collect_secret_or_auto "Redis 密码" REDIS_PASSWORD
+    _collect_optional_acme_email_express
+  fi
+
+  echo ""
+  hr; info "配置确认"; hr
+  printf "  %-20s %s\n" "Devops 用户" "$DEVOPS_USER"
+  printf "  %-20s %s\n" "LNMP 组件" "$LNMP_SERVICES"
+  printf "  %-20s %s\n" "PHP 默认/额外版本" "${PHP_VERSION} / ${EXTRA_PHP_VERSIONS:-无}"
+  printf "  %-20s %s\n" "MySQL / Redis" "${MYSQL_IMAGE} / ${REDIS_IMAGE}（密钥已就绪）"
+  printf "  %-20s %s\n" "ACME 邮箱" "${ACME_EMAIL:-未设置（Caddy 自动签发无需）}"
+  echo ""
+  confirm "确认执行安装？" "y" || { warn "已取消"; return; }
+
+  install_base_packages
+  ensure_supervisor_service
+  setup_devops_user
+  if ! is_docker_ok; then install_docker; fi
+  install_lnmp
+  conf_save
+  echo ""
+  hr; ok "Laravel 全栈预设安装完成"; hr
+  show_status
+  info "下一步: deploy-site add --domain=app.example.com --git=..."
+}
+
+_interactive_spring_preset_install() {
+  echo ""
+  hr; info "Spring 容器栈预设（Docker + Caddy + Java 容器构建/运行时）"; hr; echo ""
+  _apply_quiet_network_defaults
+  DEVOPS_USER="${DEVOPS_USER:-devops}"
+  LNMP_SERVICES="caddy"
+
+  local mode_idx sel idx
+  menu_select "选择配置模式" \
+    "极速推荐默认（推荐：Caddy + Temurin 21 / Maven / Gradle 容器镜像）" \
+    "自定义高级选项（自选镜像源与账户登录项）"
+  mode_idx=$MENU_SELECT_RESULT
+
+  # shellcheck disable=SC2034
+  MENU_MULTI_DEFAULT=keep
+  menu_multi "本机再装数据库/缓存容器（回车=不装，使用 RDS / 第三方库）" "mysql" "postgresql" "redis"
+  sel=$MENU_MULTI_RESULT
+  for idx in $sel; do
+    case "$idx" in
+      0) _append_service "mysql" ;;
+      1) _append_service "postgres" ;;
+      2) _append_service "redis" ;;
+    esac
+  done
+
+  if [[ "$mode_idx" -eq 0 ]]; then
+    # shellcheck disable=SC2034
+    _DEVOPS_SKIP_PASSWD=1
+    # shellcheck disable=SC2034
+    DEVOPS_SSH_MODE="skip"
+  else
+    prompt "devops 用户名" "${DEVOPS_USER:-devops}"
+    DEVOPS_USER=$PROMPT_RESULT
+    collect_account_password_into "$DEVOPS_USER" DEVOPS_PWD _DEVOPS_SKIP_PASSWD
+    collect_user_ssh_access_into "$DEVOPS_USER" DEVOPS_SSH_MODE DEVOPS_SSH_LINE
+    collect_github_proxy
+    collect_docker_mirrors
+    collect_lnmp_stack_images
+  fi
+  has_service "mysql" && _collect_secret_or_auto "MySQL root 密码" MYSQL_ROOT_PWD
+  has_service "postgres" && _collect_secret_or_auto "PostgreSQL 密码" POSTGRES_PWD
+  has_service "redis" && _collect_secret_or_auto "Redis 密码" REDIS_PASSWORD
+  _collect_optional_acme_email_express
+
+  echo ""
+  hr; info "配置确认"; hr
+  printf "  %-20s %s\n" "Devops 用户" "$DEVOPS_USER"
+  printf "  %-20s %s\n" "LNMP 组件" "$LNMP_SERVICES"
+  printf "  %-20s %s\n" "Java 运行镜像" "$JAVA_IMAGE"
+  printf "  %-20s %s\n" "ACME 邮箱" "${ACME_EMAIL:-未设置}"
+  echo ""
+  confirm "确认执行安装？" "y" || { warn "已取消"; return; }
+
+  install_base_packages
+  ensure_supervisor_service
+  setup_devops_user
+  if ! is_docker_ok; then install_docker; fi
+  install_lnmp
+  install_java
+  conf_save
+  echo ""
+  hr; ok "Spring 容器栈预设安装完成"; hr
+  show_status
+  info "下一步: deploy-site add --type=spring --domain=api.example.com --git=..."
+}
+
 _interactive_pm2_gateway_install() {
   echo ""
   hr; info "PM2 网关栈（最小安装）"; hr; echo ""
@@ -638,8 +802,10 @@ interactive_setup() {
     menu_select "请选择操作" \
       "查看状态" \
       "巡检与自愈 (Doctor)" \
-      "PM2 网关栈（Docker + caddy + PM2；库/缓存可选）" \
-      "全新安装（完整向导）" \
+      "Laravel 全栈预设（Docker + FrankenPHP + MySQL + Redis）" \
+      "PM2 网关栈预设（Docker + Caddy + PM2；库/缓存可选）" \
+      "Spring 容器栈预设（Docker + Caddy + Java 运行时；库/缓存可选）" \
+      "全新安装（完整自定义向导）" \
       "一键重装 LNMP（沿用上次配置，跳过所有问询）" \
       "更新配置（含 PHP 多版本、镜像源、SSH 等）" \
       "安装单个组件" \
@@ -652,15 +818,17 @@ interactive_setup() {
     case "$_i" in
       0) show_status ;;
       1) _interactive_doctor ;;
-      2) _interactive_pm2_gateway_install ;;
-      3) _interactive_full_install ;;
-      4) _interactive_oneclick_reinstall ;;
-      5) _interactive_config ;;
-      6) _interactive_install_one ;;
-      7) _interactive_account_mgmt ;;
-      8) _interactive_cli_links ;;
-      9) _interactive_uninstall_one ;;
-      10) echo ""; ok "退出"; exit 0 ;;
+      2) _interactive_laravel_preset_install ;;
+      3) _interactive_pm2_gateway_install ;;
+      4) _interactive_spring_preset_install ;;
+      5) _interactive_full_install ;;
+      6) _interactive_oneclick_reinstall ;;
+      7) _interactive_config ;;
+      8) _interactive_install_one ;;
+      9) _interactive_account_mgmt ;;
+      10) _interactive_cli_links ;;
+      11) _interactive_uninstall_one ;;
+      12) echo ""; ok "退出"; exit 0 ;;
     esac
     echo ""
     _ui_wait_enter
@@ -752,7 +920,14 @@ _interactive_full_install() {
   PHP_VERSION="${PHP_VERSION:-8.3}"
   NODE_VERSION="${NODE_VERSION:-22}"
 
-  if [[ $sel_cyber -eq 0 ]]; then
+  local _express_mode=0 _mode_i
+  menu_select "参数配置方式" \
+    "极速推荐默认（推荐：采用推荐版本/镜像源，数据库密码支持回车自动生成）" \
+    "自定义高级选项（逐项选择版本、镜像、扩展与网络源）"
+  _mode_i=$MENU_SELECT_RESULT
+  [[ "$_mode_i" -eq 0 ]] && _express_mode=1
+
+  if [[ $sel_cyber -eq 0 && $_express_mode -eq 0 ]]; then
     prompt "devops 用户名" "${DEVOPS_USER:-devops}"
     DEVOPS_USER=$PROMPT_RESULT
   fi
@@ -763,9 +938,16 @@ _interactive_full_install() {
   fi
 
   if [[ $sel_cyber -eq 0 ]]; then
-    collect_account_password_into "$DEVOPS_USER" DEVOPS_PWD _DEVOPS_SKIP_PASSWD
+    if [[ $_express_mode -eq 1 ]]; then
+      # shellcheck disable=SC2034
+      _DEVOPS_SKIP_PASSWD=1
+      # shellcheck disable=SC2034
+      DEVOPS_SSH_MODE="skip"
+    else
+      collect_account_password_into "$DEVOPS_USER" DEVOPS_PWD _DEVOPS_SKIP_PASSWD
+      collect_user_ssh_access_into "$DEVOPS_USER" DEVOPS_SSH_MODE DEVOPS_SSH_LINE
+    fi
   fi
-  collect_user_ssh_access_into "$DEVOPS_USER" DEVOPS_SSH_MODE DEVOPS_SSH_LINE
   if [[ $sel_wheel -eq 1 ]]; then
     collect_account_password_into "$WHEEL_USER" WHEEL_PWD WHEEL_SKIP_PASSWD_PROMPT
     if [[ "$WHEEL_USER" = "$DEVOPS_USER" ]]; then
@@ -781,11 +963,13 @@ _interactive_full_install() {
   fi
 
   local _asked_proxy=0
-  if [[ $sel_docker -eq 1 || $sel_node -eq 1 || $sel_pm2 -eq 1 || $sel_zsh -eq 1 ]]; then
-    collect_github_proxy
-    _asked_proxy=1
+  if [[ $_express_mode -eq 0 ]]; then
+    if [[ $sel_docker -eq 1 || $sel_node -eq 1 || $sel_pm2 -eq 1 || $sel_zsh -eq 1 ]]; then
+      collect_github_proxy
+      _asked_proxy=1
+    fi
+    if [[ $sel_docker -eq 1 ]]; then collect_docker_mirrors; fi
   fi
-  if [[ $sel_docker -eq 1 ]]; then collect_docker_mirrors; fi
 
   if [[ $sel_lnmp -eq 1 ]]; then
     collect_lnmp_services
@@ -796,28 +980,40 @@ _interactive_full_install() {
         sel_node=1
       fi
     fi
-    if [[ $_asked_proxy -eq 0 && ( $sel_node -eq 1 || $sel_pm2 -eq 1 ) ]]; then
-      collect_github_proxy
-    fi
-    if has_service "php"; then
-      collect_php_version
-      collect_extra_php_versions
-      collect_php_extensions
-      collect_alpine_mirror
-    fi
-    collect_lnmp_stack_images
-    if has_service "mysql"; then collect_mysql_password; fi
-    if has_service "postgres"; then collect_postgres_password; fi
-    if has_service "redis"; then collect_redis_password; fi
-    if has_service "php" || has_service "caddy" || has_service "acme"; then
-      collect_acme_email
-    fi
-    if has_service "acme"; then
-      collect_acme_ssl_dns_default
+    if [[ $_express_mode -eq 0 ]]; then
+      if [[ $_asked_proxy -eq 0 && ( $sel_node -eq 1 || $sel_pm2 -eq 1 ) ]]; then
+        collect_github_proxy
+      fi
+      if has_service "php"; then
+        collect_php_version
+        collect_extra_php_versions
+        collect_php_extensions
+        collect_alpine_mirror
+      fi
+      collect_lnmp_stack_images
+      if has_service "mysql"; then collect_mysql_password; fi
+      if has_service "postgres"; then collect_postgres_password; fi
+      if has_service "redis"; then collect_redis_password; fi
+      if has_service "php" || has_service "caddy" || has_service "acme"; then
+        collect_acme_email
+      fi
+      if has_service "acme"; then
+        collect_acme_ssl_dns_default
+      fi
+    else
+      has_service "mysql" && _collect_secret_or_auto "MySQL root 密码" MYSQL_ROOT_PWD
+      has_service "postgres" && _collect_secret_or_auto "PostgreSQL 密码" POSTGRES_PWD
+      has_service "redis" && _collect_secret_or_auto "Redis 密码" REDIS_PASSWORD
+      if has_service "acme"; then
+        collect_acme_email
+        collect_acme_ssl_dns_default
+      else
+        _collect_optional_acme_email_express
+      fi
     fi
   fi
 
-  if [[ $sel_node -eq 1 ]]; then collect_node_version; collect_npm_registry; fi
+  if [[ $sel_node -eq 1 && $_express_mode -eq 0 ]]; then collect_node_version; collect_npm_registry; fi
 
   if [[ $sel_ssh -eq 1 ]]; then
     collect_ssh_config

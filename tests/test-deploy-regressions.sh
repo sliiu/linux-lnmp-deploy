@@ -1615,8 +1615,8 @@ grep -Fq "# deploy-site maintenance BEGIN" "$migrated_oldfe_cf" \
   || fail_msg "migrated oldfe.example.com.caddy lost maintenance block"
 
 migrated_cron="$(cat "$mock_cron_file")"
-[[ "$migrated_cron" == *"sudo -n /usr/local/libexec/lnmp-docker exec"* ]] \
-  || fail_msg "migrated Laravel crontab missing sudo -n /usr/local/libexec/lnmp-docker exec"
+[[ "$migrated_cron" == *"sudo -n /usr/local/libexec/lnmp-docker exec -u 33:33 "* ]] \
+  || fail_msg "migrated Laravel crontab must use runtime -u 33:33 via lnmp-docker exec: ${migrated_cron}"
 [[ "$migrated_cron" == *"umask 0002; php artisan schedule:run"* ]] \
   || fail_msg "migrated Laravel crontab missing umask 0002"
 [[ "$migrated_cron" == *">> \"${mig_dir}/www/lvold.example.com/storage/logs/cron.log\" 2>&1 # lnmp-site:lvold.example.com"* ]] \
@@ -1692,6 +1692,8 @@ hz_written="${TEST_BASE}/lv.example.com-horizon.conf"
   setup_horizon "lv.example.com" >/dev/null 2>&1
 ) || fail_msg "setup_horizon test invocation failed"
 
+grep -Fq "command=docker exec -u 33:33 -w " "$hz_written" \
+  || fail_msg "setup_horizon body must run Horizon worker as -u 33:33"
 grep -Fq "stopasgroup=true" "$hz_written" || fail_msg "setup_horizon body missing stopasgroup=true"
 grep -Fq "killasgroup=true" "$hz_written" || fail_msg "setup_horizon body missing killasgroup=true"
 LNMP_CONF_FILE="$hz_check_conf" LNMP_HORIZON_TEST_UID="$(id -u "$DEVOPS_USER")" LNMP_HORIZON_TEST_GID="$(id -g "$DEVOPS_USER")" \
@@ -1786,6 +1788,260 @@ comp_reg_log="${TEST_BASE}/ensure-composer.log"
   ensure_composer_in_lnmp_php "lnmp-php" >/dev/null
   grep -qxF "install:lnmp-php:1:https://ghfast.top" "$comp_reg_log" || exit 14
 ) || fail_msg "ensure_composer_in_lnmp_php regression check failed (rc=$?)"
+
+# ─── 20. Permission audit regressions (P0-1, P1-2/3/4/5, P2-1/3/6/7/8/10/11/13/14/15) ───
+
+# 20a. P1-2 + P2-3: runtime artisan/crontab use -u 33:33; key:generate/storage:link/composer use devops + COMPOSER_HOME
+p20_exec_log="${TEST_BASE}/p20-docker-exec.log"
+: > "$p20_exec_log"
+(
+  docker() {
+    printf '%s\n' "$*" >> "$p20_exec_log"
+    return 0
+  }
+  _install_lnmp_docker_helper() { return 0; }
+  ensure_crontab() { return 0; }
+  docker_php_artisan "lv.example.com" migrate --force
+  docker_php_artisan_devops "lv.example.com" key:generate --force
+  docker_composer_install_devops "lv.example.com" "lnmp-php"
+  setup_crontab "lv.example.com" >/dev/null
+) || fail_msg "P1-2/P2-3 helper invocation failed"
+
+du_pair="$(id -u "$DEVOPS_USER"):$(id -g "$DEVOPS_USER")"
+grep -Fq "exec -u 33:33 -w ${CONTAINER_WWW}/lv.example.com lnmp-php /bin/sh -c umask 0002; exec php artisan \"\$@\" artisan migrate --force" "$p20_exec_log" \
+  || fail_msg "docker_php_artisan must execute runtime commands as -u 33:33"
+grep -Fq "exec -u ${du_pair} -w ${CONTAINER_WWW}/lv.example.com lnmp-php /bin/sh -c umask 0002; exec php artisan \"\$@\" artisan key:generate --force" "$p20_exec_log" \
+  || fail_msg "docker_php_artisan_devops must execute code-tree commands as devops UID:GID"
+grep -Fq "exec -u ${du_pair} -e COMPOSER_HOME=/tmp/composer-cache -e COMPOSER_CACHE_DIR=/tmp/composer-cache lnmp-php" "$p20_exec_log" \
+  || fail_msg "docker_composer_install_devops must run as devops with COMPOSER_HOME=/tmp/composer-cache"
+grep -Fq "lnmp-docker exec -u 33:33 -w \"${CONTAINER_WWW}/lv.example.com\"" "$ISOLATED_CRONTAB_FILE" \
+  || fail_msg "setup_crontab must emit -u 33:33 for schedule:run"
+
+# Also verify doctor migrates an already-wrapped crontab that still uses -u <devops_uid> to -u 33:33
+cat > "$ISOLATED_CRONTAB_FILE" <<EOF
+* * * * * sudo -n /usr/local/libexec/lnmp-docker exec -u 1000:1000 -w "${CONTAINER_WWW}/lv.example.com" lnmp-php /bin/sh -c 'umask 0002; php artisan schedule:run' >> "${WWW_ROOT}/lv.example.com/storage/logs/cron.log" 2>&1 # lnmp-site:lv.example.com
+EOF
+(
+  reset_menu_deploy_state
+  _install_lnmp_docker_helper() { return 0; }
+  DOCTOR_FIX=1
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_legacy_laravel_crontab "lv.example.com"
+) || fail_msg "doctor legacy crontab 1000:1000 -> 33:33 migration failed"
+grep -Fq "exec -u 33:33 -w \"${CONTAINER_WWW}/lv.example.com\"" "$ISOLATED_CRONTAB_FILE" \
+  || fail_msg "doctor --fix must upgrade -u 1000:1000 wrapped crontab to -u 33:33"
+
+# 20b. P1-4 + P2-7: PM2 & Frontend .env* never widened to 0644; frontend Caddy blocks /.git & /.env* while allowing /.well-known/*
+mkdir -p "${WWW_ROOT}/pm2sec.example.com" "${WWW_ROOT}/fesec.example.com/.git" "${WWW_ROOT}/fesec.example.com/.well-known/acme-challenge"
+write_site_type_file "pm2sec.example.com" "pm2"
+write_site_type_file "fesec.example.com" "frontend"
+printf 'JWT_SECRET=topsecret\n' > "${WWW_ROOT}/pm2sec.example.com/.env"
+printf 'NODE_SECRET=prodsecret\n' > "${WWW_ROOT}/pm2sec.example.com/.env.production"
+chmod 640 "${WWW_ROOT}/pm2sec.example.com/.env" "${WWW_ROOT}/pm2sec.example.com/.env.production"
+
+printf '<h1>fe</h1>\n' > "${WWW_ROOT}/fesec.example.com/index.html"
+printf 'VITE_PRIV=secret\n' > "${WWW_ROOT}/fesec.example.com/.env"
+printf 'VITE_LOCAL=secret\n' > "${WWW_ROOT}/fesec.example.com/.env.local"
+printf '[remote "origin"]\nurl = https://tok@github.com/org/repo.git\n' > "${WWW_ROOT}/fesec.example.com/.git/config"
+printf 'acme-token\n' > "${WWW_ROOT}/fesec.example.com/.well-known/acme-challenge/tok1"
+chmod 640 "${WWW_ROOT}/fesec.example.com/.env" "${WWW_ROOT}/fesec.example.com/.env.local"
+chmod 600 "${WWW_ROOT}/fesec.example.com/.git/config" "${WWW_ROOT}/fesec.example.com/index.html" "${WWW_ROOT}/fesec.example.com/.well-known/acme-challenge/tok1"
+
+fix_site_readable_for_nginx "pm2sec.example.com" "pm2" "" >/dev/null
+fix_site_readable_for_nginx "fesec.example.com" "frontend" "" >/dev/null
+
+assert_eq "640" "$(_doctor_mode_octal "${WWW_ROOT}/pm2sec.example.com/.env")" "PM2 .env must remain 0640 after fix_site_readable_for_nginx"
+assert_eq "640" "$(_doctor_mode_octal "${WWW_ROOT}/pm2sec.example.com/.env.production")" "PM2 .env.production must remain 0640 after fix_site_readable_for_nginx"
+assert_eq "640" "$(_doctor_mode_octal "${WWW_ROOT}/fesec.example.com/.env")" "Frontend .env must remain 0640 after fix_site_readable_for_nginx"
+assert_eq "640" "$(_doctor_mode_octal "${WWW_ROOT}/fesec.example.com/.env.local")" "Frontend .env.local must remain 0640 after fix_site_readable_for_nginx"
+assert_eq "600" "$(_doctor_mode_octal "${WWW_ROOT}/fesec.example.com/.git/config")" "Frontend .git/config must remain 0600"
+assert_eq "644" "$(_doctor_mode_octal "${WWW_ROOT}/fesec.example.com/index.html")" "Frontend index.html made world-readable (0644)"
+assert_eq "644" "$(_doctor_mode_octal "${WWW_ROOT}/fesec.example.com/.well-known/acme-challenge/tok1")" "Frontend .well-known challenge file made readable"
+
+gen_caddy_frontend "fesec.example.com" ""
+_caddy_backup_commit
+fesec_cf="$(site_caddy_file "fesec.example.com")"
+grep -Fq "@lnmp_hidden" "$fesec_cf" || fail_msg "gen_caddy_frontend missing @lnmp_hidden matcher"
+grep -Fq "path /.git /.git/* /.env /.env.* */.*" "$fesec_cf" || fail_msg "gen_caddy_frontend missing hidden path patterns"
+grep -Fq "not path /.well-known/*" "$fesec_cf" || fail_msg "gen_caddy_frontend must exempt /.well-known/* for ACME HTTP-01"
+grep -Fq "respond @lnmp_hidden 404" "$fesec_cf" || fail_msg "gen_caddy_frontend missing respond @lnmp_hidden 404"
+hid_line="$(grep -n "respond @lnmp_hidden 404" "$fesec_cf" | head -n1 | cut -d: -f1)"
+try_line="$(grep -n "try_files " "$fesec_cf" | head -n1 | cut -d: -f1)"
+[[ -n "$hid_line" && -n "$try_line" && "$hid_line" -lt "$try_line" ]] \
+  || fail_msg "respond @lnmp_hidden 404 must appear before try_files so SPA fallback never serves index.html or raw .env"
+
+# Doctor detects widened 0644 PM2 .env and tightens it back to 0640 on --fix (while ignoring .env.example)
+printf 'EXAMPLE=1\n' > "${WWW_ROOT}/pm2sec.example.com/.env.example"
+chmod 644 "${WWW_ROOT}/pm2sec.example.com/.env" "${WWW_ROOT}/pm2sec.example.com/.env.example"
+pm2_env_doc="$(
+  reset_menu_deploy_state
+  _pm2_devops_bash_c() { return 0; }
+  _pm2_get_app_status() { printf 'online'; }
+  parse_args --domain=pm2sec.example.com --json
+  cmd_doctor 2>/dev/null || true
+)"
+python3 - "$pm2_env_doc" <<'PY' || fail_msg "doctor must fail when PM2 .env is 0644"
+import json, sys
+by_id = {c["id"]: c["status"] for c in json.loads(sys.argv[1])["checks"]}
+assert by_id.get("site_env_perms:pm2sec.example.com") == "fail", by_id
+PY
+(
+  reset_menu_deploy_state
+  _pm2_devops_bash_c() { return 0; }
+  _pm2_get_app_status() { printf 'online'; }
+  parse_args --domain=pm2sec.example.com --fix --json
+  cmd_doctor >/dev/null
+) || fail_msg "doctor --fix on PM2 .env drift failed"
+assert_eq "640" "$(_doctor_mode_octal "${WWW_ROOT}/pm2sec.example.com/.env")" "doctor --fix tightened PM2 .env to 0640"
+assert_eq "644" "$(_doctor_mode_octal "${WWW_ROOT}/pm2sec.example.com/.env.example")" "doctor --fix left .env.example at 0644"
+
+# 20c. P1-5: setfacl binary present but failing with EOPNOTSUPP automatically falls back to _laravel_storage_group_write
+acl_box="${TEST_BASE}/noacl-fs"
+mkdir -p "${acl_box}/bin" "${acl_box}/site/storage/logs" "${acl_box}/site/bootstrap/cache" "${acl_box}/site/public"
+printf 'APP_KEY=base64:dGVzdA==\n' > "${acl_box}/site/.env"
+printf '<?php echo 1;\n' > "${acl_box}/site/public/index.php"
+chmod 700 "${acl_box}/site/storage" "${acl_box}/site/bootstrap/cache"
+cat > "${acl_box}/bin/setfacl" <<'EOF'
+#!/usr/bin/env bash
+echo "setfacl: Operation not supported" >&2
+exit 1
+EOF
+chmod +x "${acl_box}/bin/setfacl"
+fallback_called="${TEST_BASE}/noacl-fallback.called"
+(
+  PATH="${acl_box}/bin:${PATH}"
+  _laravel_storage_group_write() {
+    printf 'FALLBACK:%s\n' "$1" > "$fallback_called"
+    chmod 2770 "${1}/storage" "${1}/bootstrap/cache" 2>/dev/null || chmod 770 "${1}/storage" "${1}/bootstrap/cache"
+  }
+  fix_laravel_readable_for_web "${acl_box}/site" >/dev/null
+) || fail_msg "fix_laravel_readable_for_web failed under EOPNOTSUPP setfacl"
+[[ -f "$fallback_called" ]] || fail_msg "EOPNOTSUPP setfacl must trigger _laravel_storage_group_write fallback instead of being swallowed by || true"
+assert_eq "640" "$(_doctor_mode_octal "${acl_box}/site/.env")" "fallback branch keeps .env at 0640"
+assert_eq "644" "$(_doctor_mode_octal "${acl_box}/site/public/index.php")" "fallback branch makes public/index.php readable (0644)"
+
+# 20d. P0-1: caddy_data_traverse detects 0700 on caddy/data & nested mount-stub ancestor (docker-lnmp), heals to 0711 while keeping caddy/ 0700
+trav_dir="${TEST_BASE}/trav-data"
+mkdir -p "${trav_dir}/caddy/data/docker-lnmp" "${trav_dir}/caddy/data/caddy/certificates" \
+         "${trav_dir}/php-82/caddy-data/docker-lnmp" "${trav_dir}/php-82/caddy-data/caddy"
+chmod 700 "${trav_dir}/caddy/data" "${trav_dir}/caddy/data/docker-lnmp" "${trav_dir}/caddy/data/caddy" \
+          "${trav_dir}/php-82/caddy-data" "${trav_dir}/php-82/caddy-data/docker-lnmp" "${trav_dir}/php-82/caddy-data/caddy"
+
+trav_fail_st="$(
+  DATA_DIR="$trav_dir"
+  CONTAINER_WWW="/data/docker-lnmp/www"
+  DOCTOR_FIX=0
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_caddy_data_traverse
+  printf '%s' "${DOCTOR_FAIL_COUNT}"
+)"
+assert_eq "1" "$trav_fail_st" "caddy_data_traverse must record fail when caddy/data or nested docker-lnmp stub is 0700"
+
+trav_fix_st="$(
+  DATA_DIR="$trav_dir"
+  CONTAINER_WWW="/data/docker-lnmp/www"
+  DOCTOR_FIX=1
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_caddy_data_traverse
+  printf '%s:%s' "${DOCTOR_FAIL_COUNT}" "${DOCTOR_FIXED_COUNT}"
+)"
+assert_eq "0:1" "$trav_fix_st" "caddy_data_traverse --fix must record fixed with 0 failures"
+assert_eq "711" "$(_doctor_mode_octal "${trav_dir}/caddy/data")" "caddy/data healed to 0711"
+assert_eq "711" "$(_doctor_mode_octal "${trav_dir}/caddy/data/docker-lnmp")" "nested caddy/data/docker-lnmp stub healed to 0711"
+assert_eq "700" "$(_doctor_mode_octal "${trav_dir}/caddy/data/caddy")" "internal caddy/ ACME state kept at 0700"
+assert_eq "711" "$(_doctor_mode_octal "${trav_dir}/php-82/caddy-data")" "php-82/caddy-data healed to 0711"
+assert_eq "711" "$(_doctor_mode_octal "${trav_dir}/php-82/caddy-data/docker-lnmp")" "php-82/caddy-data/docker-lnmp healed to 0711"
+assert_eq "700" "$(_doctor_mode_octal "${trav_dir}/php-82/caddy-data/caddy")" "php-82 internal caddy/ kept at 0700"
+
+# 20e. P1-3 + P2-6: normalize_nginx_ssl_trees skips *_ecc & ca internal dirs and locks ssl/account.conf to 0600; doctor --fix heals 0644 account.conf
+mkdir -p "${SSL_DIR}/fe.example.com_ecc" "${SSL_DIR}/ca/acme-v02"
+printf 'SAVED_CF_Token=secret_dns_token\n' > "${SSL_DIR}/account.conf"
+printf 'INTERNAL_ECC_KEY\n' > "${SSL_DIR}/fe.example.com_ecc/fe.example.com.cer"
+printf 'CA_ACCOUNT_KEY\n' > "${SSL_DIR}/ca/acme-v02/account.key"
+chmod 644 "${SSL_DIR}/account.conf"
+chmod 600 "${SSL_DIR}/fe.example.com_ecc/fe.example.com.cer" "${SSL_DIR}/ca/acme-v02/account.key"
+
+acc_fail="$(
+  DOCTOR_FIX=0
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_caddy_and_ssl ""
+  printf '%s' "${DOCTOR_FAIL_COUNT}"
+)"
+[[ "$acc_fail" -ge 1 ]] || fail_msg "doctor must fail when ssl/account.conf is 0644"
+
+normalize_nginx_ssl_trees
+assert_eq "600" "$(_doctor_mode_octal "${SSL_DIR}/account.conf")" "normalize_nginx_ssl_trees locks ssl/account.conf to 0600"
+assert_eq "600" "$(_doctor_mode_octal "${SSL_DIR}/fe.example.com_ecc/fe.example.com.cer")" "normalize_nginx_ssl_trees must skip *_ecc internal directory"
+assert_eq "600" "$(_doctor_mode_octal "${SSL_DIR}/ca/acme-v02/account.key")" "normalize_nginx_ssl_trees must skip ca internal directory"
+
+chmod 644 "${SSL_DIR}/account.conf"
+(
+  DOCTOR_FIX=1
+  DOCTOR_JSON=1
+  doctor_reset
+  _doctor_check_caddy_and_ssl ""
+) || fail_msg "doctor --fix ssl_account_conf failed"
+assert_eq "600" "$(_doctor_mode_octal "${SSL_DIR}/account.conf")" "doctor --fix tightened ssl/account.conf to 0600"
+
+# 20f. P2-1 + P2-10 + P2-11 + P2-14 + P2-15:
+# - _cmd_update_restore_backup invokes fix_site_readable_for_nginx
+# - _doctor_laravel_dir_web_writable rejects 2770 non-33 owner/group in real server mode (CONF_FILE=/etc/lnmp-env.conf)
+# - _doctor_shared_owner_ok accepts both 0:dg and du:dg
+# - _spring_prepare_data_dirs pre-creates logs/storage/uploads under site_dir and _spring_start_container passes -e HOME=/data
+rst_bak="${TEST_BASE}/upd-bak"
+mkdir -p "${rst_bak}/site/public" "${WWW_ROOT}/rstfe.example.com"
+write_site_type_file "rstfe.example.com" "frontend"
+printf '<h1>restored</h1>\n' > "${rst_bak}/site/index.html"
+printf 'SECRET=keep640\n' > "${rst_bak}/site/.env"
+chmod 600 "${rst_bak}/site/index.html"
+chmod 640 "${rst_bak}/site/.env"
+(
+  _CMD_UPDATE_BAK="$rst_bak"
+  _CMD_UPDATE_SITE="${WWW_ROOT}/rstfe.example.com"
+  _cmd_update_restore_backup >/dev/null
+) || fail_msg "_cmd_update_restore_backup failed"
+assert_eq "644" "$(_doctor_mode_octal "${WWW_ROOT}/rstfe.example.com/index.html")" "restore backup re-ran fix_site_readable_for_nginx on index.html"
+assert_eq "640" "$(_doctor_mode_octal "${WWW_ROOT}/rstfe.example.com/.env")" "restore backup preserved .env 0640"
+
+p210_dir="${TEST_BASE}/p210-storage"
+mkdir -p "$p210_dir"
+chmod 2770 "$p210_dir" 2>/dev/null || chmod 770 "$p210_dir"
+if (
+  CONF_FILE="/etc/lnmp-env.conf"
+  getfacl() { return 1; }
+  _doctor_uid() { printf '1000'; }
+  _doctor_gid() { printf '1000'; }
+  _doctor_laravel_dir_web_writable "$p210_dir"
+); then
+  fail_msg "_doctor_laravel_dir_web_writable must reject 2770 1000:1000 when no ACL gives uid 33 write access (P2-10)"
+fi
+(
+  CONF_FILE="/etc/lnmp-env.conf"
+  getfacl() { return 1; }
+  _doctor_uid() { printf '33'; }
+  _doctor_gid() { printf '1000'; }
+  _doctor_laravel_dir_web_writable "$p210_dir"
+) || fail_msg "_doctor_laravel_dir_web_writable must accept 2770 33:devops_gid"
+
+_doctor_shared_owner_ok "0:1001" "1001" "1001" || fail_msg "_doctor_shared_owner_ok must accept root:devops_gid"
+_doctor_shared_owner_ok "1001:1001" "1001" "1001" || fail_msg "_doctor_shared_owner_ok must accept devops_uid:devops_gid (P2-11)"
+if _doctor_shared_owner_ok "999:1001" "1001" "1001"; then
+  fail_msg "_doctor_shared_owner_ok must reject unrelated uid"
+fi
+
+mkdir -p "${WWW_ROOT}/spmount.example.com"
+sp_data_ret="$(_spring_prepare_data_dirs "spmount.example.com")"
+assert_eq "${WWW_ROOT}/spmount.example.com/.lnmp-spring-data" "$sp_data_ret" "_spring_prepare_data_dirs stdout clean"
+for sp_sub in logs storage uploads; do
+  [[ -d "${WWW_ROOT}/spmount.example.com/${sp_sub}" ]] \
+    || fail_msg "_spring_prepare_data_dirs must pre-create ${sp_sub} mount point in site_dir (P2-14)"
+done
+grep -Fq -- "-e HOME=/data" "${ROOT}/lib/deploy/spring.sh" \
+  || fail_msg "_spring_start_container must inject -e HOME=/data (P2-15)"
 
 if [[ "$fail" -ne 0 ]]; then
   exit 1
