@@ -890,7 +890,7 @@ _webhook_verify_gitee_token() {
 
 _webhook_json_field() {
   local file="$1" pattern="$2"
-  { grep -oE "$pattern" "$file" 2>/dev/null | head -n1 | sed 's/^[^:]*://; s/^"//; s/"$//; s/\\"/"/g'; } || true
+  { grep -oE "$pattern" "$file" 2>/dev/null | head -n1 | sed 's/^[^:]*:[[:space:]]*//; s/^"//; s/"$//; s/\\"/"/g'; } || true
 }
 
 _webhook_sites_for_repo() {
@@ -975,6 +975,7 @@ if assets:
     asset_url = a0.get("url") or a0.get("browser_download_url") or ""
 out = {
     "action": d.get("action") or "",
+    "ref": d.get("ref") or "",
     "rel_tag": rel.get("tag_name") or "",
     "rel_name": rel.get("name") or "",
     "repo_full": repo.get("full_name") or d.get("path_with_namespace") or "",
@@ -2282,6 +2283,7 @@ _webhook_process_payload() {
       k="${line%%=*}"; v="${line#*=}"
       case "$k" in
         action)    [[ -n "$v" ]] && action="$v" ;;
+        ref)       [[ -n "$v" ]] && ref="$v" ;;
         repo_full) [[ -n "$v" ]] && repo_full="$v" ;;
         clone_url) [[ -n "$v" ]] && clone_url="$v" ;;
         html_url)  [[ -n "$v" ]] && html_url="$v" ;;

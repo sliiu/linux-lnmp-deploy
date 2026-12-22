@@ -387,6 +387,41 @@ else
   }
 fi
 
+# Pretty-printed JSON (e.g. `jq -n` in GitHub Actions release.yml) with space after colon must parse ref cleanly
+pretty_body="${DATA_DIR}/pretty-tag-push.json"
+cat > "$pretty_body" <<'EOF'
+{
+  "ref": "refs/tags/v0.1.2",
+  "repository": {
+    "full_name": "sliiu/sliiupay-backend",
+    "clone_url": "https://github.com/sliiu/sliiupay-backend.git",
+    "html_url": "https://github.com/sliiu/sliiupay-backend"
+  }
+}
+EOF
+parsed_ref="$(_webhook_json_field "$pretty_body" '"ref"[[:space:]]*:[[:space:]]*"[^"]+"')"
+[[ "$parsed_ref" = "refs/tags/v0.1.2" ]] \
+  || { echo "FAIL: _webhook_json_field must trim space after colon (got '${parsed_ref}')" >&2; fail=1; }
+
+mkdir -p "${NGINX_CONF}"
+cat > "${NGINX_CONF}/tagtest.example.com.webhook" <<'EOF'
+enabled=1
+mode=tag
+git_repo=https://github.com/sliiu/sliiupay-backend.git
+secret=test-tag-secret
+EOF
+printf 'tagtest.example.com\n' > "${NGINX_CONF}/tagtest.example.com.site-type"
+pretty_sig="sha256=$(python3 -c 'import hmac,hashlib,sys; print(hmac.new(b"test-tag-secret", open(sys.argv[1],"rb").read(), hashlib.sha256).hexdigest())' "$pretty_body")"
+deployed_tag=""
+_webhook_deploy_tag() {
+  deployed_tag="${1}:${2}"
+  return 0
+}
+_webhook_process_payload "$pretty_body" "push" "$pretty_sig" "" "" >/dev/null
+[[ "$deployed_tag" = "tagtest.example.com:v0.1.2" ]] \
+  || { echo "FAIL: pretty-printed jq tag push payload must trigger tag deploy (got '${deployed_tag}')" >&2; fail=1; }
+rm -f "${NGINX_CONF}/tagtest.example.com.webhook" "${NGINX_CONF}/tagtest.example.com.site-type"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
