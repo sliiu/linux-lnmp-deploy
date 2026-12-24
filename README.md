@@ -466,7 +466,7 @@ sudo ln -sfn /opt/alibaba-cloud-ecs-deployment/deploy-site.sh /usr/local/bin/dep
 - `**update**`：要求 `**www/<域名>/` 目录已存在**（`proxy` 除外）。支持 `**--config-only**`（仅刷新配置元数据并重生成/重载 Caddy）与 `**--all**`（批量更新全部已部署站点，如 `deploy-site update --all --config-only --yes`）。常规模式下若存在 `**.git`**：`git pull`（可选
 `**--git-branch**` / `**--git-ref**`）；若无 `.git`：跳过 Git 并提示。Laravel：**composer install**、可选 **migrate**、
 **optimize**、动态启停或重载 crontab/Horizon；前端：可选服务端构建、检查静态目录、**Caddy reload**；**pm2**：依赖安装、build、**pm2 reload** 并刷新 Caddy 反代；**spring**：按构建标记在容器里重新打包、重建应用容器并刷新 Caddy。自动化可加 `**--run-migrate=y|n`**（及同类 y/n）避免交互。`**--webhook`** / `**--webhook-only**` 可写/只写 webhook 配置（交互 **update 不再追问**是否启用 webhook）。
-- `**webhook**`：`enable` / `disable` / `setup` / `list` 等。`setup` 已有 `listener.env` 时第一项为 **保持当前**（仍可改异常通知 URL）；首次默认 **Caddy 反代**，路径 `/hooks`，bind 时默认 **127.0.0.1:9080**，需要外网直连时再显式设为 `0.0.0.0`。Release 未指定附件名则取第一个 asset。
+- `**webhook**`：`enable` / `disable` / `setup` / `list` 等。`setup` 已有 `listener.env` 时第一项为 **保持当前**（仍可改通知 URL）；首次默认 **Caddy 反代**，路径 `/hooks`，bind 时默认 **127.0.0.1:9080**，需要外网直连时再显式设为 `0.0.0.0`。配置 `--webhook-notify-url` 后，站点 webhook 更新成功与处理失败都会推送到企业微信/钉钉机器人，通知包含站点、仓库、分支与 Tag。Release 未指定附件名则取第一个 asset。
 - `**backup**`：`**--domain=<域名>**`（可选 `**--note=<备注>**`）加站点部署锁，手动创建完整代码 + 数据库快照并写入 `deploy-history/<域名>/history.tsv`（自动按保留份数裁剪），可直接通过 `**rollback**` 一键恢复。
 - `**rollback**`：回退到 `**backup**` 手动快照或 webhook 部署前快照；确认默认 **N**。
 - `**logs**`：`**[--domain=<域名>] [--source=all|deploy|caddy|app|webhook] [--lines=<N>] [-f|--follow]**` 一站式聚合查看站点部署日志、Caddy 访问/错误日志、应用日志（Laravel `storage/logs` 与 Horizon / PM2 进程日志 / Spring 容器日志）及 Webhook 历史与服务日志；默认 `--lines=100`，支持 `-f` / `--follow` 实时追踪（交互终端下省略 `--domain` 可菜单选站）。

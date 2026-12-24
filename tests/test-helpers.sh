@@ -1402,6 +1402,86 @@ _test_perm_audit_common_and_bootstrap() {
 assert_ok "P2-13/16/18/22 common.sh & bootstrap.sh permission hardening regressions" \
   _test_perm_audit_common_and_bootstrap
 
+# ─── ops_notify_success ──────────────────────────────────────────────────────
+_test_ops_notify_success() {
+  local tmpd fake_bin capture payload
+  tmpd="$(mktemp -d)"
+  fake_bin="${tmpd}/bin"
+  capture="${tmpd}/payload.json"
+  mkdir -p "$fake_bin"
+  cat > "${fake_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+payload=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" = "-d" ]]; then
+    payload="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '%s' "$payload" > "${NOTIFY_CAPTURE}"
+EOF
+  chmod +x "${fake_bin}/curl"
+
+  (
+    export PATH="${fake_bin}:${PATH}"
+    export DATA_DIR="$tmpd"
+    export CONF_FILE="${tmpd}/no-such.conf"
+    export WWW_ROOT="${tmpd}/www"
+    export NGINX_CONF="${tmpd}/nginx/conf.d"
+    export NOTIFY_CAPTURE="$capture"
+    export DOMAIN="notify.example.com"
+    mkdir -p "$WWW_ROOT" "$NGINX_CONF"
+    unset WEBHOOK_NOTIFY_URL || true
+    rm -f "$capture"
+    ops_notify_bind site="notify.example.com" repo="github:acme/notify-app" branch="main" tag="v1.2.3"
+    ops_notify_success "webhook 更新成功" "站点 notify.example.com 已更新到 tag v1.2.3" "v1.2.3"
+    [[ ! -f "$capture" ]] || exit 21
+
+    export WEBHOOK_NOTIFY_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
+    ops_notify_success "webhook 更新成功" "站点 notify.example.com 已更新到 tag v1.2.3" "v1.2.3"
+    [[ -f "$capture" ]] || exit 22
+    payload="$(cat "$capture")"
+    [[ "$payload" == *'"msgtype": "markdown"'* ]] || exit 23
+    [[ "$payload" == *'webhook 更新成功'* ]] || exit 24
+    [[ "$payload" == *'notify.example.com'* ]] || exit 25
+    [[ "$payload" == *'github:acme/notify-app'* ]] || exit 26
+    [[ "$payload" == *'分支'* ]] || exit 27
+    [[ "$payload" == *'main'* ]] || exit 28
+    [[ "$payload" == *'v1.2.3'* ]] || exit 29
+    [[ "$payload" == *'color=\"info\"'* ]] || exit 30
+
+    rm -f "$capture"
+    export WEBHOOK_NOTIFY_URL="https://oapi.dingtalk.com/robot/send?access_token=test"
+    ops_notify_success "webhook 更新成功" "站点 notify.example.com 已更新到 release v9" "v9"
+    [[ -f "$capture" ]] || exit 31
+    payload="$(cat "$capture")"
+    [[ "$payload" == *'"title": "webhook 更新成功 · notify.example.com"'* ]] || exit 32
+    [[ "$payload" == *'已更新到 release v9'* ]] || exit 33
+    [[ "$payload" == *'github:acme/notify-app'* ]] || exit 34
+    [[ "$payload" != *'<font'* ]] || exit 35
+
+    rm -f "$capture"
+    export WEBHOOK_NOTIFY_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
+    ops_notify_exception "webhook 处理失败" "payload 处理失败"
+    [[ -f "$capture" ]] || exit 36
+    payload="$(cat "$capture")"
+    [[ "$payload" == *'webhook 处理失败'* ]] || exit 37
+    [[ "$payload" == *'notify.example.com'* ]] || exit 38
+    [[ "$payload" == *'github:acme/notify-app'* ]] || exit 39
+    [[ "$payload" == *'main'* ]] || exit 40
+    [[ "$payload" == *'v9'* ]] || exit 41
+    [[ "$payload" == *'color=\"warning\"'* ]] || exit 42
+    rm -f "$(_ops_notify_ctx_path)"
+  )
+  local rc=$?
+  rm -rf "$tmpd"
+  return "$rc"
+}
+assert_ok "ops_notify_success posts markdown only when notify URL is set" \
+  _test_ops_notify_success
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

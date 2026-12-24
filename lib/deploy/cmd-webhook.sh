@@ -216,7 +216,7 @@ _webhook_configure_site() {
 _webhook_prompt_notify_url() {
   [[ "${YES:-0}" -eq 1 ]] && return 0
   while true; do
-    prompt "异常通知 URL（企业微信/钉钉机器人 webhook，留空保留，- 清除）" "${WEBHOOK_NOTIFY_URL:-}"
+    prompt "通知 URL（企业微信/钉钉机器人 webhook，成功与失败均推送，留空保留，- 清除）" "${WEBHOOK_NOTIFY_URL:-}"
     case "$PROMPT_RESULT" in
       -)
         WEBHOOK_NOTIFY_URL=""
@@ -246,7 +246,7 @@ _collect_webhook_setup_interactive() {
   if [[ -f "$WEBHOOK_LISTENER_ENV" ]]; then
     info "已有 listener.env：mode=${WEBHOOK_PUBLIC_MODE:-local} ${WEBHOOK_BIND:-127.0.0.1}:${WEBHOOK_PORT:-9080}${WEBHOOK_PATH:-/hooks}"
     [[ -n "${WEBHOOK_PROXY_DOMAIN:-}" ]] && info "  反代域名: ${WEBHOOK_PROXY_DOMAIN}"
-    [[ -n "${WEBHOOK_NOTIFY_URL:-}" ]] && info "  异常通知: 已配置"
+    [[ -n "${WEBHOOK_NOTIFY_URL:-}" ]] && info "  通知: 已配置"
     info "可重新选择以下选项更新配置"
   fi
 
@@ -418,7 +418,7 @@ cmd_webhook_list() {
   echo ""
   info "监听: ${WEBHOOK_BIND}:${WEBHOOK_PORT}${WEBHOOK_PATH}（mode=${WEBHOOK_PUBLIC_MODE:-local}）"
   info "回调 URL: $(_webhook_public_callback_url)"
-  [[ -n "${WEBHOOK_NOTIFY_URL:-}" ]] && info "异常通知: 已配置" || info "异常通知: 未配置"
+  [[ -n "${WEBHOOK_NOTIFY_URL:-}" ]] && info "通知: 已配置" || info "通知: 未配置"
   systemctl is-active lnmp-deploy-webhook &>/dev/null && ok "systemd: lnmp-deploy-webhook 运行中" \
     || warn "systemd: lnmp-deploy-webhook 未运行（执行 webhook setup）"
   echo ""
@@ -504,7 +504,7 @@ cmd_webhook_setup() {
   _webhook_load_listener_env
   info "本机监听: ${WEBHOOK_BIND}:${WEBHOOK_PORT}${WEBHOOK_PATH}"
   info "回调 URL: $(_webhook_public_callback_url)"
-  [[ -n "${WEBHOOK_NOTIFY_URL:-}" ]] && info "异常通知: 已配置" || info "异常通知: 未配置"
+  [[ -n "${WEBHOOK_NOTIFY_URL:-}" ]] && info "通知: 已配置" || info "通知: 未配置"
   info "GitHub: 事件 release / 签名 X-Hub-Signature-256"
   info "Gitee:  事件 Release Hook / Push Hook(tag) / Header X-Gitee-Token=secret"
   info "CI:     POST JSON event=static-release|gateway-release / Authorization: Bearer <站点 .webhook 内 secret>"

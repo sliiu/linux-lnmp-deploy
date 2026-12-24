@@ -1330,6 +1330,29 @@ _webhook_download_url_one() {
 
 _webhook_notify() { ops_notify "$1"; }
 
+_webhook_notify_bind_event() {
+  local repo="${1:-}" ref="${2:-}" tag="${3:-}" branch=""
+  case "$ref" in
+    refs/tags/*)
+      [[ -n "$tag" ]] || tag="${ref#refs/tags/}"
+      ;;
+    refs/heads/*)
+      branch="${ref#refs/heads/}"
+      ;;
+  esac
+  ops_notify_bind repo="$repo" branch="$branch" tag="$tag"
+}
+
+_webhook_notify_bind_site() {
+  ops_notify_bind site="${1:-}"
+}
+
+_webhook_notify_update_ok() {
+  local domain="$1" kind="$2" ver="$3"
+  ops_notify_bind site="$domain" tag="$ver"
+  ops_notify_success "webhook 更新成功" "站点 ${domain} 已更新到 ${kind} ${ver}" "$ver"
+}
+
 _webhook_download_try_urls() {
   local dest="$1" token="$2" speed_time="${3:-60}"
   shift 3
@@ -1679,6 +1702,7 @@ _webhook_deploy_release_tx() {
 _webhook_deploy_release() {
   local domain="$1" body_file="$2" release_name="${3:-}" release_tag="${4:-}" download_url="${5:-}"
   local st ver backup_dir=""
+  _webhook_notify_bind_site "$domain"
   st="$(_site_type_for_domain "$domain")"
   if [[ "$st" != "frontend" && "$st" != "pm2" ]]; then
     warn "站点 ${domain} 类型 ${st} 不支持 release 压缩包（请用 git tag webhook 或 deploy-site update）"
@@ -1690,6 +1714,7 @@ _webhook_deploy_release() {
   fi
   ver="${release_tag:-$release_name}"
   [[ -n "$ver" ]] || ver="release"
+  ops_notify_bind tag="$ver"
 
   _webhook_acquire_lock "$domain" || return 1
 
@@ -1706,6 +1731,7 @@ _webhook_deploy_release() {
     return 1
   fi
   _webhook_release_lock "$domain"
+  _webhook_notify_update_ok "$domain" "release" "$ver"
   return 0
 }
 
@@ -1737,6 +1763,8 @@ _webhook_deploy_tag_tx() {
 _webhook_deploy_tag() {
   local domain="$1" tag="$2"
   local site_dir="${WWW_ROOT}/${domain}" backup_dir=""
+  _webhook_notify_bind_site "$domain"
+  ops_notify_bind tag="$tag"
   [[ -d "${site_dir}/.git" ]] || { warn "站点 ${domain} 无 .git，无法按 tag 更新"; return 1; }
   _validate_git_ref "$tag" || { warn "无效 git tag/ref: ${tag}"; return 1; }
 
@@ -1754,6 +1782,7 @@ _webhook_deploy_tag() {
     return 1
   fi
   _webhook_release_lock "$domain"
+  _webhook_notify_update_ok "$domain" "tag" "$tag"
   return 0
 }
 
@@ -1980,10 +2009,12 @@ _webhook_deploy_gateway_release_tx() {
 _webhook_deploy_gateway_release() {
   local domain="$1" body_file="$2" release_name="${3:-}" release_tag="${4:-}" download_url="${5:-}"
   local ver backup_dir=""
+  _webhook_notify_bind_site "$domain"
   [[ "$(_site_type_for_domain "$domain")" = "pm2" ]] || { warn "站点 ${domain} 非 pm2 类型，无法部署 gateway-release"; return 1; }
 
   ver="${release_tag:-$release_name}"
   [[ -n "$ver" ]] || ver="release"
+  ops_notify_bind tag="$ver"
 
   _webhook_acquire_lock "$domain" || return 1
 
@@ -2000,6 +2031,7 @@ _webhook_deploy_gateway_release() {
     return 1
   fi
   _webhook_release_lock "$domain"
+  _webhook_notify_update_ok "$domain" "gateway release" "$ver"
   return 0
 }
 
@@ -2029,6 +2061,7 @@ _webhook_process_ci_gateway_release() {
   _validate_git_ref "$tag" || { warn "无效 CI tag/ref: ${tag}"; return 1; }
 
   info "webhook 解析: event=gateway-release tag=${tag} artifact=${artifact} buildTarget=${build_target:-} repo=${norm}"
+  _webhook_notify_bind_event "$norm" "" "$tag"
 
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
@@ -2036,6 +2069,7 @@ _webhook_process_ci_gateway_release() {
     domain="${line%%|*}"
     mode="${line#*|}"
     deploy_log_bind_domain "$domain"
+    _webhook_notify_bind_site "$domain"
     wf="$(site_webhook_file "$domain")"
     secret="$(_webhook_read_kv "$wf" secret)"
     if ! _webhook_verify_bearer_token "$bearer" "$secret"; then
@@ -2105,6 +2139,7 @@ _webhook_process_ci_static_release() {
   _validate_git_ref "$tag" || { warn "无效 CI tag/ref: ${tag}"; return 1; }
 
   info "webhook 解析: event=static-release tag=${tag} artifact=${artifact} repo=${norm}"
+  _webhook_notify_bind_event "$norm" "" "$tag"
 
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
@@ -2112,6 +2147,7 @@ _webhook_process_ci_static_release() {
     domain="${line%%|*}"
     mode="${line#*|}"
     deploy_log_bind_domain "$domain"
+    _webhook_notify_bind_site "$domain"
     wf="$(site_webhook_file "$domain")"
     secret="$(_webhook_read_kv "$wf" secret)"
     if ! _webhook_verify_bearer_token "$bearer" "$secret"; then
@@ -2313,6 +2349,7 @@ _webhook_process_payload() {
   fi
 
   info "webhook 解析: event=${event} action=${action} tag=${rel_tag:-} name=${rel_name:-} repo=${norm}"
+  _webhook_notify_bind_event "$norm" "$ref" "${rel_tag:-}"
 
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
@@ -2320,6 +2357,7 @@ _webhook_process_payload() {
     domain="${line%%|*}"
     mode="${line#*|}"
     deploy_log_bind_domain "$domain"
+    _webhook_notify_bind_site "$domain"
     wf="$(site_webhook_file "$domain")"
     secret="$(_webhook_read_kv "$wf" secret)"
     ok_verify=0

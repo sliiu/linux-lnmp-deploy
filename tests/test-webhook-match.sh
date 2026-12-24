@@ -422,6 +422,15 @@ _webhook_process_payload "$pretty_body" "push" "$pretty_sig" "" "" >/dev/null
   || { echo "FAIL: pretty-printed jq tag push payload must trigger tag deploy (got '${deployed_tag}')" >&2; fail=1; }
 rm -f "${NGINX_CONF}/tagtest.example.com.webhook" "${NGINX_CONF}/tagtest.example.com.site-type"
 
+grep -Fq '_webhook_notify_bind_event "$norm" "$ref" "${rel_tag:-}"' "${ROOT}/lib/deploy/webhook.sh" \
+  || { echo "FAIL: webhook payload parse must bind repo/ref/tag for notifications" >&2; fail=1; }
+grep -Fq '_webhook_notify_update_ok "$domain" "release" "$ver"' "${ROOT}/lib/deploy/webhook.sh" \
+  || { echo "FAIL: successful release webhook deploy must notify" >&2; fail=1; }
+grep -Fq '_webhook_notify_update_ok "$domain" "tag" "$tag"' "${ROOT}/lib/deploy/webhook.sh" \
+  || { echo "FAIL: successful tag webhook deploy must notify" >&2; fail=1; }
+grep -Fq '_webhook_notify_update_ok "$domain" "gateway release" "$ver"' "${ROOT}/lib/deploy/webhook.sh" \
+  || { echo "FAIL: successful gateway webhook deploy must notify" >&2; fail=1; }
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi

@@ -77,7 +77,7 @@ usage() {
   --webhook-path=路径     setup：路径 [/hooks]
   --webhook-proxy-domain= setup：Caddy 反代域名（mode=nginx，本机仍走网关地址）
   --webhook-public-mode=  setup：nginx | bind | local（nginx 表示 Caddy 反代）
-  --webhook-notify-url=   setup：异常通知 URL（企业微信/钉钉机器人，- 清除）
+  --webhook-notify-url=   setup：通知 URL（企业微信/钉钉机器人，成功与失败均推送，- 清除）
   --webhook-release-name=  release 模式：匹配 CI 的 release / app / tag
   --webhook-secret=     webhook 密钥（留空则交互输入，更新时保留原值）
   --webhook-github-token=  release 模式：站点 GitHub Token（私有仓下载）

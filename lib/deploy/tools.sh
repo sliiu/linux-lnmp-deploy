@@ -70,6 +70,8 @@ _run_errexit_tx() {
     _LIB_EXIT_PREV=""
     # shellcheck disable=SC2034
     _CMD_UPDATE_RESTORE=0
+    # shellcheck disable=SC2034
+    _OPS_NOTIFY_CTX_KEEP=1
     trap '_lib_cleanup_run' EXIT
     "$@"
   )
