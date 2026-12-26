@@ -379,6 +379,10 @@ issue_ssl() {
   local acme_exit=0
   if _is_dns_mode "$ssl_dns"; then
     _acme_ssl_validate_dns_creds "$ssl_dns"
+    local had_prior_ecc=0
+    if [[ -f "${SSL_DIR}/${domain}_ecc/fullchain.cer" || -f "${SSL_DIR}/${domain}_ecc/${domain}.cer" ]]; then
+      had_prior_ecc=1
+    fi
     local acme_output acme_tmpfile
     acme_tmpfile="$(mktemp)"
     _acme_issue_with_dns_env "$domain" "$ssl_dns" "$acme_ca" "${force}" 2>&1 | tee "$acme_tmpfile" || acme_exit=$?
@@ -386,6 +390,10 @@ issue_ssl() {
     rm -f "$acme_tmpfile"
     
     if [[ $acme_exit -ne 0 && $acme_exit -ne 2 ]]; then
+      if [[ "$had_prior_ecc" -eq 0 && -d "${SSL_DIR}/${domain}_ecc" ]]; then
+        rm -rf "${SSL_DIR:?}/${domain:?}_ecc" 2>/dev/null || true
+        rmdir "${SSL_DIR}/${domain}" 2>/dev/null || true
+      fi
       local err_hint=""
       if echo "$acme_output" | grep -qi "NXDOMAIN"; then
         err_hint="ACME 未查到挑战 TXT（NXDOMAIN）。DNS-01 不要求 ${domain} 有 A 记录；请确认区域托管在该 DNS 服务商、API 凭证可写 _acme-challenge.${domain}，并等待 TXT 生效后重试。dns_cf 的 TXT 由 Cloudflare API 写入。"

@@ -55,8 +55,16 @@ cmd_remove() {
   container_ok "$(_web_container)" && caddy_reload 2>/dev/null || true
   ok "Caddy 站点配置已删除"
 
-  if [[ -d "${SSL_DIR}/${DOMAIN}" ]]; then
-    rm -rf "${SSL_DIR:?}/${DOMAIN:?}"
+  if [[ -d "${SSL_DIR}/${DOMAIN}" || -d "${SSL_DIR}/${DOMAIN}_ecc" ]]; then
+    if container_ok "lnmp-acme"; then
+      if [[ -d "${SSL_DIR}/${DOMAIN}_ecc" ]]; then
+        docker exec lnmp-acme acme.sh --remove -d "${DOMAIN}" --ecc --config-home /acme.sh >/dev/null 2>&1 || true
+      fi
+      if [[ -d "${SSL_DIR}/${DOMAIN}" ]]; then
+        docker exec lnmp-acme acme.sh --remove -d "${DOMAIN}" --config-home /acme.sh >/dev/null 2>&1 || true
+      fi
+    fi
+    rm -rf "${SSL_DIR:?}/${DOMAIN:?}" "${SSL_DIR:?}/${DOMAIN:?}_ecc"
     ok "SSL 证书已删除"
   fi
 

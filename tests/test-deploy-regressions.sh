@@ -2305,6 +2305,64 @@ fi
 ) || fail_msg "cmd_remove merc.example.com failed"
 [[ ! -f "$merc_meta" ]] || fail_msg "cmd_remove must delete .mercure metadata file"
 
+# ─── 22. cmd_remove & issue_ssl cleanup of acme.sh *_ecc state ───
+# 22a. cmd_remove cleans both ssl/<domain> and ssl/<domain>_ecc (including leftover _ecc-only dir) and calls acme.sh --remove
+acme_rm_log="${TEST_BASE}/acme-rm.log"
+: > "$acme_rm_log"
+mkdir -p "${SSL_DIR}/orphan.example.com_ecc"
+printf 'Le_Domain=orphan.example.com\n' > "${SSL_DIR}/orphan.example.com_ecc/orphan.example.com.conf"
+(
+  _devops_crontab() { return 0; }
+  container_ok() { [[ "$1" = "lnmp-acme" ]]; }
+  docker() {
+    printf '%s\n' "$*" >> "$acme_rm_log"
+    return 0
+  }
+  DOMAIN="orphan.example.com"
+  YES=1
+  DROP_DB=0
+  PURGE_CODE=0
+  cmd_remove >/dev/null 2>&1
+) || fail_msg "cmd_remove orphan.example.com failed"
+[[ ! -d "${SSL_DIR}/orphan.example.com_ecc" ]] || fail_msg "cmd_remove must delete leftover ssl/<domain>_ecc directory"
+grep -Fq "exec lnmp-acme acme.sh --remove -d orphan.example.com --ecc --config-home /acme.sh" "$acme_rm_log" \
+  || fail_msg "cmd_remove must invoke acme.sh --remove --ecc when lnmp-acme is running"
+
+# 22b. issue_ssl cleans up newly created unissued *_ecc dir on first-time failure
+(
+  SSL_SOFT_FAIL=1
+  ALI_KEY="k"
+  ALI_SECRET="s"
+  _ssl_validate_dns_ready() { return 0; }
+  ops_notify_exception() { return 0; }
+  _acme_issue_with_dns_env() {
+    mkdir -p "${SSL_DIR}/failnew.example.com_ecc"
+    printf 'Le_Domain=failnew.example.com\n' > "${SSL_DIR}/failnew.example.com_ecc/failnew.example.com.conf"
+    echo "Error add txt for domain:_acme-challenge.failnew.example.com"
+    return 1
+  }
+  issue_ssl "failnew.example.com" "pm2" "dns_ali" "" >/dev/null 2>&1 || true
+)
+[[ ! -d "${SSL_DIR}/failnew.example.com_ecc" ]] || fail_msg "issue_ssl must remove unissued *_ecc dir after first-time failure"
+[[ ! -d "${SSL_DIR}/failnew.example.com" ]] || fail_msg "issue_ssl must remove empty ssl/<domain> dir after first-time failure"
+
+# 22c. issue_ssl preserves existing issued *_ecc dir if a forced re-issue fails
+mkdir -p "${SSL_DIR}/keepold.example.com_ecc"
+printf 'EXISTING_CERT\n' > "${SSL_DIR}/keepold.example.com_ecc/fullchain.cer"
+(
+  SSL_SOFT_FAIL=1
+  ALI_KEY="k"
+  ALI_SECRET="s"
+  _ssl_validate_dns_ready() { return 0; }
+  ops_notify_exception() { return 0; }
+  _acme_issue_with_dns_env() {
+    echo "Error add txt for domain:_acme-challenge.keepold.example.com"
+    return 1
+  }
+  issue_ssl "keepold.example.com" "pm2" "dns_ali" "--force" >/dev/null 2>&1 || true
+)
+[[ -f "${SSL_DIR}/keepold.example.com_ecc/fullchain.cer" ]] || fail_msg "issue_ssl must preserve existing issued *_ecc dir on re-issue failure"
+
 if [[ "$fail" -ne 0 ]]; then
   exit 1
 fi
