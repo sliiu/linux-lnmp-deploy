@@ -1422,6 +1422,16 @@ _doctor_acme_script_ssl_perms_legacy() {
   grep -q '_fix_ssl_perms' "$script_file" 2>/dev/null
 }
 
+_doctor_acme_script_notify_legacy() {
+  local script_file="$1"
+  [[ -f "$script_file" ]] || return 1
+  grep -q '_notify_err' "$script_file" 2>/dev/null || return 1
+  if ! grep -q '主机:' "$script_file" 2>/dev/null || ! grep -q '级别:' "$script_file" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
 _doctor_acme_cron_is_legacy() {
   local cron_txt="$1"
   grep -qE '^[[:space:]]*0[[:space:]]+3[[:space:]]+1[[:space:]]+\*[[:space:]]+\*.*acme-renew\.sh' <<< "$cron_txt" && return 0
@@ -1527,6 +1537,9 @@ _doctor_check_docker_and_lnmp() {
       if _doctor_acme_script_ssl_perms_legacy "$acme_bin"; then
         acme_issues+=("${acme_bin} 仍含旧版宽泛 SSL 权限 find（每日续期会把 ssl/account.conf 等 DNS 凭据改为 0644）")
       fi
+      if _doctor_acme_script_notify_legacy "$acme_bin"; then
+        acme_issues+=("${acme_bin} 通知模板缺少主机名或严重级别标记")
+      fi
     fi
     if [[ "$check_acme_cron" -eq 1 ]]; then
       local root_cron
@@ -1553,6 +1566,7 @@ _doctor_check_docker_and_lnmp() {
       [[ -x "$acme_bin" ]] || acme_remain+=("${acme_bin} 未就绪或不可执行")
       _doctor_acme_script_is_legacy "$acme_bin" && acme_remain+=("${acme_bin} 仍含旧版 lib/common.sh 依赖")
       _doctor_acme_script_ssl_perms_legacy "$acme_bin" && acme_remain+=("${acme_bin} 仍含旧版宽泛 SSL 权限 find")
+      _doctor_acme_script_notify_legacy "$acme_bin" && acme_remain+=("${acme_bin} 通知模板仍缺少主机名或严重级别标记")
       if [[ "$check_acme_cron" -eq 1 ]]; then
         local after_cron
         after_cron="$(crontab -l 2>/dev/null || true)"
@@ -1569,6 +1583,51 @@ _doctor_check_docker_and_lnmp() {
     else
       doctor_record warn "acme_cron" "ACME 自动续期任务" "$(IFS='；'; printf '%s' "${acme_issues[*]}")" \
         "执行 lnmp-init doctor --fix 或 lnmp-init install acme"
+    fi
+  fi
+
+  # 5c-2. 服务器异常/崩溃巡检守护（配置了 WEBHOOK_NOTIFY_URL 或已安装 server-watchdog.sh 时纳管）
+  local wd_bin="${LNMP_WATCHDOG_BIN:-/usr/local/bin/server-watchdog.sh}"
+  local wd_notify_url=""
+  wd_notify_url="$(_conf_get "$conf_file" WEBHOOK_NOTIFY_URL 2>/dev/null || true)"
+  [[ -n "$wd_notify_url" ]] || wd_notify_url="$(_conf_get "${data_dir}/webhook/listener.env" WEBHOOK_NOTIFY_URL 2>/dev/null || true)"
+  if [[ -n "$wd_notify_url" || -f "$wd_bin" ]]; then
+    local -a wd_issues=()
+    local check_wd_cron=0
+    if { [[ "$is_sandbox" -eq 0 && "$(id -u)" -eq 0 ]] || [[ "${LNMP_DOCTOR_TEST_DAEMONS:-0}" = "1" && "$(type -t crontab 2>/dev/null || true)" = "function" ]]; } \
+      && command -v crontab >/dev/null 2>&1; then
+      check_wd_cron=1
+    fi
+    if [[ ! -f "$wd_bin" ]]; then
+      wd_issues+=("已配置 webhook 通知但未安装 ${wd_bin}（服务器崩溃/OOM/容器宕机不会告警）")
+    elif [[ ! -x "$wd_bin" ]]; then
+      wd_issues+=("${wd_bin} 缺少可执行权限")
+    fi
+    if [[ "$check_wd_cron" -eq 1 ]]; then
+      local wd_cron
+      wd_cron="$(crontab -l 2>/dev/null || true)"
+      if [[ "$wd_cron" != *"server-watchdog"* ]]; then
+        wd_issues+=("root crontab 缺少 server-watchdog.sh 巡检任务")
+      fi
+    fi
+    if [[ "${#wd_issues[@]}" -eq 0 ]]; then
+      doctor_record ok "server_watchdog" "服务器异常巡检守护" "${wd_bin} 与定时巡检配置完整"
+    elif [[ "${DOCTOR_FIX:-0}" = "1" ]]; then
+      if declare -F _setup_watchdog_cron >/dev/null 2>&1; then
+        local wd_skip_ct=1
+        [[ "$check_wd_cron" -eq 1 ]] && wd_skip_ct=0
+        DATA_DIR="$data_dir" CONF_FILE="$conf_file" LNMP_WATCHDOG_BIN="$wd_bin" LNMP_WATCHDOG_SKIP_CRONTAB="$wd_skip_ct" \
+          _setup_watchdog_cron >/dev/null 2>&1 || true
+      fi
+      if [[ -x "$wd_bin" ]]; then
+        doctor_record fixed "server_watchdog" "服务器异常巡检守护" "已安装/修复 ${wd_bin}（每 2 分钟巡检重启/OOM/容器/服务/资源）"
+      else
+        doctor_record warn "server_watchdog" "服务器异常巡检守护" "自动安装 ${wd_bin} 失败" \
+          "执行 lnmp-init install watchdog"
+      fi
+    else
+      doctor_record warn "server_watchdog" "服务器异常巡检守护" "$(IFS='；'; printf '%s' "${wd_issues[*]}")" \
+        "执行 lnmp-init doctor --fix 或 lnmp-init install watchdog"
     fi
   fi
 

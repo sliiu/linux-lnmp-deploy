@@ -1277,12 +1277,54 @@ MOCK
     # 3) P1-3 & P2-9 in generated acme-renew.sh
     local acme_sh="${pbox}/bin/acme-renew.sh"
     LNMP_ACME_RENEW_BIN="$acme_sh" LNMP_ACME_SKIP_CRONTAB=1 _setup_acme_cron >/dev/null
+    bash -n "$acme_sh" || exit 81
     chmod 0644 "${DATA_DIR}/ssl/account.conf"
     "$acme_sh" >/dev/null
     [[ "$(m_of "${DATA_DIR}/ssl/account.conf")" = "600" ]] || exit 39
     local glog
     glog="$(find "${DATA_DIR}/logs/_global" -maxdepth 1 -type f -name '*.log' | head -n 1)"
     [[ -n "$glog" && "$(m_of "$glog")" = "660" ]] || exit 40
+
+    # Verify acme-renew.sh _notify_err includes hostname in both WeCom & DingTalk payloads
+    local acme_cap="${pbox}/acme-notify.json" acme_host acme_defs="${pbox}/acme-defs.sh"
+    acme_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+    mkdir -p "${DATA_DIR}/webhook"
+    sed '/^rc=0$/,$d' "$acme_sh" > "$acme_defs"
+    printf 'WEBHOOK_NOTIFY_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test\n' > "${DATA_DIR}/webhook/listener.env"
+    (
+      # shellcheck disable=SC1090
+      . "$acme_defs"
+      curl() {
+        local p=""
+        while [[ $# -gt 0 ]]; do
+          if [[ "$1" = "-d" ]]; then p="$2"; shift 2; continue; fi
+          shift
+        done
+        printf '%s' "$p" > "$acme_cap"
+      }
+      _notify_err "ACME 续期失败" "acme.sh --renew-all exit=1"
+    )
+    grep -Fq -- "- 主机: \`${acme_host}\`" "$acme_cap" || exit 82
+    grep -Fq -- "- 时间: \`" "$acme_cap" || exit 83
+    grep -Fq -- "级别: **严重 (P1)**" "$acme_cap" || exit 86
+    rm -f "$acme_cap"
+    printf 'WEBHOOK_NOTIFY_URL=https://oapi.dingtalk.com/robot/send?access_token=test\n' > "${DATA_DIR}/webhook/listener.env"
+    (
+      # shellcheck disable=SC1090
+      . "$acme_defs"
+      curl() {
+        local p=""
+        while [[ $# -gt 0 ]]; do
+          if [[ "$1" = "-d" ]]; then p="$2"; shift 2; continue; fi
+          shift
+        done
+        printf '%s' "$p" > "$acme_cap"
+      }
+      _notify_err "ACME 续期失败" "acme.sh --renew-all exit=1" "error"
+    )
+    grep -Fq -- "\"title\": \"❌ 【严重】 ACME 续期失败 · ${acme_host}\"" "$acme_cap" || exit 84
+    grep -Fq -- "- 主机: \`${acme_host}\`" "$acme_cap" || exit 85
+    rm -f "${DATA_DIR}/webhook/listener.env" "$acme_cap" "$acme_defs"
 
     # 4) P1-1: _setup_logrotate separates fixed logs (su root root) from date-named logs (cron.d retention)
     local lr_f="${pbox}/etc/logrotate.d/lnmp" ret_f="${pbox}/etc/cron.d/lnmp-log-retention"
@@ -1306,6 +1348,88 @@ MOCK
 }
 assert_ok "P0-1/P1-1/P1-3/P1-5/P2-2/P2-3/P2-9/P2-17/P2-18 LNMP compose, SSL, logrotate & PM2 regressions" \
   _test_perm_audit_lnmp_and_pm2
+
+# ── 10b. Server watchdog: severity tagging, reboot/OOM detection, escalation & recovery ──
+_test_server_watchdog() {
+  local wbox="${TMP_ROOT}/watchdog_box"
+  mkdir -p "${wbox}/bin" "${wbox}/data/webhook" "${wbox}/state"
+  (
+    set -euo pipefail
+    . "${ROOT}/lib/init/watchdog.sh"
+    DATA_DIR="${wbox}/data"
+    CONF_FILE="${wbox}/lnmp-env.conf"
+    DEVOPS_USER="$(id -un)"
+    local wd_sh="${wbox}/bin/server-watchdog.sh"
+    local wd_defs="${wbox}/wd-defs.sh"
+    local wd_log="${wbox}/notifies.jsonl"
+    local boot_f="${wbox}/boot_id"
+    local oom_f="${wbox}/oom.log"
+    local mem_f="${wbox}/meminfo"
+
+    LNMP_WATCHDOG_BIN="$wd_sh" LNMP_WATCHDOG_SKIP_CRONTAB=1 install_watchdog >/dev/null
+    bash -n "$wd_sh" || exit 11
+    sed '/^mkdir -p "\$STATE_DIR"/,$d' "$wd_sh" > "$wd_defs"
+
+    printf 'WEBHOOK_NOTIFY_URL=https://oapi.dingtalk.com/robot/send?access_token=test\n' > "${DATA_DIR}/webhook/listener.env"
+    export WATCHDOG_STATE_DIR="${wbox}/state"
+    export WATCHDOG_BOOT_ID_FILE="$boot_f"
+    export WATCHDOG_OOM_FILE="$oom_f"
+    export WATCHDOG_MEMINFO_FILE="$mem_f"
+    export WATCHDOG_COOLDOWN_WARN=3600
+    export WATCHDOG_COOLDOWN_CRIT=1800
+
+    # shellcheck disable=SC1090
+    . "$wd_defs"
+    curl() {
+      local p=""
+      while [[ $# -gt 0 ]]; do
+        if [[ "$1" = "-d" ]]; then p="$2"; shift 2; continue; fi
+        shift
+      done
+      printf '%s\n' "$p" >> "$wd_log"
+    }
+
+    # 1) Reboot detection: first run records boot_id silently, second run with changed boot_id fires critical
+    printf 'boot-aaa\n' > "$boot_f"
+    _wd_check_reboot
+    [[ ! -s "$wd_log" ]] || exit 12
+    printf 'boot-bbb\n' > "$boot_f"
+    _wd_check_reboot
+    grep -Fq "🚨 【紧急】 服务器发生重启/崩溃恢复" "$wd_log" || exit 13
+    grep -Fq "级别: **紧急 (P0)**" "$wd_log" || exit 14
+
+    # 2) OOM Killer detection + dedup
+    : > "$wd_log"
+    printf '[12345.678] Out of memory: Killed process 9999 (node) total-vm:4096000kB\n' > "$oom_f"
+    _wd_check_oom
+    grep -Fq "🚨 【紧急】 触发内核 OOM Killer" "$wd_log" || exit 15
+    local cnt1 cnt2
+    cnt1="$(wc -l < "$wd_log" | tr -d ' ')"
+    _wd_check_oom
+    cnt2="$(wc -l < "$wd_log" | tr -d ' ')"
+    [[ "$cnt1" = "$cnt2" ]] || exit 16
+
+    # 3) Memory warning -> dedup -> escalation to critical -> recovery
+    : > "$wd_log"
+    printf 'MemTotal:       1000000 kB\nMemAvailable:     80000 kB\n' > "$mem_f"
+    _wd_check_memory
+    grep -Fq "⚠️ 【告警】 内存使用率偏高" "$wd_log" || exit 17
+    cnt1="$(wc -l < "$wd_log" | tr -d ' ')"
+    _wd_check_memory
+    cnt2="$(wc -l < "$wd_log" | tr -d ' ')"
+    [[ "$cnt1" = "$cnt2" ]] || exit 18
+    # Escalate 92% -> 97% must send immediately even inside cooldown
+    printf 'MemTotal:       1000000 kB\nMemAvailable:     30000 kB\n' > "$mem_f"
+    _wd_check_memory
+    grep -Fq "🚨 【紧急】 内存使用率极高" "$wd_log" || exit 19
+    # Recover 97% -> 50% must send recovery info
+    printf 'MemTotal:       1000000 kB\nMemAvailable:    500000 kB\n' > "$mem_f"
+    _wd_check_memory
+    grep -Fq "✅ 【恢复】 内存使用率已恢复正常" "$wd_log" || exit 20
+  )
+}
+assert_ok "server watchdog severity alerts, reboot/OOM detection, escalation & recovery" \
+  _test_server_watchdog
 
 # ── 11. FrankenPHP 线程池 / enable_full_duplex / 独立 mercure.env / config set 与 doctor 检查 ──
 _test_frankenphp_mercure_support() {

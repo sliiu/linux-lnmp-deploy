@@ -557,7 +557,7 @@ _log() {
 }
 
 _notify_err() {
-  local title="\$1" err="\$2" url="" envf="\${DATA_DIR}/webhook/listener.env"
+  local title="\$1" err="\$2" level="\${3:-error}" url="" envf="\${DATA_DIR}/webhook/listener.env"
   for f in "\$CONF_FILE" "\$envf"; do
     [[ -f "\$f" ]] || continue
     local line
@@ -572,18 +572,28 @@ _notify_err() {
   done
   [[ -n "\$url" ]] || return 0
   command -v python3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 || return 0
-  local payload
+  local payload host now
+  host="\$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+  now="\$(date '+%Y-%m-%d %H:%M:%S')"
   payload="\$(NOTIFY_URL="\$url" python3 -c '
 import json, os, sys
-title, err = sys.argv[1], sys.argv[2]
-text = "**%s**\n> %s" % (title, err)
+title, err, host, now, level = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 url = os.environ.get("NOTIFY_URL", "")
+meta = {
+    "critical": ("🚨 【紧急】", "紧急 (P0)", "warning"),
+    "error":    ("❌ 【严重】", "严重 (P1)", "warning"),
+    "warning":  ("⚠️ 【告警】", "告警 (P2)", "warning"),
+}.get(level, ("❌ 【严重】", "严重 (P1)", "warning"))
+badge, label, color = meta
 if "dingtalk.com" in url:
-    body = {"msgtype": "markdown", "markdown": {"title": title[:80], "text": text}}
+    text = "### %s %s\n> **%s**\n\n- 级别: **%s**\n- 主机: \`%s\`\n- 时间: \`%s\`" % (badge, title, err, label, host, now)
+    dt_title = "%s %s · %s" % (badge, title, host)
+    body = {"msgtype": "markdown", "markdown": {"title": dt_title[:80], "text": text}}
 else:
+    text = "### <font color=\"%s\">%s %s</font>\n> **<font color=\"%s\">%s</font>**\n\n- 级别: **%s**\n- 主机: \`%s\`\n- 时间: \`%s\`" % (color, badge, title, color, err, label, host, now)
     body = {"msgtype": "markdown", "markdown": {"content": text}}
 print(json.dumps(body, ensure_ascii=False))
-' "\$title" "\$err" 2>/dev/null)" || return 0
+' "\$title" "\$err" "\$host" "\$now" "\$level" 2>/dev/null)" || return 0
   curl -fsS --connect-timeout 8 --max-time 15 -H 'Content-Type: application/json' -d "\$payload" "\$url" >/dev/null 2>&1 || true
 }
 
@@ -621,11 +631,11 @@ docker exec lnmp-acme acme.sh --renew-all --config-home /acme.sh --server letsen
 _fix_ssl_perms
 if [[ "\$rc" -ne 0 && "\$rc" -ne 2 ]]; then
   _log "ACME 续期失败: exit=\${rc}"
-  _notify_err "ACME 续期失败" "acme.sh --renew-all exit=\${rc}"
+  _notify_err "ACME 续期失败" "acme.sh --renew-all exit=\${rc}" "error"
 fi
 if ! _reload_caddy; then
   _log "ACME 续期后 Caddy reload 失败"
-  _notify_err "ACME 续期后 Caddy reload 失败" "caddy_reload"
+  _notify_err "ACME 续期后 Caddy reload 失败" "caddy_reload" "critical"
   exit 1
 fi
 _log "ACME 续期检查完成 (exit=\${rc})"

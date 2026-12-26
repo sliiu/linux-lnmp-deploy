@@ -705,26 +705,49 @@ _ops_notify_resolve_fields() {
   _OPS_NOTIFY_TAG="$(_ops_notify_sanitize "${_OPS_NOTIFY_TAG:-}")"
 }
 
+_ops_notify_level_meta() {
+  # 输出: <badge>|<label>|<wecom_color>|<is_urgent>
+  case "${1:-info}" in
+    critical|p0|fatal) printf '🚨 【紧急】|紧急 (P0)|warning|1' ;;
+    error|p1|fail)     printf '❌ 【严重】|严重 (P1)|warning|1' ;;
+    warning|warn|p2)   printf '⚠️ 【告警】|告警 (P2)|warning|0' ;;
+    *)                 printf '✅ 【正常】|正常 (INFO)|info|0' ;;
+  esac
+}
+
 _ops_notify_fields_md() {
-  local host site repo branch tag
+  local host site repo branch tag level_label="${1:-}"
   _ops_notify_resolve_fields
   host="$(hostname -s 2>/dev/null || hostname || echo unknown)"
   site="$(_ops_notify_dash "${_OPS_NOTIFY_SITE:-}")"
   repo="$(_ops_notify_dash "${_OPS_NOTIFY_REPO:-}")"
   branch="$(_ops_notify_dash "${_OPS_NOTIFY_BRANCH:-}")"
   tag="$(_ops_notify_dash "${_OPS_NOTIFY_TAG:-}")"
+  if [[ -n "$level_label" ]]; then
+    printf -- '- 级别: **%s**\n' "$level_label"
+  fi
   printf -- '- 站点: `%s`\n- 仓库: `%s`\n- 分支: `%s`\n- Tag: `%s`\n- 主机: `%s`\n- 时间: `%s`' \
     "$site" "$repo" "$branch" "$tag" "$host" "$(date '+%Y-%m-%d %H:%M:%S')"
 }
 
 _ops_notify_render() {
-  local title="$1" color="$2" text="$3"
-  printf '**%s**\n> <font color="%s">%s</font>\n\n%s' \
-    "$title" "$color" "$(_ops_notify_sanitize "$text")" "$(_ops_notify_fields_md)"
+  local title="$1" level="$2" text="$3"
+  local meta badge label color urgent clean_text heading quote
+  meta="$(_ops_notify_level_meta "$level")"
+  IFS='|' read -r badge label color urgent <<< "$meta"
+  clean_text="$(_ops_notify_sanitize "$text")"
+  if [[ "$urgent" = "1" ]]; then
+    heading="### <font color=\"${color}\">${badge} ${title}</font>"
+    quote="> **<font color=\"${color}\">${clean_text}</font>**"
+  else
+    heading="**${badge} ${title}**"
+    quote="> <font color=\"${color}\">${clean_text}</font>"
+  fi
+  printf '%s\n%s\n\n%s' "$heading" "$quote" "$(_ops_notify_fields_md "$label")"
 }
 
 ops_notify() {
-  local content="$1" url payload envf
+  local content="$1" level="${2:-}" url payload envf host at_all="0"
   envf="${DATA_DIR:-/data/docker-lnmp}/webhook/listener.env"
   url="${WEBHOOK_NOTIFY_URL:-}"
   [[ -n "$url" ]] || url="$(_conf_get "${CONF_FILE:-/etc/lnmp-env.conf}" WEBHOOK_NOTIFY_URL 2>/dev/null || true)"
@@ -734,18 +757,33 @@ ops_notify() {
   fi
   [[ -n "$url" ]] || return 0
   command -v python3 &>/dev/null && command -v curl &>/dev/null || return 0
-  payload="$(NOTIFY_URL="$url" NOTIFY_SITE="$(_ops_notify_dash "${_OPS_NOTIFY_SITE:-}")" python3 -c '
+  host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+  if [[ "$level" = "critical" || "$level" = "p0" || "$level" = "fatal" ]]; then
+    local cfg_at="${WEBHOOK_NOTIFY_AT_ALL_CRITICAL:-}"
+    [[ -n "$cfg_at" ]] || cfg_at="$(_conf_get "${CONF_FILE:-/etc/lnmp-env.conf}" WEBHOOK_NOTIFY_AT_ALL_CRITICAL 2>/dev/null || true)"
+    [[ -n "$cfg_at" ]] || cfg_at="$(_conf_get "$envf" WEBHOOK_NOTIFY_AT_ALL_CRITICAL 2>/dev/null || true)"
+    [[ "$cfg_at" = "1" || "$cfg_at" = "true" ]] && at_all="1"
+  fi
+  payload="$(NOTIFY_URL="$url" NOTIFY_SITE="$(_ops_notify_dash "${_OPS_NOTIFY_SITE:-}")" NOTIFY_HOST="$host" NOTIFY_AT_ALL="$at_all" python3 -c '
 import json, os, re, sys
 content = sys.argv[1]
 url = os.environ.get("NOTIFY_URL", "")
 site = os.environ.get("NOTIFY_SITE", "")
+host = os.environ.get("NOTIFY_HOST", "") or "unknown"
+at_all = os.environ.get("NOTIFY_AT_ALL", "0") == "1"
+if "- 主机:" not in content:
+    content = "%s\n\n- 主机: `%s`" % (content.rstrip(), host)
 if "dingtalk.com" in url:
     text = re.sub(r"</?font[^>]*>", "", content)
     first = text.splitlines()[0] if text else "部署通知"
     first = re.sub(r"[*#>`]", "", first).strip() or "部署通知"
     if site and site != "—" and site not in first:
         first = "%s · %s" % (first, site)
+    if host and host not in first:
+        first = "%s · %s" % (first, host)
     body = {"msgtype": "markdown", "markdown": {"title": first[:80], "text": text}}
+    if at_all:
+        body["at"] = {"isAtAll": True}
 else:
     body = {"msgtype": "markdown", "markdown": {"content": content}}
 print(json.dumps(body, ensure_ascii=False))
@@ -753,20 +791,26 @@ print(json.dumps(body, ensure_ascii=False))
   curl -fsS --connect-timeout 8 --max-time 15 -H 'Content-Type: application/json' -d "$payload" "$url" >/dev/null 2>&1 || true
 }
 
+ops_notify_alert() {
+  local level="$1" title="$2" detail="$3" md
+  md="$(_ops_notify_render "$title" "$level" "$detail")"
+  ops_notify "$md" "$level"
+}
+
 ops_notify_exception() {
-  local title="$1" err="$2" cmd args logtail md
+  local title="$1" err="$2" level="${3:-error}" cmd args logtail md
   cmd="${DEPLOY_SESSION_CMD:-}"
   args="$(_redact_cli_args "${DEPLOY_SESSION_ARGS:-}")"
   logtail=""
   if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" ]]; then
     logtail="$(tail -n 20 "$LOG_FILE" 2>/dev/null | sed 's/`/'"'"'/g' | _redact_log_text || true)"
   fi
-  md="$(_ops_notify_render "$title" warning "$err")"
+  md="$(_ops_notify_render "$title" "$level" "$err")"
   md+=$(printf '\n- pid: `%s`' "$$")
   [[ -n "$cmd" ]] && md+=$(printf '\n- 命令: `%s %s`' "$cmd" "$args")
   [[ -n "${LOG_FILE:-}" ]] && md+=$(printf '\n- 日志: `%s`' "$LOG_FILE")
   [[ -n "$logtail" ]] && md+=$(printf '\n\n**日志尾部**\n<pre>%s</pre>' "$logtail")
-  ops_notify "$md"
+  ops_notify "$md" "$level"
   _ops_notified=1
 }
 
@@ -774,7 +818,7 @@ ops_notify_success() {
   local title="$1" detail="$2" ver="${3:-}" md
   [[ -n "$ver" ]] && ops_notify_bind tag="$ver"
   md="$(_ops_notify_render "$title" info "$detail")"
-  ops_notify "$md"
+  ops_notify "$md" info
 }
 
 die() {

@@ -1439,6 +1439,8 @@ EOF
     ops_notify_success "webhook 更新成功" "站点 notify.example.com 已更新到 tag v1.2.3" "v1.2.3"
     [[ ! -f "$capture" ]] || exit 21
 
+    local expected_host
+    expected_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
     export WEBHOOK_NOTIFY_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
     ops_notify_success "webhook 更新成功" "站点 notify.example.com 已更新到 tag v1.2.3" "v1.2.3"
     [[ -f "$capture" ]] || exit 22
@@ -1451,28 +1453,53 @@ EOF
     [[ "$payload" == *'main'* ]] || exit 28
     [[ "$payload" == *'v1.2.3'* ]] || exit 29
     [[ "$payload" == *'color=\"info\"'* ]] || exit 30
+    [[ "$payload" == *'✅ 【正常】'* ]] || exit 50
+    [[ "$payload" == *'级别: **正常 (INFO)**'* ]] || exit 54
+    [[ "$payload" == *"- 主机: \`${expected_host}\`"* ]] || exit 51
 
     rm -f "$capture"
     export WEBHOOK_NOTIFY_URL="https://oapi.dingtalk.com/robot/send?access_token=test"
     ops_notify_success "webhook 更新成功" "站点 notify.example.com 已更新到 release v9" "v9"
     [[ -f "$capture" ]] || exit 31
     payload="$(cat "$capture")"
-    [[ "$payload" == *'"title": "webhook 更新成功 · notify.example.com"'* ]] || exit 32
+    [[ "$payload" == *"\"title\": \"✅ 【正常】 webhook 更新成功 · notify.example.com · ${expected_host}\""* ]] || exit 32
     [[ "$payload" == *'已更新到 release v9'* ]] || exit 33
     [[ "$payload" == *'github:acme/notify-app'* ]] || exit 34
     [[ "$payload" != *'<font'* ]] || exit 35
+    [[ "$payload" == *"- 主机: \`${expected_host}\`"* ]] || exit 52
 
     rm -f "$capture"
     export WEBHOOK_NOTIFY_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
     ops_notify_exception "webhook 处理失败" "payload 处理失败"
     [[ -f "$capture" ]] || exit 36
     payload="$(cat "$capture")"
-    [[ "$payload" == *'webhook 处理失败'* ]] || exit 37
+    [[ "$payload" == *'❌ 【严重】 webhook 处理失败'* ]] || exit 37
+    [[ "$payload" == *'### <font color=\"warning\">'* ]] || exit 55
+    [[ "$payload" == *'级别: **严重 (P1)**'* ]] || exit 56
     [[ "$payload" == *'notify.example.com'* ]] || exit 38
     [[ "$payload" == *'github:acme/notify-app'* ]] || exit 39
     [[ "$payload" == *'main'* ]] || exit 40
     [[ "$payload" == *'v9'* ]] || exit 41
     [[ "$payload" == *'color=\"warning\"'* ]] || exit 42
+    [[ "$payload" == *"- 主机: \`${expected_host}\`"* ]] || exit 53
+
+    # Critical alert highlights prominently & honors WEBHOOK_NOTIFY_AT_ALL_CRITICAL=1 on DingTalk
+    rm -f "$capture"
+    export WEBHOOK_NOTIFY_URL="https://oapi.dingtalk.com/robot/send?access_token=test"
+    WEBHOOK_NOTIFY_AT_ALL_CRITICAL=1 ops_notify_alert "critical" "核心容器崩溃" "lnmp-php exited"
+    [[ -f "$capture" ]] || exit 57
+    payload="$(cat "$capture")"
+    [[ "$payload" == *"\"title\": \"🚨 【紧急】 核心容器崩溃 · notify.example.com · ${expected_host}\""* ]] || exit 58
+    [[ "$payload" == *'级别: **紧急 (P0)**'* ]] || exit 59
+    [[ "$payload" == *'"isAtAll": true'* ]] || exit 60
+
+    # Direct ops_notify call without "- 主机:" must automatically append host
+    rm -f "$capture"
+    export WEBHOOK_NOTIFY_URL="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test"
+    ops_notify "**直接通知**\n> raw message"
+    [[ -f "$capture" ]] || exit 43
+    payload="$(cat "$capture")"
+    [[ "$payload" == *"- 主机: \`${expected_host}\`"* ]] || exit 44
     rm -f "$(_ops_notify_ctx_path)"
   )
   local rc=$?

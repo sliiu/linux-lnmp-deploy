@@ -203,6 +203,7 @@ _source_lib lib/init/doctor.sh
 _source_lib lib/init/status.sh
 _source_lib lib/init/interactive.sh
 _source_lib lib/init/saferm.sh
+_source_lib lib/init/watchdog.sh
 _source_lib lib/init/cmd-config.sh
 
 # ═══════════════════════════════════════════════
@@ -247,6 +248,7 @@ usage() {
   cyber       等保加固
   devops      Devops 部署用户
   saferm      安全删除脚本（/var/trash，安装到 /usr/local/bin/saferm）
+  watchdog    服务器异常/崩溃巡检守护（每 2 分钟检测重启/OOM/容器/服务/资源并推送分级通知）
 
 通用与安装选项（均支持 --flag=VALUE 与 --flag VALUE 两种写法）:
   --yes, -y               非交互确认（跳过可缺省口令与二次确认）
@@ -726,6 +728,7 @@ main() {
           cyber)    setup_cyber_users ;;
           devops)   setup_devops_user ;;
           saferm)   install_saferm ;;
+          watchdog) install_watchdog ;;
           *)        die "未知组件: $target" ;;
         esac
         conf_save
@@ -772,6 +775,7 @@ main() {
         pm2)      uninstall_pm2 ;;
         java)     uninstall_java ;;
         saferm)   uninstall_saferm ;;
+        watchdog) uninstall_watchdog ;;
         wheel)    uninstall_wheel ;;
         cyber)    uninstall_cyber ;;
         devops)   uninstall_devops ;;
