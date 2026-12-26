@@ -41,7 +41,7 @@ _setup_watchdog_cron() {
 
   cat > "$wd_bin" <<SH
 #!/bin/bash
-# LNMP Server Watchdog v2 (self-contained)
+# LNMP Server Watchdog v3 (self-contained)
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}"
 DATA_DIR=${data_q}
@@ -81,7 +81,15 @@ _wd_conf_get() {
     line="\$(grep -E "^\${key}=" "\$f" 2>/dev/null | tail -n 1 || true)"
     if [[ -n "\$line" ]]; then
       val="\${line#*=}"
-      if [[ "\$val" == \'*\' || "\$val" == \"*\" ]]; then
+      if command -v python3 >/dev/null 2>&1; then
+        val="\$(python3 -c 'import shlex, sys
+try:
+    xs = shlex.split(sys.argv[1], posix=True)
+    print(xs[0] if xs else "", end="")
+except ValueError:
+    print(sys.argv[1], end="")
+' "\$val" 2>/dev/null || printf '%s' "\$val")"
+      elif [[ "\$val" == \'*\' || "\$val" == \"*\" ]]; then
         val="\${val:1:\${#val}-2}"
       fi
       [[ -n "\$val" ]] && { printf '%s' "\$val"; return 0; }
@@ -262,7 +270,12 @@ _wd_check_oom() {
 }
 
 _wd_inspect_container() {
-  docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{.State.ExitCode}}' "\$1" 2>/dev/null || printf 'missing|none|0|false|0'
+  local out=""
+  if out="\$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{.State.ExitCode}}' "\$1" 2>/dev/null)" && [[ -n "\$out" ]]; then
+    printf '%s\n' "\$out"
+  else
+    printf 'missing|none|0|false|0\n'
+  fi
 }
 
 _wd_check_docker() {
@@ -295,7 +308,7 @@ _wd_check_docker() {
     for s in "\${_ephp[@]}"; do
       s="\${s// /}"
       [[ -n "\$s" ]] || continue
-      cnames+=("lnmp-php-\${s//./}")
+      cnames+=("lnmp-php\${s//./}")
     done
   fi
 

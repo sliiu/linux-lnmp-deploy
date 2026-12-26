@@ -1481,6 +1481,25 @@ _test_server_watchdog() {
     _wd_is_muted || exit 26
     watchdog_cmd unmute >/dev/null
     ! _wd_is_muted || exit 27
+
+    # 9) printf %q escaped LNMP_SERVICES=php\,acme unescapes cleanly & missing container reports status=missing
+    : > "$wd_log"
+    printf 'LNMP_SERVICES=php\\,acme\nEXTRA_PHP_VERSIONS=8.4\n' > "$CONF_FILE"
+    unset WATCHDOG_LNMP_SERVICES WATCHDOG_EXTRA_PHP
+    docker() {
+      if [[ "$1" = "info" ]]; then return 0; fi
+      local target="${*: -1}"
+      if [[ "$target" = "lnmp-php" || "$target" = "lnmp-acme" || "$target" = "lnmp-php84" ]]; then
+        printf 'running|healthy|0|false|0\n'
+        return 0
+      fi
+      # Simulate real docker inspect printing empty line on stdout before exit 1
+      printf '\n'
+      return 1
+    }
+    _wd_check_docker
+    [[ ! -s "$wd_log" ]] || exit 28
+    [[ "$(_wd_inspect_container "lnmp-nonexistent")" = "missing|none|0|false|0" ]] || exit 29
   )
 }
 assert_ok "server watchdog severity alerts, reboot/OOM detection, escalation & recovery" \
