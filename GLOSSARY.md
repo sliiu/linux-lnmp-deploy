@@ -59,3 +59,7 @@ _Avoid_: 停站删配置
 **Mercure**:
 FrankenPHP 内置的实时推送协议（基于 SSE），通过 `deploy-site --mercure=y` 在站点 `.caddy` 中注入 `handle /.well-known/mercure` 路由，元数据存放在 `nginx/conf.d/<域名>.mercure`（`0664`，不含密钥），JWT 密钥由宿主机 `mercure.env` 与站点 `.env` 同步管理。
 _Avoid_: 在 `.mercure` 或 `.caddy` 中明文硬编码 JWT 密钥
+
+**服务器巡检守护（Watchdog）**:
+由 `init.sh install watchdog`（或 `init.sh doctor --fix`）安装的自包含脚本 `/usr/local/bin/server-watchdog.sh` 与每 2 分钟 root cron，负责检测服务器异常重启、内核 OOM Killer、Docker/LNMP 容器宕机或重启循环、关键 systemd 服务停止、PM2 进程异常及磁盘/内存/CPU 负载，并按严重级别（`🚨 【紧急】`/`❌ 【严重】`/`⚠️ 【告警】`/`✅ 【恢复】`）带主机名推送到 Webhook 机器人。
+_Avoid_: 无状态无冷却的刷屏告警脚本

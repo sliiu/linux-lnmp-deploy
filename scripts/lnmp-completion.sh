@@ -64,7 +64,7 @@ _lnmp_init_completions() {
     break
   done
 
-  local comps="bbr firewall docker zsh ssh lnmp caddy php mysql postgres redis acme phpmyadmin node pm2 java wheel cyber devops saferm"
+  local comps="bbr firewall docker zsh ssh lnmp caddy php mysql postgres redis acme phpmyadmin node pm2 java wheel cyber devops saferm watchdog"
   local presets="preset:laravel preset:pm2 preset:spring"
   local cfg_keys="DEVOPS_USER PHP_VERSION EXTRA_PHP_VERSIONS PHP_IMAGE PHP_EXTENSIONS ALPINE_MIRROR CADDY_IMAGE MYSQL_IMAGE POSTGRES_IMAGE REDIS_IMAGE ACME_IMAGE ACME_EMAIL ACME_SSL_DNS_DEFAULT PHPMYADMIN_IMAGE PHPMYADMIN_BIND PHPMYADMIN_PORT NODE_VERSION FNM_NODE_DIST_MIRROR NPM_REGISTRY JAVA_IMAGE JAVA_JDK_IMAGE MAVEN_IMAGE GRADLE_IMAGE GH_PROXY DOCKER_MIRRORS_STR SSH_PORT ROOT_LOGIN WHEEL_USER"
   local flags="--yes --json --fix --no-pull --no-apply --remove --help --gh-proxy= --docker-mirrors= --alpine-mirror= --node-version= --node-mirror= --npm-registry= --java-image= --java-jdk-image= --maven-image= --gradle-image= --php-version= --extra-php-versions= --php-image= --php-ext= --caddy-image= --mysql-image= --postgres-image= --redis-image= --acme-image= --phpmyadmin-image= --phpmyadmin-bind= --phpmyadmin-port= --acme-email= --acme-dns-default= --ssh-port= --root-login= --devops-user= --wheel-user="
