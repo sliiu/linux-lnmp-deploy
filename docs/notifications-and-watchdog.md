@@ -42,6 +42,11 @@ sudo lnmp-init uninstall watchdog
 
 # 推荐：已配置 WEBHOOK_NOTIFY_URL 的服务器执行 doctor --fix 一键安装/升级
 sudo lnmp-init doctor --fix
+
+# 计划维护 / 手动重启前静默管理
+sudo lnmp-init watchdog mute 30m    # 静默 30 分钟（支持 s/m/h/d，期间重启/停服不发告警）
+sudo lnmp-init watchdog unmute      # 提前解除静默
+sudo lnmp-init watchdog status      # 查看安装与静默状态
 ```
 
 安装后生成：
@@ -65,8 +70,13 @@ sudo lnmp-init doctor --fix
 | 内存使用率 | `/proc/meminfo` (`MemTotal` / `MemAvailable`) | ≥ 90% (`WATCHDOG_MEM_WARN_PCT`) | ≥ 95% (`WATCHDOG_MEM_CRIT_PCT`) |
 | CPU 负载 | `/proc/loadavg` 5 分钟均值对比 `nproc` | ≥ 2×核 | ≥ 4×核 |
 
-## 5. 防刷屏与恢复通知机制
+## 5. 防误报、防刷屏与恢复通知机制
 
-- **冷却去重**：同一告警项在冷却期内不重复推送（默认紧急 `WATCHDOG_COOLDOWN_CRIT=1800` 秒 / 30 分钟，告警与严重 `WATCHDOG_COOLDOWN_WARN=3600` 秒 / 60 分钟）。
-- **级别升级即时推送**：若同一指标从 `warning` 恶化为 `critical`（例如内存 92% → 97%），无视冷却立即推送升级告警。
-- **恢复通知**：当曾触发告警的指标回到正常范围，自动清理状态文件并推送 `✅ 【恢复】` 通知。
+- **二次复核防抖（`WATCHDOG_RETRY_DELAY=10`）**：检测到容器、systemd 服务或 PM2 进程非正常状态时，等待 10 秒再复查一次，确认仍异常才告警，消除 `docker restart` / `systemctl restart` / `pm2 reload` 撞上巡检点的瞬时误报。
+- **区分正常手动停止与异常崩溃**：
+  - **Docker 容器**：`status=exited` 且 `OOMKilled=false`、`ExitCode` 为 `0` 或 `143`（常见于手动 `docker stop`）降级为 `⚠️ 【告警】 容器已停止（正常退出）`；非 0/143 退出码、`OOMKilled=true`、`dead`/`restarting`/`missing` 或重启次数突增才触发 `🚨 【紧急】`。
+  - **systemd 服务**：自动忽略 `activating` / `reloading` / `deactivating` 过渡状态；`inactive`（手动 `systemctl stop`）降级为 `⚠️ 【告警】`；`failed` 等异常态触发 `🚨 【紧急】`。
+  - **PM2 进程**：`stopped`（手动 `pm2 stop`）降级为 `⚠️ 【告警】`；`errored` 触发 `❌ 【严重】`；2 分钟内重启 ≥ 3 次触发 `🚨 【紧急】`；自动忽略 `launching`/`stopping` 过渡态。
+- **升级与部署期间静默**：`lnmp-init update lnmp` 运行期间自动写入 `${DATA_DIR}/watchdog/lnmp-updating`（最长 10 分钟自过期），跳过容器/systemd 瞬态告警；`deploy-site` 持锁部署时跳过 PM2 瞬态检查。
+- **人工维护静默**：执行 `sudo lnmp-init watchdog mute 30m` 后，静默期内跳过全部告警并同步刷新 `boot_id` 基线（计划内 `reboot` 不会误报崩溃）。
+- **冷却去重与升级推送**：同一告警项在冷却期内不重复推送（默认紧急 `WATCHDOG_COOLDOWN_CRIT=1800` 秒 / 30 分钟，告警与严重 `WATCHDOG_COOLDOWN_WARN=3600` 秒 / 60 分钟）；级别升级（如 `warning → critical`）无视冷却立即推送；恢复正常后自动清理状态并推送 `✅ 【恢复】`。

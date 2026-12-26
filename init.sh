@@ -223,6 +223,7 @@ usage() {
   uninstall <组件>          卸载指定组件
   update lnmp [组件]        拉取镜像并重建容器（加 --no-pull 仅用本地镜像升级编排）；组件: caddy|php|mysql|postgres|redis|acme|phpmyadmin
   update java               重新拉取/更新 Java 运行与构建镜像
+  watchdog [子命令]         服务器监控静默管理：watchdog <mute [30m|2h]|unmute|status>
   account [子命令]          账户/组/AllowUsers（见 account help）
 
 组件:
@@ -785,6 +786,9 @@ main() {
       ;;
     account)
       cmd_account_cli ${INIT_POS_ARGS[@]+"${INIT_POS_ARGS[@]}"}
+      ;;
+    watchdog)
+      watchdog_cmd "${INIT_POS_ARGS[0]:-status}" "${INIT_POS_ARGS[1]:-30m}"
       ;;
     *)
       usage

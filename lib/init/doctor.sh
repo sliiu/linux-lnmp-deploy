@@ -1602,6 +1602,8 @@ _doctor_check_docker_and_lnmp() {
       wd_issues+=("已配置 webhook 通知但未安装 ${wd_bin}（服务器崩溃/OOM/容器宕机不会告警）")
     elif [[ ! -x "$wd_bin" ]]; then
       wd_issues+=("${wd_bin} 缺少可执行权限")
+    elif ! grep -q 'Watchdog v2' "$wd_bin" 2>/dev/null; then
+      wd_issues+=("${wd_bin} 为旧版模板（缺少二次复核防抖与正常停服区分，需升级）")
     fi
     if [[ "$check_wd_cron" -eq 1 ]]; then
       local wd_cron

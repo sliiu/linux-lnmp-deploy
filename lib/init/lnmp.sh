@@ -469,6 +469,10 @@ update_lnmp() {
   docker stop lnmp-nginx 2>/dev/null || true
   docker rm lnmp-nginx 2>/dev/null || true
 
+  local _wd_upd_flag="${DATA_DIR}/watchdog/lnmp-updating"
+  mkdir -p "${DATA_DIR}/watchdog" 2>/dev/null || true
+  printf '%s\n' "$(( $(date +%s) + 600 ))" > "$_wd_upd_flag" 2>/dev/null || true
+
   if [[ -n "$one" ]]; then
     if [[ "$one" == php-* ]]; then
       _seed_php_ext_volume "$_ev"
@@ -479,6 +483,7 @@ update_lnmp() {
       _wait_container "$_ecname" 45
       _install_php_extensions_one "$_ecname"
       _ensure_php_container_composer "$_ecname"
+      rm -f "$_wd_upd_flag" 2>/dev/null || true
       _LNMP_RUNTIME_IMG_OVERRIDES=""
       conf_save
       _lnmp_print_effective_summary
@@ -518,6 +523,7 @@ update_lnmp() {
       _setup_acme_cron
     fi
   fi
+  rm -f "$_wd_upd_flag" 2>/dev/null || true
   _LNMP_RUNTIME_IMG_OVERRIDES=""
   conf_save
   _lnmp_print_effective_summary

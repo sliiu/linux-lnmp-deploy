@@ -1426,6 +1426,61 @@ _test_server_watchdog() {
     printf 'MemTotal:       1000000 kB\nMemAvailable:    500000 kB\n' > "$mem_f"
     _wd_check_memory
     grep -Fq "✅ 【恢复】 内存使用率已恢复正常" "$wd_log" || exit 20
+
+    # 4) Docker double-check debounce: 1st probe exited, 2nd probe running -> no alert
+    : > "$wd_log"
+    export WATCHDOG_RETRY_DELAY=0
+    export WATCHDOG_LNMP_SERVICES="php"
+    local probe_cnt_f="${wbox}/probe_cnt"
+    printf '0\n' > "$probe_cnt_f"
+    docker() {
+      if [[ "$1" = "info" ]]; then return 0; fi
+      local n
+      n="$(cat "$probe_cnt_f")"
+      n="$((n + 1))"
+      printf '%s\n' "$n" > "$probe_cnt_f"
+      if [[ "$n" -eq 1 ]]; then
+        printf 'restarting|none|0|false|0\n'
+      else
+        printf 'running|healthy|0|false|0\n'
+      fi
+    }
+    _wd_check_docker
+    [[ ! -s "$wd_log" ]] || exit 21
+
+    # 5) Clean manual docker stop (exit=0, non-OOM) -> warning (not critical)
+    : > "$wd_log"
+    docker() {
+      if [[ "$1" = "info" ]]; then return 0; fi
+      printf 'exited|none|0|false|0\n'
+    }
+    _wd_check_docker
+    grep -Fq "⚠️ 【告警】 容器已停止（正常退出）: lnmp-php" "$wd_log" || exit 22
+
+    # 6) OOM crash (exit=137, OOMKilled=true) -> escalates immediately to critical
+    : > "$wd_log"
+    docker() {
+      if [[ "$1" = "info" ]]; then return 0; fi
+      printf 'exited|none|1|true|137\n'
+    }
+    _wd_check_docker
+    grep -Fq "🚨 【紧急】 容器异常停止/崩溃: lnmp-php" "$wd_log" || exit 23
+    grep -Fq "OOMKilled=true" "$wd_log" || exit 24
+
+    # 7) lnmp-updating lock suppresses docker check
+    : > "$wd_log"
+    mkdir -p "${DATA_DIR}/watchdog"
+    printf '%s\n' "$(( $(date +%s) + 300 ))" > "${DATA_DIR}/watchdog/lnmp-updating"
+    rm -f "${WATCHDOG_STATE_DIR}/ctr_lnmp-php"
+    _wd_check_docker
+    [[ ! -s "$wd_log" ]] || exit 25
+    rm -f "${DATA_DIR}/watchdog/lnmp-updating"
+
+    # 8) Manual mute / unmute CLI
+    watchdog_cmd mute 30m >/dev/null
+    _wd_is_muted || exit 26
+    watchdog_cmd unmute >/dev/null
+    ! _wd_is_muted || exit 27
   )
 }
 assert_ok "server watchdog severity alerts, reboot/OOM detection, escalation & recovery" \

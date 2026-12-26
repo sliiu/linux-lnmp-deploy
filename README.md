@@ -251,10 +251,13 @@ sudo lnmp-init update java
 sudo lnmp-init install watchdog    # 安装 /usr/local/bin/server-watchdog.sh 与 */2 * * * * cron
 sudo lnmp-init uninstall watchdog  # 卸载脚本与 cron
 sudo lnmp-init doctor --fix        # 已配置 WEBHOOK_NOTIFY_URL 时自动安装/升级 watchdog 与 acme-renew.sh
+sudo lnmp-init watchdog mute 30m   # 计划维护/手动重启前静默 30 分钟（支持 30m / 2h / 1d）
+sudo lnmp-init watchdog unmute     # 立即解除静默
+sudo lnmp-init watchdog status     # 查看运行与静默状态
 ```
 
 - **巡检项**：服务器异常重启（`boot_id` 变更）、内核 OOM Killer、Docker 守护进程与 LNMP 容器（含 `OOMKilled` 与重启次数突增）、关键 systemd 服务（`lnmp-webhook`、`pm2-<devops>`、Spring `lnmp-*.service`）、PM2 进程状态与崩溃循环、磁盘 / 内存 / CPU 5 分钟负载。
-- **防刷屏**：状态落盘于 `${DATA_DIR}/watchdog/state/`（`0700`），同类告警按冷却去重（紧急 30 分钟 / 告警 60 分钟），**级别升级立即推送**，恢复后自动推送 `✅ 【恢复】`。
+- **防误报与防刷屏**：容器/systemd/PM2 异常先等待 10 秒二次复核（过滤重启瞬态）；自动区分手动正常停止（`docker stop` `exit=0/143`、`systemctl stop` `inactive`、`pm2 stop` 降级为 `⚠️ 【告警】`）与异常崩溃（`🚨 【紧急】`/`❌ 【严重】`）；`update lnmp` 升级与站点部署持锁期间自动跳过瞬态中断；状态落盘于 `${DATA_DIR}/watchdog/state/`（`0700`），同类告警按冷却去重，**级别升级立即推送**，恢复后自动推送 `✅ 【恢复】`。
 
 完整阈值、环境变量与排查说明见 [docs/notifications-and-watchdog.md](docs/notifications-and-watchdog.md)。
 

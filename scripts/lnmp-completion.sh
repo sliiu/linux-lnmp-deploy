@@ -115,7 +115,7 @@ _lnmp_init_completions() {
 
   if [[ -z "$sub" ]]; then
     # shellcheck disable=SC2207
-    COMPREPLY=( $(compgen -W "status doctor config link install uninstall update account help" -- "$cur" || true) )
+    COMPREPLY=( $(compgen -W "status doctor config link install uninstall update watchdog account help" -- "$cur" || true) )
     return 0
   fi
 
@@ -141,6 +141,15 @@ _lnmp_init_completions() {
       else
         # shellcheck disable=SC2207
         COMPREPLY=( $(compgen -W "lnmp java" -- "$cur" || true) )
+      fi
+      ;;
+    watchdog)
+      if [[ "$prev" = "mute" ]]; then
+        # shellcheck disable=SC2207
+        COMPREPLY=( $(compgen -W "15m 30m 1h 2h 1d" -- "$cur" || true) )
+      else
+        # shellcheck disable=SC2207
+        COMPREPLY=( $(compgen -W "mute unmute status" -- "$cur" || true) )
       fi
       ;;
     config)

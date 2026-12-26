@@ -1,11 +1,33 @@
 # shellcheck shell=bash
-# 服务器异常/崩溃巡检守护（watchdog）安装与卸载：
+# 服务器异常/崩溃巡检守护（watchdog）安装、卸载与维护静默管理：
 # 生成自包含脚本 /usr/local/bin/server-watchdog.sh 并配置每 2 分钟 root cron。
 # 检测项：服务器异常重启、内核 OOM Killer、Docker/LNMP 容器崩溃或重启循环、
-# 关键 systemd 服务停止、PM2 进程异常、磁盘/内存/CPU 负载告警，带分级标记与恢复通知。
+# 关键 systemd 服务停止、PM2 进程异常、磁盘/内存/CPU 负载告警，带二次复核防抖、
+# 正常停止与异常崩溃分级区分、升级期静默、人工维护 mute 开关与恢复通知。
 
 _watchdog_bin_path() {
   printf '%s' "${LNMP_WATCHDOG_BIN:-/usr/local/bin/server-watchdog.sh}"
+}
+
+_watchdog_state_dir() {
+  printf '%s' "${WATCHDOG_STATE_DIR:-${DATA_DIR:-/data/docker-lnmp}/watchdog/state}"
+}
+
+_watchdog_parse_duration() {
+  local raw="${1:-30m}"
+  if [[ "$raw" =~ ^([0-9]+)$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^([0-9]+)[sS]$ ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^([0-9]+)[mM]$ ]]; then
+    printf '%s' "$(( BASH_REMATCH[1] * 60 ))"
+  elif [[ "$raw" =~ ^([0-9]+)[hH]$ ]]; then
+    printf '%s' "$(( BASH_REMATCH[1] * 3600 ))"
+  elif [[ "$raw" =~ ^([0-9]+)[dD]$ ]]; then
+    printf '%s' "$(( BASH_REMATCH[1] * 86400 ))"
+  else
+    return 1
+  fi
 }
 
 _setup_watchdog_cron() {
@@ -19,7 +41,7 @@ _setup_watchdog_cron() {
 
   cat > "$wd_bin" <<SH
 #!/bin/bash
-# LNMP Server Watchdog v1 (self-contained)
+# LNMP Server Watchdog v2 (self-contained)
 set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}"
 DATA_DIR=${data_q}
@@ -34,6 +56,7 @@ MEM_WARN_PCT="\${WATCHDOG_MEM_WARN_PCT:-90}"
 MEM_CRIT_PCT="\${WATCHDOG_MEM_CRIT_PCT:-95}"
 COOLDOWN_CRIT="\${WATCHDOG_COOLDOWN_CRIT:-1800}"
 COOLDOWN_WARN="\${WATCHDOG_COOLDOWN_WARN:-3600}"
+RETRY_DELAY="\${WATCHDOG_RETRY_DELAY:-10}"
 
 _wd_log() {
   local msg="[\$(date '+%Y-%m-%d %H:%M:%S')] [watchdog] \$*"
@@ -111,6 +134,52 @@ else:
 print(json.dumps(body, ensure_ascii=False))
 ' "\$level" "\$title" "\$detail" "\$host" "\$now" 2>/dev/null)" || return 0
   curl -fsS --connect-timeout 8 --max-time 15 -H 'Content-Type: application/json' -d "\$payload" "\$url" >/dev/null 2>&1 || true
+}
+
+_wd_sleep_retry() {
+  if [[ "\$RETRY_DELAY" =~ ^[0-9]+$ && "\$RETRY_DELAY" -gt 0 ]]; then
+    sleep "\$RETRY_DELAY"
+  fi
+}
+
+_wd_is_muted() {
+  local mf="\${STATE_DIR}/mute_until" until=0 now
+  [[ -f "\$mf" ]] || return 1
+  until="\$(tr -d '[:space:]' < "\$mf" 2>/dev/null || printf '0')"
+  [[ "\$until" =~ ^[0-9]+$ ]] || { rm -f "\$mf"; return 1; }
+  now="\$(date +%s)"
+  if (( now < until )); then
+    return 0
+  fi
+  rm -f "\$mf"
+  return 1
+}
+
+_wd_lnmp_updating() {
+  local uf="\${DATA_DIR}/watchdog/lnmp-updating" exp=0 now
+  [[ -f "\$uf" ]] || return 1
+  exp="\$(tr -d '[:space:]' < "\$uf" 2>/dev/null || printf '0')"
+  [[ "\$exp" =~ ^[0-9]+$ ]] || { rm -f "\$uf"; return 1; }
+  now="\$(date +%s)"
+  if (( now < exp )); then
+    return 0
+  fi
+  rm -f "\$uf"
+  return 1
+}
+
+_wd_deploy_active() {
+  local lock_dir="\${DATA_DIR}/webhook/locks" lf
+  [[ -d "\$lock_dir" ]] || return 1
+  if command -v flock >/dev/null 2>&1; then
+    for lf in "\${lock_dir}"/*.lock; do
+      [[ -f "\$lf" ]] || continue
+      if ! flock -n "\$lf" true 2>/dev/null; then
+        return 0
+      fi
+    done
+  fi
+  return 1
 }
 
 _wd_level_rank() {
@@ -192,13 +261,23 @@ _wd_check_oom() {
   fi
 }
 
+_wd_inspect_container() {
+  docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{.State.ExitCode}}' "\$1" 2>/dev/null || printf 'missing|none|0|false|0'
+}
+
 _wd_check_docker() {
+  if _wd_lnmp_updating; then
+    return 0
+  fi
   local services="\${WATCHDOG_LNMP_SERVICES:-\$(_wd_conf_get LNMP_SERVICES)}"
   [[ -n "\$services" ]] || return 0
   command -v docker >/dev/null 2>&1 || return 0
   if ! docker info >/dev/null 2>&1; then
-    _wd_raise "docker_daemon" "critical" "Docker 服务异常/已崩溃" "docker info 执行失败，容器栈可能全部不可用"
-    return 0
+    _wd_sleep_retry
+    if ! docker info >/dev/null 2>&1; then
+      _wd_raise "docker_daemon" "critical" "Docker 服务异常/已崩溃" "docker info 连续两次执行失败，容器栈可能全部不可用"
+      return 0
+    fi
   fi
   _wd_clear "docker_daemon" "Docker 服务已恢复" "docker daemon 已恢复正常响应"
 
@@ -222,8 +301,15 @@ _wd_check_docker() {
 
   local cname info st hl rc oom ec prev_rc_file prev_rc
   for cname in "\${cnames[@]}"; do
-    info="\$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.OOMKilled}}|{{.State.ExitCode}}' "\$cname" 2>/dev/null || printf 'missing|none|0|false|0')"
+    info="\$(_wd_inspect_container "\$cname")"
     IFS='|' read -r st hl rc oom ec <<< "\$info"
+    # 瞬时非 running 或 unhealthy 时等待 RETRY_DELAY 复核一次，过滤手动 docker restart / 瞬时切换
+    if [[ "\$st" != "running" || "\$hl" = "unhealthy" ]]; then
+      _wd_sleep_retry
+      _wd_lnmp_updating && return 0
+      info="\$(_wd_inspect_container "\$cname")"
+      IFS='|' read -r st hl rc oom ec <<< "\$info"
+    fi
     [[ "\$rc" =~ ^[0-9]+$ ]] || rc=0
     prev_rc_file="\${STATE_DIR}/restarts_\${cname}"
     prev_rc="\$rc"
@@ -234,7 +320,12 @@ _wd_check_docker() {
     if [[ "\$st" != "running" ]]; then
       local extra="status=\${st}, exit=\${ec}, restarts=\${rc}"
       [[ "\$oom" = "true" ]] && extra="\${extra}, OOMKilled=true"
-      _wd_raise "ctr_\${cname}" "critical" "容器异常停止/崩溃: \${cname}" "\${extra}"
+      # 区分正常退出（docker stop 常见 exit=0 或 SIGTERM 143 且非 OOM）与异常崩溃
+      if [[ "\$st" = "exited" && "\$oom" != "true" && ( "\$ec" = "0" || "\$ec" = "143" ) ]]; then
+        _wd_raise "ctr_\${cname}" "warning" "容器已停止（正常退出）: \${cname}" "\${extra}（如为手动 docker stop 请忽略）"
+      else
+        _wd_raise "ctr_\${cname}" "critical" "容器异常停止/崩溃: \${cname}" "\${extra}"
+      fi
     elif [[ "\$hl" = "unhealthy" ]]; then
       _wd_raise "ctr_\${cname}" "error" "容器健康检查失败: \${cname}" "status=\${st}, health=unhealthy, restarts=\${rc}"
     else
@@ -248,6 +339,9 @@ _wd_check_docker() {
 }
 
 _wd_check_systemd() {
+  if _wd_lnmp_updating; then
+    return 0
+  fi
   command -v systemctl >/dev/null 2>&1 || return 0
   local -a units=("lnmp-webhook.service" "pm2-\${DEVOPS_USER}.service")
   local f u
@@ -262,15 +356,27 @@ _wd_check_systemd() {
     local active_state
     active_state="\$(systemctl is-active "\$u" 2>/dev/null || true)"
     if [[ "\$active_state" != "active" ]]; then
-      _wd_raise "svc_\${u}" "critical" "系统服务异常停止: \${u}" "systemctl is-active=\${active_state:-unknown}"
-    else
-      _wd_clear "svc_\${u}" "系统服务已恢复: \${u}" "服务已恢复 active 运行状态"
+      _wd_sleep_retry
+      active_state="\$(systemctl is-active "\$u" 2>/dev/null || true)"
     fi
+    case "\$active_state" in
+      active)
+        _wd_clear "svc_\${u}" "系统服务已恢复: \${u}" "服务已恢复 active 运行状态"
+        ;;
+      activating|reloading|deactivating)
+        # 过渡状态，不误报
+        ;;
+      inactive)
+        _wd_raise "svc_\${u}" "warning" "系统服务已停止（非崩溃）: \${u}" "systemctl is-active=inactive（如为手动 systemctl stop 请忽略）"
+        ;;
+      *)
+        _wd_raise "svc_\${u}" "critical" "系统服务异常/崩溃: \${u}" "systemctl is-active=\${active_state:-unknown}"
+        ;;
+    esac
   done
 }
 
-_wd_check_pm2() {
-  [[ "\${WATCHDOG_SKIP_PM2:-0}" = "1" ]] && return 0
+_wd_read_pm2_lines() {
   local pm2_json=""
   if [[ -n "\${WATCHDOG_PM2_JSON_FILE:-}" && -r "\${WATCHDOG_PM2_JSON_FILE}" ]]; then
     pm2_json="\$(cat "\${WATCHDOG_PM2_JSON_FILE}")"
@@ -287,8 +393,7 @@ _wd_check_pm2() {
   fi
   [[ -n "\$pm2_json" ]] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
-  local lines
-  lines="\$(printf '%s' "\$pm2_json" | python3 -c '
+  printf '%s' "\$pm2_json" | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
@@ -303,8 +408,24 @@ for p in data:
     restarts = int(env.get("restart_time", 0) or 0)
     if name:
         print("%s|%s|%d" % (name, status, restarts))
-' 2>/dev/null || true)"
+' 2>/dev/null || true
+}
+
+_wd_check_pm2() {
+  [[ "\${WATCHDOG_SKIP_PM2:-0}" = "1" ]] && return 0
+  if _wd_deploy_active; then
+    return 0
+  fi
+  local lines
+  lines="\$(_wd_read_pm2_lines)"
   [[ -n "\$lines" ]] || return 0
+  # 若发现非 online 项，等 RETRY_DELAY 后复核一次过滤正在 reload 的进程
+  if printf '%s\n' "\$lines" | grep -qv '|online|'; then
+    _wd_sleep_retry
+    _wd_deploy_active && return 0
+    lines="\$(_wd_read_pm2_lines)"
+    [[ -n "\$lines" ]] || return 0
+  fi
   local pname pst prc prev_f prev_rc
   while IFS='|' read -r pname pst prc; do
     [[ -n "\$pname" ]] || continue
@@ -315,8 +436,12 @@ for p in data:
     [[ "\$prev_rc" =~ ^[0-9]+$ ]] || prev_rc="\$prc"
     printf '%s\n' "\$prc" > "\$prev_f"
 
-    if [[ "\$pst" = "errored" || "\$pst" = "stopped" ]]; then
-      _wd_raise "pm2_\${safe_k}" "error" "PM2 进程异常: \${pname}" "status=\${pst}, restarts=\${prc}"
+    if [[ "\$pst" = "errored" ]]; then
+      _wd_raise "pm2_\${safe_k}" "error" "PM2 进程异常崩溃: \${pname}" "status=\${pst}, restarts=\${prc}"
+    elif [[ "\$pst" = "stopped" ]]; then
+      _wd_raise "pm2_\${safe_k}" "warning" "PM2 进程已停止: \${pname}" "status=stopped, restarts=\${prc}（如为手动 pm2 stop 请忽略）"
+    elif [[ "\$pst" = "launching" || "\$pst" = "stopping" ]]; then
+      continue
     elif (( prc - prev_rc >= 3 )); then
       _wd_raise "pm2_\${safe_k}" "critical" "PM2 进程频繁崩溃重启: \${pname}" "2 分钟内重启 \$((\$prc - \$prev_rc)) 次（累计 \${prc}，当前 status=\${pst}）"
     else
@@ -385,6 +510,15 @@ _wd_check_load() {
 mkdir -p "\$STATE_DIR" 2>/dev/null || true
 chmod 0700 "\$STATE_DIR" 2>/dev/null || true
 
+# 人工维护静默期间：同步更新 boot_id 基线但不发任何告警
+if _wd_is_muted; then
+  boot_src="\${WATCHDOG_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
+  if [[ -r "\$boot_src" ]]; then
+    tr -d '[:space:]' < "\$boot_src" > "\${STATE_DIR}/boot_id" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
 _wd_check_reboot
 _wd_check_oom
 _wd_check_docker
@@ -436,4 +570,54 @@ uninstall_watchdog() {
     fi
   fi
   ok "服务器异常/崩溃监控已卸载"
+}
+
+watchdog_cmd() {
+  local action="${1:-status}" arg="${2:-30m}"
+  local state_dir mf
+  state_dir="$(_watchdog_state_dir)"
+  mf="${state_dir}/mute_until"
+  case "$action" in
+    mute)
+      local secs until until_str
+      secs="$(_watchdog_parse_duration "$arg")" || die "无效静默时长: ${arg}（示例: 30m、2h、1d、600）"
+      mkdir -p "$state_dir"
+      chmod 0700 "$state_dir" 2>/dev/null || true
+      until="$(( $(date +%s) + secs ))"
+      printf '%s\n' "$until" > "$mf"
+      until_str="$(date -d "@${until}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -r "$until" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$until")"
+      ok "Watchdog 已进入维护静默（时长 ${arg}，至 ${until_str}；期间重启/停服不发告警）"
+      ;;
+    unmute)
+      rm -f "$mf"
+      ok "Watchdog 已解除维护静默，恢复正常巡检告警"
+      ;;
+    status)
+      local wd_bin
+      wd_bin="$(_watchdog_bin_path)"
+      if [[ -x "$wd_bin" ]]; then
+        ok "Watchdog 脚本已安装: ${wd_bin}"
+      else
+        warn "Watchdog 未安装（执行 sudo lnmp-init install watchdog）"
+      fi
+      if [[ -f "$mf" ]]; then
+        local until now rem until_str
+        until="$(tr -d '[:space:]' < "$mf" 2>/dev/null || printf '0')"
+        now="$(date +%s)"
+        if [[ "$until" =~ ^[0-9]+$ && "$now" -lt "$until" ]]; then
+          rem="$(( (until - now + 59) / 60 ))"
+          until_str="$(date -d "@${until}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -r "$until" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "$until")"
+          warn "当前处于维护静默中（剩余约 ${rem} 分钟，至 ${until_str}）"
+        else
+          rm -f "$mf"
+          info "当前状态: 正常巡检中"
+        fi
+      else
+        info "当前状态: 正常巡检中"
+      fi
+      ;;
+    *)
+      die "用法: lnmp-init watchdog <mute [时长]|unmute|status>（时长示例: 30m、2h、1d）"
+      ;;
+  esac
 }
